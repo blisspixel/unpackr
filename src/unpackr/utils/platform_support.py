@@ -191,6 +191,35 @@ def merge_tool_candidates(configured: object, tool_key: str) -> list[str]:
     return merged
 
 
+def safe_which(command: str) -> str:
+    """Resolve ``command`` on PATH while stripping empty/'.' CWD entries (Python 3.11 Windows safety)."""
+    raw_path = os.environ.get("PATH", "")
+    parts = [p for p in raw_path.split(os.pathsep) if p and p.strip() not in (".", "./", ".\\")]
+    filtered_path = os.pathsep.join(parts)
+    try:
+        found = shutil.which(command, path=filtered_path) if filtered_path else None
+    except TypeError:
+        found = shutil.which(command)
+    if not found:
+        return ""
+    if is_windows():
+        try:
+            cwd = Path.cwd().resolve()
+            resolved = Path(found).resolve()
+            if resolved.parent == cwd and str(cwd).casefold() not in {p.casefold() for p in parts}:
+                return ""
+        except OSError:
+            pass
+    return found
+
+
+def _windows_system_exe(exe_name: str, *subdirs: str) -> str:
+    """Resolve a built-in Windows system executable under System32 to avoid CWD hijacking."""
+    system_root = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+    candidate = system_root.joinpath("System32", *subdirs, exe_name)
+    return str(candidate) if candidate.is_file() else exe_name
+
+
 def resolve_first_available_tool(tool_key: str, configured: object = None) -> str:
     """
     Resolve the first usable executable for a tool key.
@@ -209,7 +238,7 @@ def resolve_first_available_tool(tool_key: str, configured: object = None) -> st
         # Reject relative filesystem paths for safety (same policy as SystemCheck).
         if os.sep in candidate or "/" in candidate or candidate.startswith("."):
             continue
-        found = shutil.which(candidate)
+        found = safe_which(candidate)
         if found:
             return found
     return ""
@@ -245,7 +274,7 @@ def detect_running_helpers(labels: Iterable[str] | None = None) -> list[str]:
     try:
         if is_windows():
             result = subprocess.run(
-                ["tasklist", "/FO", "CSV", "/NH"],
+                [_windows_system_exe("tasklist.exe"), "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -285,14 +314,15 @@ def kill_helper_processes(labels: Sequence[str]) -> bool:
     """
     try:
         if is_windows():
+            taskkill = _windows_system_exe("taskkill.exe")
             for label in labels:
                 if label == "7-Zip":
                     for exe in ["7z.exe", "7zFM.exe", "7zG.exe"]:
-                        subprocess.run(["taskkill", "/F", "/IM", exe], capture_output=True, timeout=5)
+                        subprocess.run([taskkill, "/F", "/IM", exe], capture_output=True, timeout=5)
                 elif label == "par2":
-                    subprocess.run(["taskkill", "/F", "/IM", "par2.exe"], capture_output=True, timeout=5)
+                    subprocess.run([taskkill, "/F", "/IM", "par2.exe"], capture_output=True, timeout=5)
                 elif label == "ffmpeg":
-                    subprocess.run(["taskkill", "/F", "/IM", "ffmpeg.exe"], capture_output=True, timeout=5)
+                    subprocess.run([taskkill, "/F", "/IM", "ffmpeg.exe"], capture_output=True, timeout=5)
             return True
 
         for label in labels:
@@ -362,8 +392,11 @@ def _force_delete_windows(folder: Path) -> bool:
         if any(char in str(folder) for char in ("\n", "\r", "\x00")):
             logging.error(f"Refusing force-delete of a path with a newline or NUL: {folder!r}")
             return False
+        cmd = build_powershell_delete_command(folder)
+        if cmd and cmd[0] == "powershell":
+            cmd = [_windows_system_exe("powershell.exe", "WindowsPowerShell", "v1.0"), *cmd[1:]]
         subprocess.run(
-            build_powershell_delete_command(folder),
+            cmd,
             capture_output=True,
             text=True,
             timeout=60,

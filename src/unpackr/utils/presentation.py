@@ -256,6 +256,9 @@ def receipt_lines(
         days = f" (kept {retention_days} days)" if retention_days else ""
         undo = f"dry run - no files changed; a live run would be restorable via quarantine{days}"
         undo_role = "info"
+    elif not restore_command:
+        undo = "nothing changed"
+        undo_role = "muted"
     else:
         days = f"  ({retention_days} days)" if retention_days else ""
         undo = f"{restore_command}{days}"

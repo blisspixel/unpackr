@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import struct
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -194,7 +196,11 @@ class TestSecurityHardening:
         assert parse_sha256_for_file(f"{h}\n", "unpackr-1.9.0-py3-none-any.whl", allow_bare=False) is None
 
         # JSON update flow must emit strictly parseable JSON even on install.
-        whl_bytes = b"wheel-data"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("unpackr-1.9.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: unpackr\nVersion: 1.9.0\n")
+            zf.writestr("unpackr/__init__.py", "")
+        whl_bytes = buf.getvalue()
         digest = hashlib.sha256(whl_bytes).hexdigest()
         whl_name = "unpackr-1.9.0-py3-none-any.whl"
         whl_url = f"https://github.com/blisspixel/unpackr/releases/download/v1.9.0/{whl_name}"
@@ -432,3 +438,208 @@ class TestCliUxPolish:
         src.mkdir()
         dst.mkdir()
         assert quick_preflight(Config(), src, dst, interactive=False) is True
+
+
+class TestRound2HardeningAndFixes:
+    def test_is_internal_is_case_insensitive_and_handles_trailing_dots(self):
+        from unpackr.core.remover import is_internal
+
+        assert is_internal(Path(".UNPACKR-RUNS/r1.jsonl")) is True
+        assert is_internal(Path(".Unpackr-State.json.")) is True
+        assert is_internal(Path("Release/movie.mkv")) is False
+
+    def test_containment_rejects_windows_reserved_names_and_bidi_controls(self, tmp_path):
+        assert containment_violation("CON.mkv", tmp_path) is not None
+        assert containment_violation("sub/NUL ", tmp_path) is not None
+        assert containment_violation("movie\u202evkm.exe", tmp_path) is not None
+
+    def test_archive_listing_blocks_blank_attr_overflow_and_macos_app_bundle(self, tmp_path, monkeypatch):
+        proc = ArchiveProcessor(Config())
+        arc = tmp_path / "test.zip"
+        arc.write_bytes(b"zip")
+
+        for listing in (
+            # Blank Attr column (common in ZIPs with external_attr=0) hiding traversal
+            (
+                "   Date      Time    Attr         Size   Compressed  Name\n"
+                "------------------- ----- ------------ ------------  ------------------------\n"
+                "2026-01-01 00:00:00                100           50  ../../escape.mkv\n"
+                "------------------- ----- ------------ ------------  ------------------------\n"
+            ),
+            # Overflowed Size column shifting digits into Name column
+            (
+                "   Date      Time    Attr         Size   Compressed  Name\n"
+                "------------------- ----- ------------ ------------  ------------------------\n"
+                "2026-01-01 00:00:00 ....A 9999999999999 9999999999999  ../../escape.mkv\n"
+                "------------------- ----- ------------ ------------  ------------------------\n"
+            ),
+            # macOS .app directory bundle
+            (
+                "   Date      Time    Attr         Size   Compressed  Name\n"
+                "------------------- ----- ------------ ------------  ------------------------\n"
+                "2026-01-01 00:00:00 ....A          100           50  Movie.app/Contents/MacOS/payload\n"
+                "------------------- ----- ------------ ------------  ------------------------\n"
+            ),
+        ):
+
+            def fake_handler(cmd, timeout, line_handler, _listing=listing, **kw):
+                for line in _listing.splitlines():
+                    if not line_handler(line):
+                        return (False, "", "blocked", -2)
+                return (True, _listing, "", 0)
+
+            monkeypatch.setattr(
+                "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
+                fake_handler,
+            )
+            assert proc._validate_archive_paths(arc, tmp_path, ["7z"]) is False
+
+    def test_extract_7z_diagnostics_preserves_archive_level_reason_after_path(self):
+        from unpackr.core.archive_processor import classify_extract_failure
+
+        status, code, _detail = classify_extract_failure(
+            "",
+            r"ERROR: C:\Downloads\Movie\bad.rar : Cannot open the file as archive",
+            code=2,
+            timeout=300,
+        )
+        assert status == "held"
+        assert code == "archive_incomplete"
+
+    def test_video_demux_uses_uppercase_V_to_skip_attached_pic_cover_art(self, tmp_path, monkeypatch):
+        video = tmp_path / "movie.mkv"
+        video.write_bytes(b"0" * (2 * 1024 * 1024))
+        vp = VideoProcessor(Config())
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if len(seen_cmds) == 1:
+                return (True, "", "Duration: 00:10:00.00, bitrate: 3500 kb/s\nStream #0:0: Video: h264, 1920x1080\n", 1)
+            return (True, "out_time_us=600000000\n", "", 0)
+
+        monkeypatch.setattr("unpackr.core.video_processor.SubprocessSafety.run_with_timeout", fake_run)
+        assert vp.check_video_health(video) is True
+        assert "-map" in seen_cmds[1]
+        assert seen_cmds[1][seen_cmds[1].index("-map") + 1] == "0:V:0"
+        assert "-nostdin" in seen_cmds[1]
+
+    def test_vhealth_detects_single_sample_in_sample_subfolder_and_no_dupe_double_count(self, tmp_path, monkeypatch):
+        movie = tmp_path / "Movie" / "Movie.mkv"
+        sample = tmp_path / "Movie" / "Sample" / "movie-sample.mkv"
+        movie.parent.mkdir(parents=True)
+        sample.parent.mkdir(parents=True)
+        payload = b"M" * (2 * 1024 * 1024)
+        movie.write_bytes(payload)
+        sample.write_bytes(b"S" * (2 * 1024 * 1024))
+        dupe = tmp_path / "Movie" / "Movie (1).mkv"
+        dupe.write_bytes(payload)
+
+        checker = VideoHealthChecker(Config())
+        monkeypatch.setattr(checker, "_get_duration", lambda p: 60.0 if p == sample else 5400.0)
+        monkeypatch.setattr(
+            checker.video_processor,
+            "check_video_health",
+            lambda p, check_quality=False: (True, False, None, (1920, 1080)),
+        )
+        checker.assume = False
+        checker.check_path(tmp_path)
+        assert sample in checker.sample_videos
+        assert len(checker.duplicate_videos) == 1
+        assert len(checker.healthy_videos) == 1  # dupe pruned from healthy_videos
+
+    def test_restore_run_refuses_moved_directory_and_missing_integrity_fields(self, tmp_path):
+        src_root = tmp_path / "src"
+        victim_dir = tmp_path / "victim_dir"
+        victim_file = tmp_path / "victim.txt"
+        src_root.mkdir()
+        victim_dir.mkdir()
+        (victim_dir / "secret.txt").write_text("keep", encoding="utf-8")
+        victim_file.write_text("keep", encoding="utf-8")
+
+        runs = src_root / ".unpackr-runs"
+        runs.mkdir()
+        journal = runs / "20261208-010203Z.jsonl"
+        journal.write_text(
+            "\n".join(
+                [
+                    json.dumps({"op": "moved", "src": str(src_root / "a"), "dst": str(victim_dir)}),
+                    json.dumps({"op": "moved", "src": str(src_root / "b"), "dst": str(victim_file)}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        res = restore_run(src_root, "20261208-010203Z")
+        assert res.restored == []
+        assert len(res.skipped) == 2
+        assert victim_dir.exists()
+        assert victim_file.exists()
+
+    def test_update_json_without_yes_never_prompts_and_rejects_conflicting_checksums(self):
+        h1, h2 = "a" * 64, "b" * 64
+        assert parse_sha256_for_file(f"{h1}  a.whl\n{h2}  a.whl\n", "a.whl") is None
+
+        whl_name = "unpackr-1.9.0-py3-none-any.whl"
+        payload = json.dumps(
+            {
+                "tag_name": "v1.9.0",
+                "html_url": "https://github.com/blisspixel/unpackr/releases/tag/v1.9.0",
+                "assets": [
+                    {
+                        "name": whl_name,
+                        "browser_download_url": f"https://github.com/blisspixel/unpackr/releases/download/v1.9.0/{whl_name}",
+                        "digest": f"sha256:{h1}",
+                    }
+                ],
+            }
+        ).encode()
+        out: list[str] = []
+        rc = run_update(
+            assume_yes=False,
+            json_output=True,
+            current_version="1.8.0",
+            install_method="pip",
+            fetcher=lambda _u, _a: payload,
+            write=out.append,
+        )
+        assert rc == 0
+        parsed = json.loads("\n".join(out))
+        assert parsed["status"] == "cancelled"
+        assert "--yes" in parsed["hint"]
+
+    def test_dashboard_renderer_stop_is_idempotent(self, monkeypatch):
+        from unpackr.utils.cli_render import DashboardRenderer
+
+        writes: list[str] = []
+        fake_stdout = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", fake_stdout)
+        orig_write = fake_stdout.write
+
+        def capture(s: str) -> int:
+            writes.append(s)
+            return orig_write(s)
+
+        monkeypatch.setattr(fake_stdout, "write", capture)
+        r = DashboardRenderer()
+        r.start(2)
+        r.update(current=1, total=2, action="a", verb="scanning", target="t", stats_line="s", time_line="tm", comment_line="")
+        r.stop()
+        count_after_first = len(writes)
+        r.stop()
+        assert len(writes) == count_after_first
+
+    def test_config_accepts_animations_and_no_color_without_unknown_key_warning(self, tmp_path, capsys):
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(json.dumps({"animations": "off", "no_color": True}), encoding="utf-8")
+        cfg = Config(cfg_file)
+        assert cfg.is_valid is True
+        assert "Unknown config key" not in capsys.readouterr().out
+
+    def test_file_handler_is_internal_only_checks_entry_name_not_ancestors(self, tmp_path):
+        ancestor = tmp_path / ".unpackr-staging" / "Release"
+        ancestor.mkdir(parents=True)
+        (ancestor / "readme.nfo").write_text("junk", encoding="utf-8")
+        fh = FileHandler(Config())
+        assert fh.is_folder_empty_or_removable(ancestor) is True
+

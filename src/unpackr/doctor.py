@@ -21,7 +21,7 @@ from typing import ClassVar, Literal, TypeAlias, TypedDict, cast
 from colorama import Fore, Style, init
 
 from unpackr.bundled import config_dir as bundled_config_dir
-from unpackr.utils.cli_runtime import existing_file_path
+from unpackr.utils.cli_runtime import configure_windows_console_utf8, existing_file_path
 from unpackr.utils.filesystem_policy import probe_filesystem
 from unpackr.utils.platform_support import (
     detect_running_helpers,
@@ -30,6 +30,7 @@ from unpackr.utils.platform_support import (
     merge_tool_candidates,
     package_manager_install_hint,
     platform_label,
+    safe_which,
     tool_missing_hint,
 )
 from unpackr.utils.presentation import argument_parser_kwargs, ascii_marks, format_bytes, paint, quote_cli_path
@@ -139,7 +140,7 @@ class UnpackrDoctor:
             actions.append(f"{platform_label()} package hint: {package_manager_install_hint()}")
 
         if not self.issues:
-            source = example_source_path()
+            source = quote_cli_path(self.source) if self.source is not None else example_source_path()
             destination = example_destination_path()
             actions.append(f"Preview a run: unpackr --dry-run --source {source} --destination {destination}")
         else:
@@ -201,7 +202,14 @@ class UnpackrDoctor:
             required_keys = ["tool_paths", "video_extensions", "removable_extensions"]
             missing_keys = [k for k in required_keys if k not in config]
 
-            if missing_keys:
+            from unpackr.core.config import Config
+
+            valid_schema, schema_errors = Config.validate_dict(cast(dict[str, object], config))
+            if not valid_schema:
+                first_err = schema_errors[0].splitlines()[0] if schema_errors else "Invalid config values"
+                print(_mark("fail", first_err))
+                self.issues.append(f"Config validation failed: {first_err}")
+            elif missing_keys:
                 print(_mark("warn", f"Missing keys: {', '.join(missing_keys)}"))
                 self.warnings.append(f"Config missing keys: {', '.join(missing_keys)}")
             else:
@@ -216,19 +224,25 @@ class UnpackrDoctor:
             self.issues.append("Config file cannot be read")
 
     def check_tool(self, tool_name: str, commands: Sequence[str], critical: bool = True) -> tuple[bool, str | None]:
-        """Check if external tool is available."""
+        """Check if external tool is available without executing relative CWD binaries."""
         for cmd in commands:
+            candidate = (cmd or "").strip()
+            if not candidate:
+                continue
+            path_obj = Path(candidate)
+            if path_obj.is_absolute():
+                resolved = candidate if path_obj.is_file() else ""
+            elif os.sep in candidate or "/" in candidate or candidate.startswith("."):
+                # Refuse relative filesystem paths (CWD hijacking protection).
+                continue
+            else:
+                resolved = safe_which(candidate)
+            if not resolved:
+                continue
             try:
-                # Handle both string paths and command names
-                if Path(cmd).exists():
-                    # It's a file path
-                    subprocess.run([cmd], capture_output=True, timeout=2)
-                    return True, cmd
-                else:
-                    # It's a command name
-                    test_cmd = [cmd] if tool_name != "ffmpeg" else [cmd, "-version"]
-                    subprocess.run(test_cmd, capture_output=True, timeout=2)
-                    return True, cmd
+                test_cmd = [resolved] if tool_name != "ffmpeg" else [resolved, "-version"]
+                subprocess.run(test_cmd, capture_output=True, timeout=2)
+                return True, resolved
             except (OSError, ValueError, subprocess.TimeoutExpired):  # missing, not executable, malformed, or hung
                 continue
 
@@ -301,9 +315,12 @@ class UnpackrDoctor:
         found_text = self._format_version(found)
         min_text = self._format_version(minimum)
         if critical:
+            self.passed = [entry for entry in self.passed if entry != display_name]
             self.issues.append(f"{display_name} version too old: {found_text} (need {min_text}+)")
+            print(f"    {_mark('fail', f'Version {found_text} is too old (need {min_text}+)')}")
         else:
             self.warnings.append(f"{display_name} version too old: {found_text} (need {min_text}+)")
+            print(f"    {_mark('warn', f'Version {found_text} is below recommended {min_text}+')}")
 
     def check_external_tools(self) -> None:
         """Check external tools (7z, par2, ffmpeg)."""
@@ -535,16 +552,21 @@ class UnpackrDoctor:
         """Report quarantine size for --source and warn when it passes quarantine_warn_mb."""
         if self.source is None:
             return
+        print(f"{self._step(11)} Checking quarantine in {self.source}...")
+        if not self.source.is_dir():
+            print(f"  {_mark('fail', f'Source directory not found: {self.source}')}")
+            self.issues.append(f"Source directory not found: {self.source}")
+            return
         from unpackr.core.config import Config
         from unpackr.core.remover import list_runs
 
-        config = Config(self.config_path) if self.config_path else Config()
+        config_bad = any("config" in i.lower() for i in self.issues)
+        config = Config(self.config_path) if (self.config_path and not config_bad) else Config()
         runs = list_runs(self.source)
         held_files = sum(r.quarantine_files for r in runs)
         held_bytes = sum(r.quarantine_bytes for r in runs)
         held_mib = held_bytes / (1024 * 1024)
         limit_mb = config.quarantine_warn_mb
-        print(f"{self._step(11)} Checking quarantine in {self.source}...")
         print(
             f"  mode: {config.delete_mode}, retention: {config.quarantine_retention_days} days, "
             f"held: {held_files} files, {format_bytes(held_bytes)} in {sum(1 for r in runs if r.quarantine_files)} run(s)"
@@ -574,15 +596,16 @@ class UnpackrDoctor:
         status = paint("success", "READY") if not self.issues else paint("error", "BLOCKED")
         print(f"Status: {status}")
 
+        bullet = "-" if ascii_marks() else "•"
         if self.warnings:
             print(f"\n{Fore.YELLOW}Warnings:{Style.RESET_ALL}")
             for w in self.warnings:
-                print(f"  • {w}")
+                print(f"  {bullet} {w}")
 
         if self.issues:
             print(f"\n{Fore.RED}Critical Issues:{Style.RESET_ALL}")
             for i in self.issues:
-                print(f"  • {i}")
+                print(f"  {bullet} {i}")
             print(f"\n{Fore.RED}Fix blocking issues before running Unpackr.{Style.RESET_ALL}")
         else:
             print(paint("success", "Ready."))
@@ -640,6 +663,7 @@ class UnpackrDoctor:
 
 def main() -> None:
     """Main entry point for unpackr-doctor command."""
+    configure_windows_console_utf8()
     parser = argparse.ArgumentParser(
         **argument_parser_kwargs(),
         description="Diagnose unpackr runtime requirements and setup.",
@@ -651,8 +675,10 @@ def main() -> None:
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors (also respects NO_COLOR)")
     args = parser.parse_args()
 
+    env_unpackr_no_color = os.environ.get("UNPACKR_NO_COLOR", "").strip().lower() in {"1", "true", "yes", "on"}
     if (
         getattr(args, "no_color", False)
+        or env_unpackr_no_color
         or os.environ.get("NO_COLOR") is not None
         or os.environ.get("TERM", "").strip().lower() == "dumb"
     ):

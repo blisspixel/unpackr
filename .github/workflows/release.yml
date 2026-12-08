@@ -21,6 +21,7 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.tag.outputs.value }}
+      sums_sha256: ${{ steps.checksums.outputs.sums_sha256 }}
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -67,12 +68,15 @@ jobs:
           python -c "import glob, zipfile; from pathlib import PurePosixPath; wheel = glob.glob('dist/unpackr-*.whl')[0]; names = zipfile.ZipFile(wheel).namelist(); tops = {PurePosixPath(n).parts[0] for n in names}; assert tops and all(t == 'unpackr' or t.endswith('.dist-info') for t in tops), tops; assert any(n.endswith('unpackr/config_files/config.json') for n in names); assert any(n.endswith('unpackr/config_files/comments.sample.json') for n in names); assert not any(n.endswith('/comments.json') for n in names); print('Wheel verified:', wheel)"
 
       - name: Generate SHA-256 checksums
+        id: checksums
         working-directory: dist
         run: |
           sha256sum unpackr-*.whl unpackr-*.tar.gz > SHA256SUMS.txt
           for f in unpackr-*.whl unpackr-*.tar.gz; do
             sha256sum "$f" > "${f}.sha256"
           done
+          SUMS_HASH=$(sha256sum SHA256SUMS.txt | awk '{print $1}')
+          echo "sums_sha256=$SUMS_HASH" >> "$GITHUB_OUTPUT"
           cat SHA256SUMS.txt
 
       - name: Upload built release artifacts
@@ -97,7 +101,11 @@ jobs:
 
       - name: Verify checksums before publishing
         working-directory: dist
-        run: sha256sum -c SHA256SUMS.txt
+        env:
+          EXPECTED_SUMS_SHA256: ${{ needs.build.outputs.sums_sha256 }}
+        run: |
+          echo "${EXPECTED_SUMS_SHA256}  SHA256SUMS.txt" | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -111,8 +119,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
+          ASSETS=(dist/unpackr-*.whl dist/unpackr-*.tar.gz dist/SHA256SUMS.txt dist/*.sha256)
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/*
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}"
           else
-            gh release create "$RELEASE_TAG" dist/* --title "Unpackr ${RELEASE_TAG#v}" --generate-notes
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" --title "Unpackr ${RELEASE_TAG#v}" --generate-notes
           fi

@@ -26,7 +26,7 @@ from unpackr.core import Config
 from unpackr.core.junk_rules import decide_release_samples, looks_like_sample
 from unpackr.core.remover import DELETE_MODES, Remover, is_internal
 from unpackr.core.video_processor import VideoProcessor, VideoVerdict
-from unpackr.utils.cli_runtime import existing_file_path
+from unpackr.utils.cli_runtime import configure_windows_console_utf8, existing_file_path
 from unpackr.utils.filesystem_policy import is_linklike
 from unpackr.utils.platform_support import (
     example_destination_path,
@@ -34,7 +34,14 @@ from unpackr.utils.platform_support import (
     resolve_first_available_tool,
     tool_missing_hint,
 )
-from unpackr.utils.presentation import argument_parser_kwargs, format_bytes, removal_past, removal_verb
+from unpackr.utils.presentation import (
+    argument_parser_kwargs,
+    format_bytes,
+    quote_cli_path,
+    removal_past,
+    removal_verb,
+    terminal_width,
+)
 from unpackr.utils.safety import SubprocessSafety
 from unpackr.version import __version__
 
@@ -98,6 +105,18 @@ def _full_file_hash(path: Path) -> str:
     return digest.hexdigest()
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_VALID_MIN_RESOLUTIONS = ("480p", "720p", "1080p", "1440p", "4k", "2160p")
+
+
+def _min_resolution_arg(value: str) -> str:
+    cleaned = value.strip().lower()
+    if cleaned not in _VALID_MIN_RESOLUTIONS:
+        valid = ", ".join(_VALID_MIN_RESOLUTIONS)
+        raise argparse.ArgumentTypeError(f"unsupported resolution '{value}'; expected one of: {valid}")
+    return cleaned
+
+
 class VHealthSummary(TypedDict):
     """The `vhealth --json` output."""
 
@@ -111,6 +130,7 @@ class VHealthSummary(TypedDict):
     samples: NotRequired[list[str]]
     low_quality: NotRequired[list[str]]
     duplicates: NotRequired[list[str]]
+    held: NotRequired[list[str]]
 
 
 def _stdin_is_tty() -> bool:
@@ -194,10 +214,27 @@ class VideoHealthChecker:
 
         found_samples: list[Path] = []
         classify_preview = getattr(self.video_processor, "classify_preview", None)
+        raw_cap = self.config.get("max_sample_duration_seconds", 300)
+        cap = float(raw_cap) if isinstance(raw_cap, (int, float)) else 300.0
         for group in by_parent.values():
             durations: dict[Path, float | None] = {}
             for video in group:
                 durations[video] = self._get_duration(video)
+            if len(group) == 1:
+                # Single-video folder (such as Movie/Sample/movie-sample.mkv): evaluate with
+                # evidence rules directly since decide_release_samples protects a lone main video.
+                video = group[0]
+                duration = durations.get(video)
+                if callable(classify_preview) and classify_preview(duration) is not None:
+                    found_samples.append(video)
+                    continue
+                if looks_like_sample(video, self.config, root=self._active_root):
+                    size_mb = sizes.get(video, 0) / (1024 * 1024)
+                    if (duration is not None and duration <= cap) or (
+                        duration is None and size_mb < self.sample_threshold_mb
+                    ):
+                        found_samples.append(video)
+                continue
             decided = decide_release_samples(group, durations, sizes, self.config, root=self._active_root)
             for video in group:
                 if video in decided:
@@ -310,9 +347,9 @@ class VideoHealthChecker:
                                 )
                                 self.low_res_videos.append((video, resolution))
                             elif tty:
-                                print(f"\r{' ' * 120}\r", end="", flush=True)
+                                print(f"\r{' ' * max(1, terminal_width() - 1)}\r", end="", flush=True)
                         if tty:
-                            print(f"\r{' ' * 120}\r", end="", flush=True)
+                            print(f"\r{' ' * max(1, terminal_width() - 1)}\r", end="", flush=True)
 
                 # Store results
                 self.sample_videos = detected_samples
@@ -404,7 +441,7 @@ class VideoHealthChecker:
                                     status_line += f"  {eta_label}"
                                 status_line += f"  {Fore.CYAN}{spinner}{Style.RESET_ALL} {current_file[:45]}"
 
-                                print(f"\r{' ' * 120}\r{status_line}", end="", flush=True)
+                                print(f"\r{' ' * max(1, terminal_width() - 1)}\r{status_line}", end="", flush=True)
                                 spinner_state[0] += 1
                                 time.sleep(0.1)
 
@@ -458,7 +495,7 @@ class VideoHealthChecker:
                             problems.append((video, result))
 
                     if sys.stdout.isatty():
-                        print(f"\r{' ' * 120}\r", end="", flush=True)
+                        print(f"\r{' ' * max(1, terminal_width() - 1)}\r", end="", flush=True)
                     print(f"{Fore.GREEN}{healthy_count} healthy{Style.RESET_ALL}", end="")
                     if bad_count > 0:
                         print(
@@ -485,6 +522,12 @@ class VideoHealthChecker:
                 ]
                 print(f"\n{Style.DIM}Checking for duplicates...{Style.RESET_ALL}")
                 self._detect_duplicates(remaining_files)
+
+                # Prune confirmed duplicates from healthy/low-res lists so summary totals don't double-count.
+                if self.duplicate_videos:
+                    dupe_paths = {d for d, _, _ in self.duplicate_videos}
+                    self.healthy_videos = [v for v in self.healthy_videos if v not in dupe_paths]
+                    self.low_res_videos = [(v, r) for v, r in self.low_res_videos if v not in dupe_paths]
 
                 if self.duplicate_videos:
                     dupes_to_delete = [
@@ -801,11 +844,15 @@ class VideoHealthChecker:
                 if video_file not in self.sample_videos:
                     self.sample_videos.append(video_file)
                 return f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL} (preview, {verdict.detail.split(' ')[0]})"
+            if video_file in self.sample_videos:
+                return f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL}"
             self.corrupt_videos.append(video_file)
             return f"{Fore.RED}CORRUPT{Style.RESET_ALL}"
 
         # Check if video is low quality (auto-detected: <= 480p or < 1000 kb/s)
         if is_low_quality:
+            if video_file in self.sample_videos:
+                return f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL}"
             if not any(v == video_file for v, _ in self.low_res_videos):
                 self.low_res_videos.append((video_file, resolution))
             return f"{Fore.YELLOW}LOW QUALITY{Style.RESET_ALL} ({quality_reason})"
@@ -899,7 +946,7 @@ class VideoHealthChecker:
                 return None
 
             _success, _stdout, stderr, _code = SubprocessSafety.run_with_timeout(
-                ffmpeg_cmd + ["-protocol_whitelist", "file", "-i", str(video_file)],
+                ffmpeg_cmd + ["-nostdin", "-protocol_whitelist", "file", "-i", str(video_file)],
                 timeout=10,
                 operation=f"Duration check: {video_file.name}",
                 expected_codes=[0, 1],
@@ -929,7 +976,7 @@ class VideoHealthChecker:
                 return None
 
             _success, stdout, stderr, _code = SubprocessSafety.run_with_timeout(
-                ffmpeg_cmd + ["-protocol_whitelist", "file", "-i", str(video_file)],
+                ffmpeg_cmd + ["-nostdin", "-protocol_whitelist", "file", "-i", str(video_file)],
                 timeout=10,
                 operation=f"Resolution check: {video_file.name}",
                 expected_codes=[0, 1],
@@ -992,6 +1039,14 @@ class VideoHealthChecker:
         print(f"  {Fore.YELLOW}Duplicates{Style.RESET_ALL}       {len(self.duplicate_videos)}")
         if self.held_videos:
             print(f"  {Fore.YELLOW}Held (retry){Style.RESET_ALL}     {len(self.held_videos)}")
+        if self.held_videos:
+            existing_held = [v for v in self.held_videos if v.exists()]
+            if existing_held:
+                print(f"{Fore.YELLOW}Held (timed out; kept for retry){Style.RESET_ALL}")
+                for video in existing_held:
+                    print(f"  {video.name} {Style.DIM}({format_bytes(video.stat().st_size)}){Style.RESET_ALL}")
+                print()
+
         if self.potential_duplicates:
             print(f"  {Style.DIM}Potential dupes{Style.RESET_ALL}  {len(self.potential_duplicates)}")
         if self.deleted_videos:
@@ -1038,6 +1093,14 @@ class VideoHealthChecker:
                     print(f"    {Style.DIM}{reason} ({size_text}){Style.RESET_ALL}")
                 print()
 
+        if self.held_videos:
+            existing_held = [v for v in self.held_videos if v.exists()]
+            if existing_held:
+                print(f"{Fore.YELLOW}Held (timed out; kept for retry){Style.RESET_ALL}")
+                for video in existing_held:
+                    print(f"  {video.name} {Style.DIM}({format_bytes(video.stat().st_size)}){Style.RESET_ALL}")
+                print()
+
         if self.potential_duplicates:
             print(f"{Style.DIM}Potential duplicates (kept; review manually){Style.RESET_ALL}")
             for video1, video2, similarity in self.potential_duplicates:
@@ -1080,7 +1143,7 @@ class VideoHealthChecker:
 
         if self.remover is not None and self.remover.quarantined_files > 0 and self.remover.source_root is not None:
             print(
-                f'{Style.DIM}Undo: unpackr restore {self.remover.run_id} --source "{self.remover.source_root}"{Style.RESET_ALL}'
+                f"{Style.DIM}Undo: unpackr restore {self.remover.run_id} --source {quote_cli_path(self.remover.source_root)}{Style.RESET_ALL}"
             )
 
     def _prompt_delete(self, videos: list[Path]) -> None:
@@ -1140,13 +1203,13 @@ class VideoHealthChecker:
                 failed_count += 1
                 logging.warning(f"Skipping unsafe or undeletable video in vhealth: {video} ({e})")
                 if tty:
-                    print(f"\r{' ' * 120}\r", end="", flush=True)
+                    print(f"\r{' ' * max(1, terminal_width() - 1)}\r", end="", flush=True)
                 print(
                     f"  {Style.DIM}[{i}/{len(videos)}]{Style.RESET_ALL} {filename[:50]}... {Fore.RED}failed{Style.RESET_ALL}"
                 )
 
         if tty:
-            print(f"\r{' ' * 120}\r", end="", flush=True)
+            print(f"\r{' ' * max(1, terminal_width() - 1)}\r", end="", flush=True)
         size_label = (
             f"{format_bytes(total_bytes)} moved to quarantine"
             if remover.mode == "quarantine"
@@ -1192,7 +1255,10 @@ def build_vhealth_arg_parser() -> argparse.ArgumentParser:
         help="Automatically remove unhealthy, sample, low-res, and exact-duplicate videos (honors delete_mode)",
     )
     parser.add_argument(
-        "--min-resolution", metavar="RES", help="Flag videos below this resolution (480p, 720p, 1080p, 4k)"
+        "--min-resolution",
+        metavar="RES",
+        type=_min_resolution_arg,
+        help="Flag videos below this resolution (480p, 720p, 1080p, 1440p, 4k, 2160p)",
     )
     parser.add_argument(
         "--skip-samples", action="store_true", help="Skip sample detection, go straight to health check"
@@ -1210,14 +1276,19 @@ def build_vhealth_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     """Main entry point for vhealth command."""
+    configure_windows_console_utf8()
     parser = build_vhealth_arg_parser()
     args = parser.parse_args(argv)
 
     if not args.path:
         parser.error("path is required")
+    if getattr(args, "no", False) and (getattr(args, "delete_bad", False) or getattr(args, "clean", False)):
+        parser.error("--no cannot be combined with --delete-bad or --clean")
 
+    env_unpackr_no_color = os.environ.get("UNPACKR_NO_COLOR", "").strip().lower() in {"1", "true", "yes", "on"}
     if (
         getattr(args, "no_color", False)
+        or env_unpackr_no_color
         or os.environ.get("NO_COLOR") is not None
         or os.environ.get("TERM", "").strip().lower() == "dumb"
     ):
@@ -1235,8 +1306,11 @@ def main(argv: list[str] | None = None) -> None:
             except SystemExit as e:
                 checker, code = None, int(e.code or 0)
                 if code != 0:
-                    lines = [line.strip() for line in buffer.getvalue().splitlines() if line.strip()]
-                    error_text = lines[-1] if lines else f"vhealth exited with code {code}"
+                    cleaned_lines = [
+                        _ANSI_RE.sub("", line).strip() for line in buffer.getvalue().splitlines() if line.strip()
+                    ]
+                    cleaned_lines = [line for line in cleaned_lines if line]
+                    error_text = cleaned_lines[-1] if cleaned_lines else f"vhealth exited with code {code}"
         print(json.dumps(_json_summary(checker, args, code, error=error_text), indent=2))
         sys.exit(code)
     _run(args)
@@ -1267,6 +1341,8 @@ def _json_summary(
         summary["samples"] = [str(video) for video in checker.sample_videos]
         summary["low_quality"] = [str(video) for video, _ in checker.low_res_videos]
         summary["duplicates"] = [str(video) for video, _, _ in checker.duplicate_videos]
+        if checker.held_videos:
+            summary["held"] = [str(video) for video in checker.held_videos]
     return summary
 
 
@@ -1323,9 +1399,12 @@ def _run(args: argparse.Namespace) -> VideoHealthChecker:
     if auto_delete:
         verb_low = removal_verb(delete_mode).lower()
         print(f"{Fore.YELLOW}WARNING:{Style.RESET_ALL} vhealth will automatically {verb_low} ({delete_mode}):")
-        print(f"  {Fore.RED}•{Style.RESET_ALL} Sample and preview videos")
-        print(f"  {Fore.RED}•{Style.RESET_ALL} Duplicate videos (byte-exact copies)")
-        print(f"  {Fore.RED}•{Style.RESET_ALL} Corrupt videos (failed health checks)")
+        if not args.skip_samples:
+            print(f"  {Fore.RED}•{Style.RESET_ALL} Sample and preview videos")
+        if not args.clean:
+            print(f"  {Fore.RED}•{Style.RESET_ALL} Duplicate videos (byte-exact copies)")
+            print(f"  {Fore.RED}•{Style.RESET_ALL} Corrupt videos (failed health checks)")
+            print(f"  {Fore.RED}•{Style.RESET_ALL} Low-quality videos (<= 480p or < 1000 kb/s)")
         if args.min_resolution:
             print(f"  {Fore.RED}•{Style.RESET_ALL} Low-resolution videos (below {args.min_resolution})")
     else:

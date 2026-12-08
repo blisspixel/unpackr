@@ -2,7 +2,7 @@
 
 Unpackr keeps the good content in a messy downloads folder (videos it moves to your library, plus music, photos and documents it leaves in place) and deletes the rest.
 
-Defaults below come from `config_files/config.json` / `Config.DEFAULT_CONFIG` and are overridable.
+Defaults below come from `src/unpackr/config_files/config.json` / `Config.DEFAULT_CONFIG` and are overridable.
 
 ## What Is Preserved
 
@@ -20,7 +20,7 @@ Destination directories are never scanned for cleanup of source leftovers.
 
 For each source subfolder:
 
-1. If it contains videos or archive files (`.rar` / `.7z`), it is a **video folder** (candidate for processing).
+1. If it contains videos, archive files (`.rar`, `.7z`, `.zip` / split volumes), or `.par2` sets next to unrecognized files (possibly obfuscated volumes), it is a **video folder** (candidate for processing).
 2. Else if it holds music, images or documents (at least the thresholds above, default 1), it is a **content folder** (preserved).
 3. Else it is treated as **junk/empty-ish** and may be removed by cleanup passes.
 
@@ -51,5 +51,5 @@ When interrupted, Unpackr can resume with `--resume`:
 ## Operator Tips
 
 - Prefer `--dry-run` / `--show-plan` before live deletes on a new source tree
-- Lower `min_*` thresholds only when you intentionally want smaller collections kept
+- Raise `min_*` thresholds if you want small leftovers (such as a stray poster image) cleaned up too
 - Keep `removable_extensions` conservative; removing `.txt` from the list keeps nfo/txt companions

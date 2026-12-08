@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -21,15 +23,26 @@ from unpackr.utils.updater import (
 )
 
 
+def _make_wheel_bytes(version: str = "1.9.0", name: str = "unpackr") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(f"{name}-{version}.dist-info/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        zf.writestr(f"{name}/__init__.py", "")
+    return buf.getvalue()
+
+
 def _release_payload(
     *,
     tag: str = "v1.9.0",
-    wheel_bytes: bytes = b"fake-wheel-bytes",
+    wheel_bytes: bytes | None = None,
     checksum_override: str | None = None,
     include_checksum_asset: bool = True,
     api_digest: str | None = None,
 ) -> tuple[bytes, dict[str, bytes]]:
-    wheel_name = f"unpackr-{tag.lstrip('v')}-py3-none-any.whl"
+    ver = tag.lstrip("v")
+    if wheel_bytes is None:
+        wheel_bytes = _make_wheel_bytes(ver)
+    wheel_name = f"unpackr-{ver}-py3-none-any.whl"
     wheel_url = f"https://github.com/blisspixel/unpackr/releases/download/{tag}/{wheel_name}"
     sums_url = f"https://github.com/blisspixel/unpackr/releases/download/{tag}/SHA256SUMS.txt"
     digest = checksum_override or hashlib.sha256(wheel_bytes).hexdigest()
@@ -186,7 +199,7 @@ class TestUpdateCommandFlows:
         assert "cancelled" in "\n".join(lines).lower()
 
     def test_verified_install_succeeds_with_sha256_and_api_digest(self, monkeypatch):
-        wheel_bytes = b"PK\x03\x04verified-wheel"
+        wheel_bytes = _make_wheel_bytes("1.9.0")
         good_digest = "sha256:" + hashlib.sha256(wheel_bytes).hexdigest()
         _, files = _release_payload(tag="v1.9.0", wheel_bytes=wheel_bytes, api_digest=good_digest)
         installed: list[list[str]] = []

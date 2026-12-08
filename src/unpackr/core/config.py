@@ -331,8 +331,26 @@ class Config:
             elif "\x00" in log_folder:
                 errors.append("log_folder must not contain null bytes")
 
+        if "animations" in config and config["animations"] not in ("auto", "off", "light", "full"):
+            errors.append(
+                "ERROR: Invalid config value\n"
+                "  Field: animations\n"
+                f"  Value: {config['animations']!r}\n"
+                '  Expected: "auto", "off", "light", or "full"'
+            )
+        if "no_color" in config and not isinstance(config["no_color"], bool):
+            errors.append(
+                f"ERROR: Invalid config value\n  Field: no_color\n  Value: {config['no_color']!r}\n  Expected: true or false"
+            )
+
         self._warn_unknown_keys(config)
         return (len(errors) == 0, errors)
+
+    @classmethod
+    def validate_dict(cls, config: dict[str, Any]) -> tuple[bool, list[str]]:
+        """Validate a parsed JSON configuration dictionary without loading defaults from disk."""
+        validator = cls.__new__(cls)
+        return validator._validate_config(config)
 
     def _warn_unknown_keys(self, config: dict[str, Any]) -> None:
         """Warn about keys that are not in the defaults. Do not block loading."""
@@ -340,8 +358,8 @@ class Config:
             "settle_minutes": "no longer used",
             "notify": "no longer used",
         }
-        # tool_paths is applied and validated, but it has no default value.
-        known = set(self.DEFAULT_CONFIG) | {"tool_paths"}
+        # tool_paths, animations, and no_color are supported optional keys without mandatory defaults.
+        known = set(self.DEFAULT_CONFIG) | {"tool_paths", "animations", "no_color"}
         for key in sorted(config):
             if key in known:
                 continue

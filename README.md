@@ -53,7 +53,7 @@ brew install sevenzip par2 ffmpeg   # provides 7zz
 
 Windows: install [7-Zip](https://www.7-zip.org/), then put `par2` and `ffmpeg` on `PATH` (or set absolute paths in config `tool_paths`).
 
-No root access: the official static `7zz` from [7-zip.org](https://www.7-zip.org/download.html) runs from any folder; set `"tool_paths": {"7z": "/path/to/7zz"}` in your config.
+No root access: the official static `7zz` from [7-zip.org](https://www.7-zip.org/download.html) runs from any folder; set `"tool_paths": {"7z": ["/path/to/7zz"]}` in your config.
 
 Archives: RAR (single, `.partNN.rar`, `.rar` + `.rNN`), 7z (single and `.7z.NNN`) and ZIP (single and spanned `.zNN` + `.zip`) are extracted.
 

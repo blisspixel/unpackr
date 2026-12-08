@@ -26,7 +26,10 @@ def get_user_input(prompt: str) -> Path:
     while True:
         user_input = input(prompt).strip()
         cleaned = clean_path(user_input)
-        path = Path(cleaned)
+        if not cleaned:
+            print(Fore.RED + "Please enter a directory path (cannot be empty)." + Style.RESET_ALL)
+            continue
+        path = Path(cleaned).expanduser()
 
         if path.is_dir():
             return path
@@ -53,7 +56,8 @@ def quick_preflight(
     try:
         import shutil
 
-        _total, _used, free = shutil.disk_usage(destination_dir)
+        disk_target = destination_dir if destination_dir.exists() else destination_dir.parent
+        _total, _used, free = shutil.disk_usage(disk_target)
         free_gib = free // (2**30)
         if free_gib < 5:
             confirmation_warnings.append(f"Very low disk space: {format_bytes(free)} available (may run out)")

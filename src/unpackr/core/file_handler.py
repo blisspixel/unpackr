@@ -542,7 +542,7 @@ class FileHandler:
                 logging.info(f"Folder '{folder}' not deleted: contains symlink or junction '{file.name}'")
                 return False
 
-            if is_internal(file):
+            if is_internal(Path(file.name)):
                 logging.info(f"Folder '{folder}' not deleted: contains internal Unpackr path '{file.name}'")
                 return False
 

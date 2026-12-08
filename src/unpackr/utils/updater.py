@@ -18,11 +18,14 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from unpackr.utils.filesystem_policy import has_parent_traversal, is_absolute_member_path
+from unpackr.utils.platform_support import safe_which
 from unpackr.version import __version__
 
 REPO = "blisspixel/unpackr"
@@ -33,13 +36,13 @@ _TRUSTED_HOSTS = frozenset(
         "github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
-        "codeload.github.com",
     }
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-.+].*)?$")
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _HTTP_TIMEOUT_SECONDS = 20
 _MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB hard ceiling for wheel download
+_MAX_WHEEL_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MiB ceiling against wheel ZIP bombs
 _MAX_CHECKSUM_BYTES = 1024 * 1024  # 1 MiB ceiling for checksum files
 _INSTALLER_TIMEOUT_SECONDS = 300
 
@@ -103,9 +106,21 @@ def _validate_https_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https":
         raise UpdateError(f"Refusing non-HTTPS URL: {url}")
+    if parsed.username or parsed.password:
+        raise UpdateError(f"Refusing URL with embedded credentials: {url}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise UpdateError(f"Refusing malformed URL port: {url}") from exc
+    if port not in (None, 443):
+        raise UpdateError(f"Refusing non-standard HTTPS port {port}: {url}")
     host = (parsed.hostname or "").lower()
     if host not in _TRUSTED_HOSTS:
         raise UpdateError(f"Refusing untrusted host: {host or url}")
+    if host == "github.com" and not parsed.path.startswith(f"/{REPO}/"):
+        raise UpdateError(f"Refusing github.com URL outside {REPO}: {url}")
+    if host == "api.github.com" and not parsed.path.startswith(f"/repos/{REPO}/"):
+        raise UpdateError(f"Refusing api.github.com URL outside {REPO}: {url}")
     return url
 
 
@@ -220,8 +235,12 @@ def fetch_latest_release(
 
 
 def parse_sha256_for_file(checksum_text: str, filename: str, *, allow_bare: bool = True) -> str | None:
-    """Extract the expected lowercase 64-hex SHA-256 digest for ``filename``."""
+    """Extract the expected lowercase 64-hex SHA-256 digest for ``filename``.
+
+    Returns None when no matching digest exists or when conflicting digests are listed.
+    """
     target = Path(filename).name
+    matched: set[str] = set()
     for raw_line in checksum_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -235,12 +254,41 @@ def parse_sha256_for_file(checksum_text: str, filename: str, *, allow_bare: bool
         if len(parts) == 1:
             if allow_bare:
                 # Bare single-digest sidecar (<file>.sha256)
-                return digest
+                matched.add(digest)
             continue
         listed_name = Path(parts[-1].lstrip("*")).name
         if listed_name == target:
-            return digest
-    return None
+            matched.add(digest)
+    return next(iter(matched)) if len(matched) == 1 else None
+
+
+def verify_wheel_archive(wheel_path: Path, expected_version: str) -> None:
+    """Inspect a downloaded wheel for ZIP-bomb bounds, safe member paths, and package METADATA."""
+    try:
+        with zipfile.ZipFile(wheel_path) as zf:
+            total_uncompressed = 0
+            metadata_text: str | None = None
+            for info in zf.infolist():
+                if is_absolute_member_path(info.filename) or has_parent_traversal(info.filename):
+                    raise UpdateError(f"Wheel contains unsafe member path: {info.filename!r}")
+                total_uncompressed += max(0, info.file_size)
+                if total_uncompressed > _MAX_WHEEL_UNCOMPRESSED_BYTES:
+                    raise UpdateError(f"Wheel exceeds {_MAX_WHEEL_UNCOMPRESSED_BYTES} byte uncompressed safety limit")
+                if info.filename.endswith(".dist-info/METADATA") and metadata_text is None:
+                    metadata_text = zf.read(info).decode("utf-8", errors="replace")
+    except zipfile.BadZipFile as exc:
+        raise UpdateError(f"Downloaded wheel {wheel_path.name} is not a valid wheel archive") from exc
+    if not metadata_text:
+        raise UpdateError(f"Downloaded wheel {wheel_path.name} is missing .dist-info/METADATA")
+    headers = {
+        line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip()
+        for line in metadata_text.splitlines()
+        if ":" in line
+    }
+    if headers.get("name", "").lower() != "unpackr":
+        raise UpdateError(f"Wheel package name mismatch: expected 'unpackr', got {headers.get('name')!r}")
+    if headers.get("version", "") != expected_version:
+        raise UpdateError(f"Wheel version mismatch: expected {expected_version!r}, got {headers.get('version')!r}")
 
 
 def verify_sha256(file_path: Path, expected_hex: str) -> bool:
@@ -297,12 +345,12 @@ def detect_install_method(
 def install_command_for(method: str, wheel_path: Path) -> list[str]:
     """Return the package-manager command to install a verified local wheel."""
     if method == "uv":
-        uv_bin = shutil.which("uv")
+        uv_bin = shutil.which("uv") or safe_which("uv")
         if not uv_bin:
             raise UpdateError("uv was not found on PATH; reinstall manually with uv tool install")
         return [uv_bin, "tool", "install", "--force", str(wheel_path)]
     if method == "pipx":
-        pipx_bin = shutil.which("pipx")
+        pipx_bin = shutil.which("pipx") or safe_which("pipx")
         if not pipx_bin:
             raise UpdateError("pipx was not found on PATH; reinstall manually with pipx install --force")
         return [pipx_bin, "install", "--force", str(wheel_path)]
@@ -375,7 +423,9 @@ def run_update(
             write(f"Update available: {current_version} -> {release.tag}")
             write(f"Release notes: {release.html_url}")
             if method == "source":
-                write("Source checkout detected. Update with: git pull && python -m pip install -e .")
+                write(
+                    "Source checkout detected. Update with: git pull (then reinstall in your virtualenv or with uv tool install --reinstall .)"
+                )
             else:
                 write("Run `unpackr update` to download, verify, and install it.")
         return 0
@@ -390,7 +440,9 @@ def run_update(
             write(
                 "Unpackr is running from a source checkout, so `unpackr update` will not overwrite another environment."
             )
-            write("Update your checkout instead: git pull && python -m pip install -e .")
+            write(
+                "Update your checkout instead: git pull (then reinstall in your virtualenv or with uv tool install --reinstall .)"
+            )
         return 0
 
     wheel = release.find_wheel()
@@ -421,14 +473,17 @@ def run_update(
         write(f"Update available: {current_version} -> {release.tag}")
         write(f"Release notes: {release.html_url}")
 
-    confirmed = (
-        confirm(f"Download, verify, and install {wheel.name} via {method}?")
-        if confirm is not None
-        else _prompt_confirm(f"Download, verify, and install {wheel.name} via {method}?", assume_yes=assume_yes)
-    )
+    if confirm is not None:
+        confirmed = confirm(f"Download, verify, and install {wheel.name} via {method}?")
+    elif json_output and not assume_yes:
+        confirmed = False
+    else:
+        confirmed = _prompt_confirm(f"Download, verify, and install {wheel.name} via {method}?", assume_yes=assume_yes)
     if not confirmed:
         payload["status"] = "cancelled"
         if json_output:
+            if confirm is None and not assume_yes:
+                payload["hint"] = "pass --yes to install without prompting"
             write(json.dumps(payload, indent=2))
         else:
             try:
@@ -480,11 +535,14 @@ def run_update(
             if verified_sources == 0:
                 raise UpdateError(f"No checksum available to verify {wheel.name}")
 
+            verify_wheel_archive(wheel_path, release.version)
+
             cmd = install_command_for(method, wheel_path)
             if not json_output:
                 write(f"Installing via {method}...")
             if installer is not None:
                 rc = installer(cmd)
+                installer_detail = ""
             else:
                 try:
                     proc = subprocess.run(
@@ -495,12 +553,16 @@ def run_update(
                         text=json_output,
                     )
                     rc = proc.returncode
+                    raw_err = (proc.stderr or proc.stdout or "").strip() if json_output else ""
+                    installer_detail = f" ({raw_err[-240:]})" if raw_err else ""
                 except subprocess.TimeoutExpired as exc:
                     raise UpdateError(
                         f"Installer timed out after {_INSTALLER_TIMEOUT_SECONDS}s; current installation may need re-check."
                     ) from exc
+                except OSError as exc:
+                    raise UpdateError(f"Could not launch installer: {exc}") from exc
             if rc != 0:
-                raise UpdateError(f"Installer exited with code {rc}; current installation unchanged.")
+                raise UpdateError(f"Installer exited with code {rc}{installer_detail}; current installation unchanged.")
     except UpdateError as exc:
         if json_output:
             payload["status"] = "error"

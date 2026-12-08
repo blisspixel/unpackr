@@ -19,7 +19,12 @@ from unpackr.core.remover import Remover, is_internal
 from unpackr.core.safety_invariants import InvariantEnforcer
 from unpackr.utils.defensive import StateValidator
 from unpackr.utils.error_messages import log_error
-from unpackr.utils.filesystem_policy import containment_violation, is_linklike, normalize_member_path
+from unpackr.utils.filesystem_policy import (
+    containment_violation,
+    delete_tree_safely,
+    is_linklike,
+    normalize_member_path,
+)
 from unpackr.utils.safety import LoopSafety, ProcessTracker, SafetyLimits, SubprocessSafety
 from unpackr.utils.system_check import SystemCheck
 
@@ -88,7 +93,7 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
     first volume; a missing final volume cannot be seen from names alone.
     """
     try:
-        files = sorted(f for f in folder.iterdir() if f.is_file())
+        files = sorted(f for f in folder.iterdir() if f.is_file() and not is_linklike(f))
     except OSError:
         return []
 
@@ -254,19 +259,27 @@ _SEVENZIP_DIAGNOSTIC_PREFIXES = (
     "there is not enough space",
     "no space left on device",
 )
-# Matches both dated entries ("2024-01-01 00:00:00 ....A ...") and entries whose archive
-# omitted timestamps (19 leading spaces before the 5-char Attr column).
+# Matches dated entries ("2024-01-01 00:00:00 ....A ..."), undated entries (19 spaces),
+# and entries whose archive omitted attributes (5 spaces in the Attr column).
 _SEVENZIP_ENTRY_RE = re.compile(
-    r"^(?:\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}|\s{19})\s+(?P<attr>[A-Za-z.]{5})\s+(?P<rest>.*)$"
+    r"^(?:\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}|\s{19})\s+(?P<attr>[A-Za-z. ]{5})\s+(?P<rest>.*)$"
 )
 _SEVENZIP_SEPARATOR_RE = re.compile(r"^\s*-{5,}(?:\s+-{3,})*\s*$")
+_SEVENZIP_REST_RE = re.compile(r"^(?P<size>\d+)(?:\s+(?P<comp>\d+))?\s+(?P<name>.+)$")
 _LOOKS_LIKE_DRIVE_PATH = re.compile(r"^[a-zA-Z]:[\\/]")
 
 
-def _normalized_member_suffix(member_path: str) -> str:
-    """Return lowercased file suffix after stripping trailing dots/spaces (Windows NTFS normalization)."""
-    leaf = Path(member_path.replace("\\", "/")).name.rstrip(". ")
-    return Path(leaf).suffix.lower()
+def _has_dangerous_segment(member_path: str, dangerous: set[str]) -> bool:
+    """Return True if the leaf or any directory segment has a dangerous extension (e.g. macOS .app bundle)."""
+    normalized = member_path.replace("\\", "/")
+    parts = [p.rstrip(". ") for p in normalized.split("/") if p and p not in (".", "..")]
+    if not parts:
+        return False
+    if Path(parts[-1]).suffix.lower() in dangerous:
+        return True
+    # Directory-based executable bundles (e.g. Movie.app/Contents/MacOS/payload).
+    dir_dangerous = dangerous & {".app"}
+    return any(Path(part).suffix.lower() in dir_dangerous for part in parts[:-1])
 
 
 def _looks_like_path_segment(segment: str) -> bool:
@@ -325,6 +338,10 @@ def _extract_7z_diagnostics(stdout: str, stderr: str) -> list[str]:
                 and not _looks_like_path_segment(parts[1])
             ):
                 diagnostics.append(parts[1].lower())
+        elif len(parts) >= 2 and not _looks_like_path_segment(parts[1]):
+            # Archive-level errors ("ERROR: C:\Downloads\bad.rar : Cannot open the file as archive")
+            # put the archive path in parts[0] and the diagnostic reason in parts[1].
+            diagnostics.append(parts[1].lower())
     return diagnostics
 
 
@@ -690,8 +707,11 @@ class ArchiveProcessor:
                     )
                     return outcome("extracted", "archive_extracted", f"{file_size_mb:.1f}MiB in {elapsed:.1f}s")
             finally:
-                if stage_dir.exists():
-                    shutil.rmtree(stage_dir, ignore_errors=True)
+                if os.path.lexists(stage_dir):
+                    try:
+                        delete_tree_safely(stage_dir)
+                    except OSError:
+                        shutil.rmtree(stage_dir, ignore_errors=True)
 
             status, reason_code, reason = classify_extract_failure(
                 stdout or "", stderr or "", code, extraction_timeout, success=success
@@ -715,7 +735,7 @@ class ArchiveProcessor:
             return outcome("held", "archive_extract_error", str(e)[:200])
 
     def _inspect_staged_tree(self, stage_dir: Path, target_folder: Path) -> tuple[str, str] | None:
-        """Verify extracted staged output contains no symlinks, internal paths, or dangerous files."""
+        """Verify extracted staged output contains no symlinks, hardlinks, internal paths, dangerous files, or destination conflicts."""
         dangerous = set(dangerous_extensions(self.config))
         stage_root = stage_dir.resolve()
         for current, dirs, files in os.walk(stage_dir, topdown=True, followlinks=False):
@@ -727,23 +747,34 @@ class ArchiveProcessor:
                     return "archive_unsafe_paths", f"archive extracted a symlink or reparse point ({rel})"
                 if is_internal(rel):
                     return "archive_unsafe_paths", f"archive extracted an internal state path ({rel})"
+                violation = containment_violation(rel.as_posix(), target_folder)
+                if violation:
+                    return "archive_unsafe_paths", violation
                 try:
                     entry.resolve(strict=False).relative_to(stage_root)
                 except ValueError:
                     return "archive_unsafe_paths", f"staged entry escapes extraction root ({rel})"
-                if name in files and _normalized_member_suffix(name) in dangerous:
+                if _has_dangerous_segment(rel.as_posix(), dangerous):
                     return "archive_dangerous_member", f"archive extracted dangerous member ({rel})"
-            # Never allow promotion to overwrite an existing linklike destination directory.
-            for dname in dirs:
-                dest = target_folder / (current_path / dname).relative_to(stage_dir)
-                if os.path.lexists(dest) and is_linklike(dest):
-                    return "archive_unsafe_paths", f"destination path is a symlink or junction ({dest.name})"
+                if name in files:
+                    try:
+                        if entry.lstat().st_nlink > 1:
+                            return "archive_unsafe_paths", f"archive extracted a hardlink ({rel})"
+                    except OSError:
+                        return "archive_unsafe_paths", f"cannot inspect staged file ({rel})"
+                # Check destination collisions BEFORE promotion touches target_folder.
+                dest = target_folder / rel
+                if os.path.lexists(dest):
+                    if name in dirs and (is_linklike(dest) or not dest.is_dir()):
+                        return "archive_unsafe_paths", f"destination path conflicts with staged directory ({rel})"
+                    if name in files and (is_linklike(dest) or dest.is_dir()):
+                        return "archive_unsafe_paths", f"destination path conflicts with staged file ({rel})"
         return None
 
     @staticmethod
     def _promote_staged_tree(stage_dir: Path, target_folder: Path, *, protected_names: set[str] | None = None) -> None:
         """Move verified extracted entries from ``stage_dir`` into ``target_folder`` safely."""
-        protected = protected_names or set()
+        _ = protected_names
         for entry in list(stage_dir.iterdir()):
             if is_linklike(entry) or is_internal(Path(entry.name)):
                 continue
@@ -757,17 +788,15 @@ class ArchiveProcessor:
                         raise RuntimeError(f"Refusing to overwrite non-directory or link at {dest}")
                     shutil.move(str(entry), str(dest))
             else:
-                if entry.name.lower() in protected and os.path.lexists(dest):
-                    # Avoid overwriting an archive's own volume name before _delete_volumes runs.
+                if os.path.lexists(dest):
+                    if is_linklike(dest) or dest.is_dir():
+                        raise RuntimeError(f"Refusing to overwrite existing directory or link at {dest}")
+                    # Preserve pre-existing files (including archive volumes and sibling releases).
                     stem, suffix = dest.stem, dest.suffix
                     counter = 1
                     while os.path.lexists(dest):
                         dest = target_folder / f"{stem}.extracted{counter}{suffix}"
                         counter += 1
-                if os.path.lexists(dest):
-                    if is_linklike(dest) or dest.is_dir():
-                        raise RuntimeError(f"Refusing to overwrite existing directory or link at {dest}")
-                    dest.unlink()
                 shutil.move(str(entry), str(dest))
 
     def _delete_volumes(self, volumes: list[Path]) -> None:
@@ -792,7 +821,9 @@ class ArchiveProcessor:
         """
         self.last_par2 = Par2Outcome("none", "", "")
         try:
-            par2_files = sorted(f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".par2")
+            par2_files = sorted(
+                f for f in folder.iterdir() if f.is_file() and not is_linklike(f) and f.suffix.lower() == ".par2"
+            )
         except OSError as e:
             self.last_par2 = Par2Outcome("error", "par2_tool_error", f"could not list folder: {e}")
             return False
@@ -938,6 +969,7 @@ class ArchiveProcessor:
             unsafe_password: dict[str, str] = {}
             dangerous = set(dangerous_extensions(self.config))
             name_col: list[int] = []
+            sep_count = [0]
             unpacked_state: dict[str, int] = {"bytes": 0, "entries": 0}
 
             def check_line(line: str) -> bool:
@@ -947,11 +979,12 @@ class ArchiveProcessor:
                 # Match actual archive entry rows FIRST so filenames containing "Date", "Path",
                 # or "---" can never bypass containment or dangerous-extension validation.
                 entry_match = _SEVENZIP_ENTRY_RE.match(line)
-                if entry_match is None:
+                if entry_match is None or sep_count[0] >= 2:
                     if "Date" in line and "Name" in line and "Attr" in line:
                         name_col[:] = [line.index("Name")]
                         return True
                     if _SEVENZIP_SEPARATOR_RE.match(line):
+                        sep_count[0] += 1
                         return True
                     # Only inspect non-entry diagnostic lines for password errors so a member
                     # filename containing "wrong password" cannot trigger a false positive.
@@ -973,18 +1006,23 @@ class ArchiveProcessor:
                     unpacked_state["bytes"] += int(rest_parts[0])
                     unpacked_state["entries"] += 1
 
-                if name_col and len(line) > name_col[0]:
+                # Use fixed Name column only when Size/Compressed did not overflow into it;
+                # otherwise parse Size/Compressed/Name from `rest` so >12-digit sizes cannot
+                # smuggle leading digits into `file_path` to bypass traversal checks.
+                column_clean = bool(
+                    name_col and len(line) > name_col[0] and (name_col[0] == 0 or line[name_col[0] - 1].isspace())
+                )
+                if column_clean:
                     file_path = line[name_col[0] :].rstrip("\r\n")
                 else:
-                    parts = line.split()
-                    if len(parts) < 6:
-                        # Solid archive or directory entry without compressed column:
-                        # Date Time Attr Size Name...
+                    rest_match = _SEVENZIP_REST_RE.match(rest.lstrip())
+                    if rest_match:
+                        file_path = rest_match.group("name").rstrip("\r\n")
+                    else:
+                        parts = line.split()
                         if len(parts) < 5:
                             return True
-                        file_path = " ".join(parts[4:])
-                    else:
-                        file_path = " ".join(parts[5:])
+                        file_path = " ".join(parts[5:] if len(parts) >= 6 else parts[4:])
 
                 if not file_path:
                     return True
@@ -997,7 +1035,7 @@ class ArchiveProcessor:
                 if normalized_rel and is_internal(Path(normalized_rel)):
                     unsafe["reason"] = f"internal state path {file_path}"
                     return False
-                if _normalized_member_suffix(file_path) in dangerous:
+                if _has_dangerous_segment(file_path, dangerous):
                     unsafe["reason"] = f"dangerous member {file_path}"
                     unsafe["dangerous"] = "1"
                     return False

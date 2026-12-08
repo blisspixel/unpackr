@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 from unpackr.core.remover import list_runs, restore_run
-from unpackr.utils.presentation import argument_parser_kwargs, format_bytes
+from unpackr.utils.presentation import argument_parser_kwargs, format_bytes, quote_cli_path
 from unpackr.utils.updater import run_update
 
 SUBCOMMANDS = ("runs", "restore", "update")
@@ -101,14 +101,25 @@ def run_subcommand(argv: list[str]) -> int:
         if not infos:
             write(f"No runs recorded in {args.source}")
             return 0
+        total_q_files = 0
+        total_q_bytes = 0
+        q_runs = 0
         for i in infos:
             counts = ", ".join(f"{k} {v}" for k, v in sorted(i.counts.items())) or "no actions"
+            file_word = "file" if i.quarantine_files == 1 else "files"
             held = (
-                f"{i.quarantine_files} files, {_human_mb(i.quarantine_bytes)} in quarantine"
+                f"{i.quarantine_files} {file_word}, {_human_mb(i.quarantine_bytes)} in quarantine"
                 if i.quarantine_files
                 else ""
             )
+            if i.quarantine_files:
+                total_q_files += i.quarantine_files
+                total_q_bytes += i.quarantine_bytes
+                q_runs += 1
             write(f"{i.run_id}  {counts}" + (f"  ({held})" if held else ""))
+        if q_runs > 1:
+            total_word = "file" if total_q_files == 1 else "files"
+            write(f"Total in quarantine: {total_q_files} {total_word}, {_human_mb(total_q_bytes)} across {q_runs} runs")
         return 0
 
     if args.command == "update":
@@ -137,7 +148,7 @@ def run_subcommand(argv: list[str]) -> int:
             write(json.dumps({"run_id": run_id, "dry_run": args.dry_run, "error": str(e)}, indent=2))
         else:
             write(str(e))
-            write(f'Run `unpackr runs --source "{args.source}"` to see recorded run IDs.')
+            write(f"Run `unpackr runs --source {quote_cli_path(args.source)}` to see recorded run IDs.")
         return 1
 
     if args.json:
@@ -149,7 +160,10 @@ def run_subcommand(argv: list[str]) -> int:
         )
     else:
         verb = "Would restore" if args.dry_run else "Restored"
-        write(f"{verb} {len(result.restored)} item(s) from run {run_id}")
+        if args.path and not result.restored and not result.skipped:
+            write(f"No entries in run {run_id} matched --path {args.path!r}")
+        else:
+            write(f"{verb} {len(result.restored)} item(s) from run {run_id}")
         for line in result.restored:
             write(f"  + {line}")
         if result.skipped:

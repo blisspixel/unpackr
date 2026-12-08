@@ -221,7 +221,7 @@ class VideoProcessor:
         """Read the container duration without decoding (fast, read-only)."""
         try:
             _ok, _out, stderr, _code = SubprocessSafety.run_with_timeout(
-                self._ffmpeg_cmd() + ["-hide_banner", "-protocol_whitelist", "file", "-i", str(video_file)],
+                self._ffmpeg_cmd() + ["-nostdin", "-hide_banner", "-protocol_whitelist", "file", "-i", str(video_file)],
                 timeout=10,
                 operation=f"Video metadata check: {video_file.name}",
                 expected_codes=[0, 1],
@@ -299,7 +299,7 @@ class VideoProcessor:
             # Step 1: container metadata (ffmpeg prints it to stderr and exits 1 without an output).
             logging.debug(f"Checking video metadata: {video_file.name}")
             meta_success, _stdout, stderr, meta_code = SubprocessSafety.run_with_timeout(
-                ffmpeg_cmd + ["-protocol_whitelist", "file", "-i", str(video_file)],
+                ffmpeg_cmd + ["-nostdin", "-protocol_whitelist", "file", "-i", str(video_file)],
                 timeout=10,
                 operation=f"Video metadata check: {video_file.name}",
                 expected_codes=[0, 1],
@@ -371,6 +371,7 @@ class VideoProcessor:
             success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
                 ffmpeg_cmd
                 + [
+                    "-nostdin",
                     "-v",
                     "error",
                     "-nostats",
@@ -381,7 +382,7 @@ class VideoProcessor:
                     "-i",
                     str(video_file),
                     "-map",
-                    "0:v:0",
+                    "0:V:0",
                     "-c:v",
                     "copy",
                     "-f",

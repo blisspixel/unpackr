@@ -26,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
-from unpackr.utils.filesystem_policy import is_linklike
+from unpackr.utils.filesystem_policy import delete_tree_safely, is_linklike
 from unpackr.utils.presentation import format_bytes
 from unpackr.utils.trash import send_to_trash
 
@@ -48,8 +48,13 @@ def validate_run_id(run_id: str) -> str:
 
 
 def is_internal(path: Path) -> bool:
-    """True for Unpackr's own state under the source (quarantine, journals, resume state)."""
-    return any(part.startswith(INTERNAL_PREFIX) for part in path.parts)
+    """True for Unpackr's own state under the source (quarantine, journals, resume state).
+
+    Matches case-insensitively and ignores trailing Windows dots/spaces so archives
+    cannot poison ``.unpackr-runs`` or ``.unpackr-state.json`` on NTFS/APFS.
+    """
+    prefix = INTERNAL_PREFIX.casefold()
+    return any(part.rstrip(". ").casefold().startswith(prefix) for part in path.parts)
 
 
 def _run_id_exists(source_root: Path, run_id: str) -> bool:
@@ -109,6 +114,7 @@ class RunJournal:
     """
 
     def __init__(self, source_root: Path, run_id: str) -> None:
+        validate_run_id(run_id)
         self.path = source_root / RUNS_DIR / f"{run_id}.jsonl"
         self.pending_dir = source_root / RUNS_DIR / f"{run_id}.pending"
         self.run_id = run_id
@@ -132,8 +138,10 @@ class RunJournal:
             if is_linklike(probe):
                 raise RecoveryPrepareError(f"refusing to use symlink/junction for recovery state: {probe}")
             resolved = probe.resolve()
-            if os.path.commonpath([str(resolved), str(root)]) != str(root):
-                raise RecoveryPrepareError(f"recovery path escapes the source tree: {path}")
+            try:
+                resolved.relative_to(root)
+            except ValueError as exc:
+                raise RecoveryPrepareError(f"recovery path escapes the source tree: {path}") from exc
 
     def _atomic_write(self, path: Path, entry: dict[str, Any]) -> None:
         self._refuse_symlink(path.parent)
@@ -263,6 +271,8 @@ class Remover:
             raise ValueError("quarantine mode needs a source root")
         if not self.run_id:
             self.run_id = new_run_id(source_root=self.source_root)
+        else:
+            validate_run_id(self.run_id)
         if self.journal is None and self.source_root is not None:
             self.journal = RunJournal(self.source_root, self.run_id)
 
@@ -368,9 +378,15 @@ class Remover:
         if self.mode == "quarantine":
             if self.source_root is not None:
                 quarantine_root = self.source_root / QUARANTINE_DIR
-                if is_linklike(quarantine_root):
+                if is_linklike(quarantine_root) or (
+                    self.quarantine_dir is not None and is_linklike(self.quarantine_dir)
+                ):
                     raise RecoveryPrepareError(f"refusing to quarantine through symlink/junction {quarantine_root}")
             target = self._quarantine_target(path)
+            if self.source_root is not None and not _path_stays_within(
+                target.parent, (self.source_root / QUARANTINE_DIR).resolve()
+            ):
+                raise RecoveryPrepareError(f"quarantine target escapes quarantine root: {target}")
             action_id = self._prepare(
                 {
                     "op": "quarantined",
@@ -402,7 +418,14 @@ class Remover:
                     src_files, _src_bytes = _tree_size(path)
                     if src_files >= files:
                         _discard_partial(target)
-                self._fail_relocation(action_id, path)
+                if os.path.lexists(target):
+                    # Partial files survived in quarantine target: keep prepared record for restore!
+                    self.recovery_unconfirmed = True
+                    logging.error(
+                        f"Partial relocation kept in quarantine at {target}; leaving prepared recovery record intact"
+                    )
+                else:
+                    self._fail_relocation(action_id, path)
                 raise
             self.quarantined_files += files
             self.quarantined_bytes += size
@@ -448,7 +471,7 @@ class Remover:
             if permanent is not None:
                 permanent(path)
             elif path.is_dir() and not is_linklike(path):
-                shutil.rmtree(path)
+                delete_tree_safely(path)
             else:
                 path.unlink()
         except Exception:
@@ -592,12 +615,16 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
         validate_run_id(run_id)
     except ValueError as exc:
         raise FileNotFoundError(str(exc)) from exc
-    journal = source_root / RUNS_DIR / f"{run_id}.jsonl"
-    pending = source_root / RUNS_DIR / f"{run_id}.pending"
+    runs_root = source_root / RUNS_DIR
+    qroot_raw = source_root / QUARANTINE_DIR
+    if is_linklike(runs_root) or is_linklike(qroot_raw):
+        raise FileNotFoundError(f"Refusing to restore through symlinked internal directory in {source_root}")
+    journal = runs_root / f"{run_id}.jsonl"
+    pending = runs_root / f"{run_id}.pending"
     if not journal.is_file() and not pending.is_dir():
-        raise FileNotFoundError(f"No journal for run {run_id} in {source_root / RUNS_DIR}")
+        raise FileNotFoundError(f"No journal for run {run_id} in {runs_root}")
     source_resolved = source_root.resolve()
-    quarantine_root = (source_root / QUARANTINE_DIR).resolve()
+    run_quarantine_root = (qroot_raw / run_id).resolve()
     result = RestoreResult()
 
     for entry in reversed(load_run_entries(source_root, run_id)):
@@ -611,13 +638,15 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
             if not _path_stays_within(src, source_resolved):
                 result.skipped.append(f"{label}: restore target escapes source directory")
                 continue
-            if is_linklike(dst):
-                result.skipped.append(f"{label}: quarantine entry is a symlink or junction")
-                continue
             try:
-                dst.resolve().relative_to(quarantine_root)
+                rel_src = src.resolve(strict=False).relative_to(source_resolved)
             except ValueError:
-                result.skipped.append(f"{label}: quarantine path is outside {QUARANTINE_DIR}")
+                rel_src = Path(src.name)
+            if is_internal(rel_src):
+                result.skipped.append(f"{label}: refusing to restore into internal Unpackr path")
+                continue
+            if not _path_stays_within(dst, run_quarantine_root):
+                result.skipped.append(f"{label}: quarantine path is outside {QUARANTINE_DIR}/{run_id}")
                 continue
             if not os.path.lexists(dst):
                 result.skipped.append(f"{label}: no longer in quarantine (purged?)")
@@ -633,16 +662,27 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
             if not _path_stays_within(src, source_resolved):
                 result.skipped.append(f"{label}: restore target escapes source directory")
                 continue
+            try:
+                rel_src = src.resolve(strict=False).relative_to(source_resolved)
+            except ValueError:
+                rel_src = Path(src.name)
+            if is_internal(rel_src):
+                result.skipped.append(f"{label}: refusing to restore into internal Unpackr path")
+                continue
             if is_linklike(dst):
                 result.skipped.append(f"{label}: destination entry is a symlink or junction")
                 continue
             if not dst.exists():
                 result.skipped.append(f"{label}: no longer at {dst}")
                 continue
+            if not dst.is_file():
+                result.skipped.append(f"{label}: refusing to restore non-file destination {dst}")
+                continue
+            if "bytes" not in entry or "mtime" not in entry:
+                result.skipped.append(f"{label}: move record lacks size/mtime verification")
+                continue
             stat = dst.stat()
-            if ("bytes" in entry and stat.st_size != entry["bytes"]) or (
-                "mtime" in entry and abs(stat.st_mtime - entry["mtime"]) > 2
-            ):
+            if stat.st_size != entry["bytes"] or abs(stat.st_mtime - entry["mtime"]) > 2:
                 result.skipped.append(f"{label}: {dst} changed since the run")
                 continue
             if os.path.lexists(src):
@@ -701,7 +741,11 @@ def purge_quarantine(source_root: Path, retention_days: int, now: datetime | Non
             logging.warning(f"Keeping quarantined run {run_dir.name}: its recovery record is incomplete")
             continue
         _files, size = _tree_size(run_dir)
-        shutil.rmtree(run_dir)
+        try:
+            delete_tree_safely(run_dir)
+        except OSError as exc:
+            logging.warning(f"Skipping quarantined run {run_dir.name} during purge: {exc}")
+            continue
         removed += 1
         freed += size
         logging.info(f"Purged quarantined run {run_dir.name} ({format_bytes(size)})")
@@ -714,7 +758,7 @@ def _discard_partial(path: Path) -> None:
         if is_linklike(path) or path.is_file():
             path.unlink()
         elif path.is_dir():
-            shutil.rmtree(path)
+            delete_tree_safely(path)
     except OSError as exc:
         logging.error(f"Could not remove partial relocation {path}: {exc}")
 

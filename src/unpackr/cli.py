@@ -302,7 +302,7 @@ class WorkPlan:
             print(f"{Fore.YELLOW}FOLDERS TO PROCESS ({len(self.video_folders)} folders):{Style.RESET_ALL}")
             print(
                 f"{paint('muted', 'Each is processed: PAR2 verify/repair (if present) -> extract archive sets -> ')}"
-                f"{paint('muted', 'validate videos -> move good videos -> ' + past + ' what is left')}\n"
+                f"{paint('muted', 'validate videos -> move good videos -> ' + verb.lower() + ' what is left')}\n"
             )
             for item in self.video_folders:
                 folder = item["path"]
@@ -365,7 +365,7 @@ class WorkPlan:
         )
         print(f"  Preserve: {len(self.content_folders)} folders (will not be {past})")
         print(
-            f"  Remove: {len(self.junk_folders) - len(self.junk_kept)} junk-only folders  |  "
+            f"  {verb}: {len(self.junk_folders) - len(self.junk_kept)} junk-only folders  |  "
             f"Keep as-is: {len(self.junk_kept)}  |  Loose videos: {len(self.loose_videos)}"
         )
         print(f"{paint('accent', rule())}\n")
@@ -424,6 +424,8 @@ class UnpackrApp:
         self.archive_processor = ArchiveProcessor(config, process_tracker=self)
         self.video_processor = VideoProcessor(config, process_tracker=self)
         self.dry_run = False  # Set to True for dry-run mode
+        self.planning_only = False  # True during --dry-run or --show-plan (no disk writes/renames)
+        self.incomplete_folders: list[Path] = []  # Folders with holds/errors/move failures needing retry
         self.dry_run_plan: DryRunPlan | None = None  # DryRunPlan for collecting operations in dry-run mode
         self.start_time: float | None = None
         self.work_plan: WorkPlan | None = None
@@ -559,7 +561,12 @@ class UnpackrApp:
                 # Only duplicate-download suffixes such as "video.mp4.1" are renamed. Anything else
                 # after a video extension ("x.mkv.part" still downloading, "x.mkv.exe" bait) is left
                 # as is, and a dry run renames nothing.
-                if is_regular_file and not getattr(self, "dry_run", False):
+                if (
+                    is_regular_file
+                    and not is_linklike(file)
+                    and not getattr(self, "dry_run", False)
+                    and not getattr(self, "planning_only", False)
+                ):
                     match = _NUMBERED_VIDEO_SUFFIX.search(file.name)
                     if match:
                         new_name = file.name[: match.start(1) + len(match.group(1))]
@@ -702,7 +709,7 @@ class UnpackrApp:
                 plan.add_loose_video(item)
 
         if not getattr(self, "plain_progress", False):
-            sys.stdout.write("\r" + " " * 80 + "\r")
+            sys.stdout.write("\r" + " " * max(1, terminal_width() - 1) + "\r")
 
         plan.calculate_time_estimate()
         self.work_plan = plan
@@ -1109,9 +1116,19 @@ class UnpackrApp:
         if not par2.ok and par2.status != "unavailable":
             self._note("warning", folder, "", par2.reason_code, f"{par2.detail}; 7-Zip's CRC check passed")
         try:
-            par2_files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".par2"]
+            par2_files = [
+                f for f in folder.iterdir() if f.is_file() and not is_linklike(f) and f.suffix.lower() == ".par2"
+            ]
         except OSError:
             return True
+        held_reason = getattr(getattr(self, "file_handler", None), "held_reason", None)
+        if callable(held_reason) and any(held_reason(p) is not None for p in par2_files):
+            # Another archive set in this folder held the PAR2 files for retry; keep them intact.
+            return True
+        if had_sets:
+            outcomes = getattr(getattr(self, "archive_processor", None), "last_outcomes", ())
+            if any(getattr(o, "status", "") in ("held", "blocked") for o in outcomes):
+                return True
         for path in par2_files:
             self._record(path, "deleted", "par2_cleanup", "content verified and extracted")
         if not self.dry_run:
@@ -1546,7 +1563,8 @@ class UnpackrApp:
                 for f in self._release_files(folder)
                 if f.suffix.lower() in video_exts and f not in getattr(self, "release_samples", {})
             ]
-            release_single_video = len(non_sample_videos) <= 1
+            # Leave as None when 0 videos exist yet (archives inside subfolders may extract multiple episodes).
+            release_single_video = (len(non_sample_videos) == 1) if non_sample_videos else None
 
         for idx, video_file in enumerate(video_files, 1):
             folder_context = f"[{folder.name[:30]}]" if len(folder.name) > 30 else f"[{folder.name}]"
@@ -1941,7 +1959,9 @@ class UnpackrApp:
             video_files = self.file_handler.find_video_files(subfolder)
             # Track total videos found (before processing)
             self.stats["videos_found"] += len(video_files)
-            sub_single_video = single_video if single_video is not None else len(video_files) <= 1
+            sub_single_video = (
+                False if len(video_files) > 1 else (single_video if single_video is not None else len(video_files) <= 1)
+            )
             for video_file in video_files:
                 self._handle_video(video_file, destination_dir, single_video=sub_single_video)
 
@@ -2102,6 +2122,8 @@ class UnpackrApp:
                 )
                 if run_state is not None and folder_clean and not getattr(self, "dry_run", False):
                     run_state.mark_completed(folder)
+                elif not folder_clean and hasattr(self, "incomplete_folders"):
+                    self.incomplete_folders.append(folder)
 
                 # Mark progress for stuck detection
                 self.stuck_detector.mark_progress()
@@ -2144,9 +2166,6 @@ class UnpackrApp:
 
         finally:
             self.stop_spinner_thread()
-            renderer = getattr(self, "renderer", None)
-            if renderer is not None:
-                renderer.stop()
 
             # Print dry-run summary if in dry-run mode
             if self.dry_run and self.dry_run_plan:
@@ -2326,12 +2345,16 @@ class UnpackrApp:
             f"{folders_deleted} cleaned, {empty_deleted} empty, "
             f"{paint('warning', str(self.stats['folders_preserved']))} preserved"
         )
+        failed_part = (
+            f", {paint('error', str(self.stats['videos_failed']))} failed"
+            if self.stats["videos_failed"] != self.stats["videos_corrupt"]
+            else ""
+        )
         print(
             f"  {paint('muted', 'videos')} {self.stats['videos_found']} found, "
             f"{paint('success', str(self.stats['videos_moved']))} moved, "
             f"{paint('warning', str(self.stats['videos_sample']))} samples, "
-            f"{paint('error', str(self.stats['videos_corrupt']))} damaged, "
-            f"{paint('error', str(self.stats['videos_failed']))} failed"
+            f"{paint('error', str(self.stats['videos_corrupt']))} damaged{failed_part}"
         )
         print(
             f"  {paint('muted', 'archives')} {paint('success', str(self.stats['rars_extracted']))} extracted, "
@@ -2362,14 +2385,28 @@ class UnpackrApp:
             retention = getattr(getattr(self, "config", None), "quarantine_retention_days", 14)
             if not isinstance(retention, int):
                 retention = 14
-            if mode == "quarantine":
+            is_dry = bool(getattr(self, "dry_run", False))
+            if is_dry:
+                dry_plan = getattr(self, "dry_run_plan", None)
+                freed = sum(size for _, size in getattr(dry_plan, "archives_to_extract", ())) if dry_plan else 0
+            elif mode == "quarantine":
                 freed = int(getattr(remover, "quarantined_bytes", 0) or 0)
             else:
                 freed = int(getattr(remover, "removed_bytes", 0) or 0)
             folders_cleaned = self.stats["folders_deleted"] + self.stats["empty_folders_deleted"]
             source_text = shorten_path(source_root)
             quoted_source = quote_cli_path(source_text)
-            restore = f"unpackr restore latest --source {quoted_source}"
+            run_id_for_restore = getattr(remover, "run_id", None) or "latest"
+            made_changes = (
+                int(getattr(remover, "quarantined_files", 0) or 0) > 0
+                or int(getattr(remover, "removed_files", 0) or 0) > 0
+                or int(self.stats["videos_moved"]) > 0
+            )
+            restore = (
+                f"unpackr restore {run_id_for_restore} --source {quoted_source}"
+                if (is_dry or remover is None or made_changes)
+                else ""
+            )
             width = min(100, max(40, terminal_width() - 4))
             for label, text, role in receipt_lines(
                 folders=folders_cleaned,
@@ -2426,10 +2463,11 @@ class UnpackrApp:
                     f"  {Style.DIM}Tip: After resolving the items above, re-run with --resume to finish only what was held.{Style.RESET_ALL}"
                 )
 
-        # Suggest vhealth for collection maintenance if videos were processed
-        if self.stats["videos_moved"] > 0 and self.destination_dir:
+        # Suggest vhealth for collection maintenance if videos were actually moved
+        if self.stats["videos_moved"] > 0 and self.destination_dir and not getattr(self, "dry_run", False):
+            quoted_dest = quote_cli_path(self.destination_dir)
             print(
-                f"\n  {Style.DIM}Tip: Run 'vhealth \"{self.destination_dir}\"' to check for duplicates, samples, and corruption{Style.RESET_ALL}"
+                f"\n  {Style.DIM}Tip: Run 'vhealth {quoted_dest}' to check for duplicates, samples, and corruption{Style.RESET_ALL}"
             )
 
 
@@ -2668,6 +2706,7 @@ def main() -> None:
             app = UnpackrApp(config)
             app.renderer = create_renderer(mode=animation_mode, no_color=no_color)
             app.dry_run = args.dry_run
+            app.planning_only = bool(args.dry_run or args.show_plan)
             if args.dry_run:
                 app.dry_run_plan = DryRunPlan()  # Initialize plan collector
                 print(f"{Fore.YELLOW}[DRY-RUN MODE] No files will be modified{Style.RESET_ALL}")
@@ -2684,9 +2723,6 @@ def main() -> None:
         state_path = default_state_path(source_dir)
         runtime_app.run_state = RunState.load(state_path) if runtime_app.resume_enabled else RunState(path=state_path)
         runtime_app.run_state.configure(source_dir, destination_dir)
-        if not runtime_app.dry_run and not runtime_app.resume_enabled:
-            # A fresh live run starts a clean checkpoint rather than leaving stale resume state behind.
-            runtime_app.run_state.clear()
         if runtime_app.resume_enabled:
             logging.info(f"Resume enabled; state file: {state_path}")
 
@@ -2739,7 +2775,7 @@ def main() -> None:
         print(f"  Mode:        {mode}")
         print(f"  Source:      {Fore.CYAN}{source_dir}{Style.RESET_ALL}")
         print(f"  Destination: {Fore.CYAN}{destination_dir}{Style.RESET_ALL}")
-        print(f"  Log:         {log_file.name}")
+        print(f"  Log:         {shorten_path(log_file)}")
         print(f"  Post-check:  vhealth {vhealth_mode}")
         delete_mode = getattr(config, "delete_mode", "quarantine")
         if not isinstance(delete_mode, str):
@@ -2772,19 +2808,23 @@ def main() -> None:
             logging.info("User cancelled operation")
             emit_json_and_exit(0, "cancelled", cancelled=True)
 
-        # Initial cleanup: delete empty folders first for quick wins
-        # Skip on first pass if there are many folders (will be cleaned up at end anyway)
-        try:
-            num_video_folders = len(work_plan.video_folders)
-            if num_video_folders < 50:
-                print(f"{Fore.CYAN}Initial cleanup...{Style.RESET_ALL}", flush=True)
-                runtime_app.cleanup_empty_folders(source_dir, show_progress=False)
-            else:
-                # Skip initial cleanup when there are many folders (too slow)
-                logging.info(f"Skipping initial cleanup ({num_video_folders} folders - will clean up at end)")
-        except Exception as e:
-            logging.error(f"Initial cleanup failed: {e}", exc_info=True)
-            print(f"{Fore.YELLOW}Warning: Initial cleanup had errors (continuing anyway){Style.RESET_ALL}")
+        # Initial cleanup: delete empty folders first for quick wins (live runs only)
+        if not args.dry_run:
+            try:
+                num_video_folders = len(work_plan.video_folders)
+                if num_video_folders < 50:
+                    print(f"{Fore.CYAN}Initial cleanup...{Style.RESET_ALL}", flush=True)
+                    runtime_app.cleanup_empty_folders(source_dir, show_progress=False)
+                else:
+                    # Skip initial cleanup when there are many folders (too slow)
+                    logging.info(f"Skipping initial cleanup ({num_video_folders} folders - will clean up at end)")
+            except Exception as e:
+                logging.error(f"Initial cleanup failed: {e}", exc_info=True)
+                print(f"{Fore.YELLOW}Warning: Initial cleanup had errors (continuing anyway){Style.RESET_ALL}")
+
+        # Start a clean resume checkpoint only once a fresh live run actually commits to running.
+        if not runtime_app.dry_run and not runtime_app.resume_enabled:
+            runtime_app.run_state.clear()
 
         # Run the application
         print()  # Blank line before progress
@@ -2806,8 +2846,10 @@ def main() -> None:
             else:
                 logging.info("Unpackr completed successfully")
 
-            # Run vhealth on destination if requested (skip if cancelled)
-            if args.vhealth and destination_dir and not runtime_app.cancellation_requested:
+            # Run vhealth on destination if requested (live runs only, skip if cancelled)
+            if args.vhealth and args.dry_run and not runtime_app.cancellation_requested:
+                print(f"\n{Style.DIM}[DRY-RUN] Skipping post-run vhealth check (no files were moved).{Style.RESET_ALL}")
+            elif args.vhealth and destination_dir and not runtime_app.cancellation_requested:
                 print(f"\n{Fore.CYAN}Running video health check on destination...{Style.RESET_ALL}\n")
                 try:
                     from unpackr.vhealth import VideoHealthChecker
@@ -2831,9 +2873,18 @@ def main() -> None:
             run_errors, run_warnings = runtime_app.finish_issues()
             safety_stops = _stat_int(runtime_app, "safety_stops")
             has_failed_deletions = bool(getattr(runtime_app, "failed_deletions", ()))
+            has_incomplete_folders = bool(getattr(runtime_app, "incomplete_folders", ()))
+            has_held_paths = bool(getattr(getattr(runtime_app, "file_handler", None), "held_paths", ()))
             # Preview runs must never retire a live run's resume checkpoint. Only clear
-            # durable state when a live run finished cleanly with no held/failed work left.
-            if not runtime_app.dry_run and not run_errors and safety_stops == 0 and not has_failed_deletions:
+            # durable state when a live run finished cleanly with no held/failed/incomplete work left.
+            if (
+                not runtime_app.dry_run
+                and not run_errors
+                and safety_stops == 0
+                and not has_failed_deletions
+                and not has_incomplete_folders
+                and not has_held_paths
+            ):
                 runtime_app.run_state.clear()
             if run_errors and not runtime_app.dry_run:
                 logging.warning(f"Completed with {len(run_errors)} item(s) needing attention")

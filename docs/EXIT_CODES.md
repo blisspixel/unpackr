@@ -15,7 +15,7 @@ Stable contracts for CI and automation. Prefer machine JSON when available.
 | Code | When |
 |------|------|
 | `0` | Successful processing; dry-run finished; user cancelled countdown; process-conflict abort before work |
-| `1` | Invalid/missing config; path validation failure; logging setup failure; missing required tools; scan/preflight failure; initialization failure; force-cancel after first Ctrl+C |
+| `1` | Invalid/missing config; path validation failure; logging setup failure; another run holds `<source>/.unpackr-lock` (`run_locked`); missing required tools; scan/preflight failure; initialization failure; force-cancel after first Ctrl+C |
 | `2` | Invalid CLI arguments (argparse) |
 | `3` | Live run completed, but some items need attention: an archive set was kept because of the machine (disk full, timeout, 7-Zip missing or failing), an archive was blocked for unsafe paths; a release contained bait; a video was still being written (`video_still_writing`); a move finished before its recovery record did (`recovery_unconfirmed`); or par2 could not judge a release with unrecognized files (possibly renamed volumes). Details are in `errors`. Damaged downloads that were removed are listed in `damaged` and do not change the exit code. A dry run that predicts `video_still_writing` still exits `0`. |
 
@@ -69,7 +69,7 @@ A dry run reports problems it can predict (for example `archive_volume_missing`)
 
 ### Removal block
 
-Live runs add `removal`: `mode`, `run_id`, `journal`, `quarantine_path`, `quarantined_files`, `quarantined_bytes`, `trashed_files`, `retention_days` and `restore_command`. When anything was quarantined, `recommended_actions` starts with the restore command.
+Live runs add `removal`: `mode`, `run_id`, `journal`, `quarantine_path`, `quarantined_files`, `quarantined_bytes`, `removed_files`, `removed_bytes`, `trashed_files`, `retention_days` and `restore_command`. When anything was quarantined, `recommended_actions` starts with the restore command.
 
 ### Run subcommands
 
@@ -136,4 +136,4 @@ vhealth "~/Videos" --min-resolution 720p
 
 ## Versioning
 
-Package version is defined in `version.py` and shown by `vhealth --version` and in unpackr JSON `version`.
+Package version is defined in `src/unpackr/version.py` and shown by `unpackr --version`, `unpackr-doctor --version`, `vhealth --version`, and in machine JSON `version`.

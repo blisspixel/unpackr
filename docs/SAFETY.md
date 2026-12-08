@@ -34,8 +34,8 @@ Usenet and torrent releases are mostly not the video you wanted. Each top-level 
 
 | Item | Configurable? |
 |------|---------------|
-| Junk files (NFO, SFV, URL, DIZ, TXT, M3U) | Yes: `removable_extensions` |
-| Sample videos (< 50MB) | Yes: `min_sample_size_mb` |
+| Junk files (NFO, SFV, URL, TXT) | Yes: `removable_extensions` |
+| Sample videos (name/folder evidence within duration cap, or < 50 MiB if duration unreadable) | Yes: `max_sample_duration_seconds`, `min_sample_size_mb` |
 | Previews and samples shorter than 10 seconds | Yes: `min_video_duration_seconds` |
 | Corrupt/truncated videos | No: always deleted, listed under DAMAGED, RE-DOWNLOAD |
 | Unfinished downloads | Yes: `incomplete_download_markers` |
@@ -124,10 +124,10 @@ All operations logged with `[DRY-RUN]` prefix. No files moved or deleted.
 
 ## Logging
 
-Every run creates a timestamped log in `logs/`:
+Every run creates a timestamped log in the per-user state folder (`~/.local/state/unpackr/logs/` on Linux, `~/Library/Logs/unpackr/logs/` on macOS, `%LOCALAPPDATA%\unpackr\logs\` on Windows; or your custom `log_folder` when absolute):
 
 ```
-logs/unpackr-20251224-143022.log
+~/.local/state/unpackr/logs/unpackr-20261208-143022.log
 ```
 
 Logs include:

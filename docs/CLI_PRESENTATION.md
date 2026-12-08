@@ -32,7 +32,7 @@ unpackr --animations off
 
 Six lines, redrawn in place at most ten times a second. The first paint is immediate. A stopped dashboard flushes one last paint and then moves to the next line.
 
-1. Spinner (`-`, `\`, `|`, `/`), the verb, `current/total`, and the percent. The spinner is cyan.
+1. Spinner (`-`, `\`, `|`, `/`), the verb, `current/total`, and the percent (rendered in cyan).
 2. A bar of `#` and `-`.
 3. Counts. Labels are dim. `moved` and `repaired` are green. `bad` is red. `extracted` is blue. `found`, `cleaned`, `empty`, and `junk` use the default foreground.
 4. `speed: … folders/min | eta: …`

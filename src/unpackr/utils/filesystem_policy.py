@@ -21,7 +21,11 @@ NormalizationForm = Literal["NFC", "NFD", "NFKC", "NFKD"]
 
 # Matches both absolute (C:\foo, C:/foo) and drive-relative (C:foo) Windows paths.
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+# C0 controls, DEL, C1 controls, and Unicode Bidi direction-override controls.
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
 
 
 @dataclass(frozen=True)
@@ -237,6 +241,29 @@ def probe_filesystem(path: Path | None = None) -> FilesystemProbe:
     )
 
 
+def delete_tree_safely(root: Path) -> None:
+    """Recursively delete ``root`` without ever traversing symlinks or NTFS junctions.
+
+    Safe across Python 3.11+ on Windows (where ``shutil.rmtree`` does not detect
+    directory junctions) as well as POSIX.
+    """
+    if is_linklike(root):
+        raise OSError(f"Refusing to delete symlink or junction: {root}")
+    if not os.path.lexists(root):
+        return
+    if not root.is_dir():
+        root.unlink()
+        return
+    for entry in list(root.iterdir()):
+        if is_linklike(entry):
+            raise OSError(f"Refusing to traverse symlink or junction: {entry}")
+        if entry.is_dir():
+            delete_tree_safely(entry)
+        else:
+            entry.unlink()
+    root.rmdir()
+
+
 def containment_violation(member: str, target_folder: Path) -> str | None:
     """
     Return a reason string when extracting ``member`` would escape ``target_folder``.
@@ -256,6 +283,11 @@ def containment_violation(member: str, target_folder: Path) -> str | None:
     # Reject NTFS Alternate Data Streams (e.g. video.mp4:evil:$DATA) or drive colons in segments.
     if ":" in normalized:
         return f"colon/stream syntax in path: {member}"
+    # Reject Windows reserved device names (CON, NUL, PRN, AUX, COM1-9, LPT1-9) in any segment.
+    for part in Path(normalized).parts:
+        base_stem = part.rstrip(". ").split(".", 1)[0].casefold()
+        if base_stem in _WINDOWS_RESERVED_NAMES:
+            return f"reserved Windows device name in path: {member}"
 
     try:
         target_resolved = target_folder.resolve()
