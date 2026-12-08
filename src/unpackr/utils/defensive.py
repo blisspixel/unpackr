@@ -425,9 +425,12 @@ class ErrorRecovery:
                         dest_size = temp_dst.stat().st_size
                         if dest_size != source_size:
                             logging.error(f"Size mismatch after move: {source_size} != {dest_size}")
-                            # Rollback: restore source if possible
-                            with suppress(OSError):
-                                temp_dst.unlink()
+                            if src.exists():
+                                with suppress(OSError):
+                                    temp_dst.unlink()
+                            else:
+                                with suppress(OSError):
+                                    shutil.move(str(temp_dst), str(src))
                             return False
 
                     # Atomic rename (this is atomic on most filesystems)
@@ -446,9 +449,9 @@ class ErrorRecovery:
                             dest_size = dst.stat().st_size
                             if dest_size != source_size:
                                 logging.error(f"Size mismatch after move: {source_size} != {dest_size}")
-                                # Cleanup incomplete move
-                                with suppress(OSError):
-                                    dst.unlink()
+                                if src.exists():
+                                    with suppress(OSError):
+                                        dst.unlink()
                                 return False
                         except Exception as e:
                             logging.error(f"Cannot verify moved file {dst}: {e}")
@@ -464,7 +467,7 @@ class ErrorRecovery:
                 if temp_dst and temp_dst.exists():
                     if not src.exists():
                         try:
-                            temp_dst.replace(src)
+                            shutil.move(str(temp_dst), str(src))
                             logging.warning(f"Restored source after failed move attempt: {src}")
                         except Exception as restore_error:
                             logging.error(

@@ -59,8 +59,8 @@ def test_safe_delete_folder_powershell_fallback_encodes_literal_path(tmp_path, m
 
     decoded = base64.b64decode(args[3]).decode("utf-16le")
     assert "Remove-Item -LiteralPath $target" in decoded
-    escaped_folder = str(folder).replace("'", "''")
-    assert f"$target = '{escaped_folder}'" in decoded
+    expected_b64 = base64.b64encode(str(folder).encode("utf-8")).decode("ascii")
+    assert f"FromBase64String('{expected_b64}')" in decoded
 
 
 def test_safe_delete_folder_aborts_when_delete_tree_finds_linklike_entry(tmp_path, monkeypatch):

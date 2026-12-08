@@ -151,6 +151,20 @@ def shorten_path(path: Path | str) -> str:
     return text.replace("\\", "/")
 
 
+def quote_cli_path(path: Path | str) -> str:
+    """Quote a path for copy-paste into a shell when it contains spaces or metacharacters."""
+    text = str(path)
+    if not text:
+        return '""'
+    needs_quote = any(ch.isspace() or ch in "&()[]{}^=;!'+,`~$<>|\"'" for ch in text)
+    if not needs_quote:
+        return text
+    escaped = text.replace('"', '\\"')
+    if escaped.endswith("\\"):
+        escaped += "\\"
+    return f'"{escaped}"'
+
+
 def wrap_field(label: str, value: str, width: int) -> list[str]:
     """``label`` plus ``value``, wrapped with a hanging indent. Every line fits ``width``."""
     width = max(len(label) + 2, width)
@@ -236,7 +250,11 @@ def receipt_lines(
         undo = "removed permanently (delete_mode)"
         undo_role = "warning"
     elif mode == "trash":
-        undo = "restore from the system trash"
+        undo = "would send to the system trash" if dry_run else "restore from the system trash"
+        undo_role = "info"
+    elif dry_run:
+        days = f" (kept {retention_days} days)" if retention_days else ""
+        undo = f"dry run - no files changed; a live run would be restorable via quarantine{days}"
         undo_role = "info"
     else:
         days = f"  ({retention_days} days)" if retention_days else ""

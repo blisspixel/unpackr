@@ -15,7 +15,7 @@ from typing import Any
 import psutil
 
 from unpackr.core.junk_rules import junk_name_reason
-from unpackr.core.remover import RecoveryPrepareError, Remover
+from unpackr.core.remover import RecoveryPrepareError, Remover, is_internal
 from unpackr.core.run_report import RunReport
 from unpackr.core.safety_invariants import InvariantEnforcer
 from unpackr.utils.defensive import ErrorRecovery, InputValidator, StateValidator, ValidationError
@@ -358,7 +358,9 @@ class FileHandler:
             # Only look for videos directly in this folder (not recursive)
             # Subfolders are processed separately via _process_subfolder
             return [
-                result_base / f.name for f in folder.iterdir() if f.is_file() and f.suffix.lower() in video_extensions
+                result_base / f.name
+                for f in folder.iterdir()
+                if f.is_file() and not self._is_linklike_path(f) and f.suffix.lower() in video_extensions
             ]
 
         except Exception as e:
@@ -538,6 +540,10 @@ class FileHandler:
 
             if self._is_linklike_path(file):
                 logging.info(f"Folder '{folder}' not deleted: contains symlink or junction '{file.name}'")
+                return False
+
+            if is_internal(file):
+                logging.info(f"Folder '{folder}' not deleted: contains internal Unpackr path '{file.name}'")
                 return False
 
             held = self.held_paths and self.held_reason(file)
@@ -858,6 +864,11 @@ class FileHandler:
         Returns:
             True if successful, False otherwise
         """
+        # Refuse symlinks/junctions before InputValidator.validate_path resolves them.
+        if source.is_symlink() or (source.exists() and self._is_linklike_path(source)):
+            logging.warning(f"Refusing to move symlink or junction: {source}")
+            return False
+
         # Defensive: validate inputs
         try:
             validated_source = InputValidator.validate_path(source, must_exist=True, must_be_file=True)
@@ -1111,12 +1122,14 @@ class FileHandler:
         """
         if allowed_processes is None:
             allowed_processes = ["ffmpeg", "7z"]
+        allowed_normalized = {name.lower().removesuffix(".exe") for name in allowed_processes}
 
         for process in psutil.process_iter(["pid", "name"]):
             try:
                 process_name = process.name()
                 process_pid = process.pid
-                if process_name in allowed_processes and file_name in process.cmdline():
+                process_key = process_name.lower().removesuffix(".exe")
+                if process_key in allowed_normalized and file_name in process.cmdline():
                     process.terminate()
                     logging.info(f"Terminated process {process_name} (PID: {process_pid}) using file {file_name}")
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):

@@ -30,7 +30,7 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         **argument_parser_kwargs(),
         prog="unpackr",
-        description="Inspect or undo previous Unpackr runs.",
+        description="Inspect, undo, or update Unpackr.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     parser_color = argument_parser_kwargs()
@@ -123,13 +123,21 @@ def run_subcommand(argv: list[str]) -> int:
     if run_id == "latest":
         infos = list_runs(args.source)
         if not infos:
-            write(f"No runs recorded in {args.source}")
+            msg = f"No runs recorded in {args.source}"
+            if args.json:
+                write(json.dumps({"run_id": run_id, "dry_run": args.dry_run, "error": msg}, indent=2))
+            else:
+                write(msg)
             return 1
         run_id = infos[0].run_id
     try:
         result = restore_run(args.source, run_id, path_glob=args.path, dry_run=args.dry_run)
-    except FileNotFoundError as e:
-        write(str(e))
+    except (FileNotFoundError, ValueError) as e:
+        if args.json:
+            write(json.dumps({"run_id": run_id, "dry_run": args.dry_run, "error": str(e)}, indent=2))
+        else:
+            write(str(e))
+            write(f'Run `unpackr runs --source "{args.source}"` to see recorded run IDs.')
         return 1
 
     if args.json:

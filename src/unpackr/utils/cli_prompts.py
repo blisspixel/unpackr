@@ -10,6 +10,7 @@ from colorama import Fore, Style
 
 from unpackr.core.config import Config
 from unpackr.utils.cli_render import AnimationMode
+from unpackr.utils.presentation import format_bytes
 
 
 def clean_path(path_str: str) -> str:
@@ -35,11 +36,22 @@ def get_user_input(prompt: str) -> Path:
             print(Fore.YELLOW + f"Tip: Path was cleaned to: {cleaned}" + Style.RESET_ALL)
 
 
-def quick_preflight(config: object, source_dir: Path, destination_dir: Path) -> bool:
+def quick_preflight(
+    config: object,
+    source_dir: Path,
+    destination_dir: Path,
+    *,
+    interactive: bool | None = None,
+) -> bool:
     """
     Quick pre-flight check before processing starts.
     Silent if everything is OK; only shows output if issues are found.
     """
+    if interactive is None:
+        try:
+            interactive = sys.stdin.isatty() and sys.stdout.isatty()
+        except (AttributeError, ValueError):
+            interactive = False
     advisories: list[str] = []
     confirmation_warnings: list[str] = []
 
@@ -47,18 +59,18 @@ def quick_preflight(config: object, source_dir: Path, destination_dir: Path) -> 
         import shutil
 
         _total, _used, free = shutil.disk_usage(destination_dir)
-        free_gb = free // (2**30)
-        if free_gb < 5:
-            confirmation_warnings.append(f"Very low disk space: {free_gb}GB available (may run out)")
-        elif free_gb < 10:
-            advisories.append(f"Low disk space: {free_gb}GB available")
+        free_gib = free // (2**30)
+        if free_gib < 5:
+            confirmation_warnings.append(f"Very low disk space: {format_bytes(free)} available (may run out)")
+        elif free_gib < 10:
+            advisories.append(f"Low disk space: {format_bytes(free)} available")
     except OSError:
         pass
 
     try:
         dir_list = list(source_dir.iterdir())
         if not dir_list:
-            confirmation_warnings.append("Source directory is empty - nothing to process")
+            advisories.append("Source directory is empty - nothing to process")
     except Exception as e:
         confirmation_warnings.append(f"Cannot read source directory: {e}")
 
@@ -66,9 +78,9 @@ def quick_preflight(config: object, source_dir: Path, destination_dir: Path) -> 
     if warnings:
         print(f"\n{Fore.YELLOW}Pre-flight Check:{Style.RESET_ALL}")
         for warning in warnings:
-            print(f"  {Fore.YELLOW}⚠{Style.RESET_ALL} {warning}")
+            print(f"  {Fore.YELLOW}!{Style.RESET_ALL} {warning}")
 
-    if confirmation_warnings:
+    if confirmation_warnings and interactive:
         print(f"\n{Fore.YELLOW}Continue anyway?{Style.RESET_ALL} {Style.DIM}[y/N]{Style.RESET_ALL}: ", end="")
         try:
             response = input().strip().lower()

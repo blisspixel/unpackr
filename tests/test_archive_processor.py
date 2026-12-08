@@ -658,7 +658,7 @@ class TestPar2ErrorHandling:
         ) as mock_run:
             processor.process_par2_files(temp_dir)
 
-        assert mock_run.call_args.args[0][-3:] == ["r", "file.par2", "*"]
+        assert mock_run.call_args.args[0][-4:] == ["r", "--", "file.par2", "*"]
         assert mock_run.call_args.kwargs["cwd"] == temp_dir
 
     @pytest.mark.parametrize("code", [1, 2, 3, 4, 5, 6, 7, 8, 9])

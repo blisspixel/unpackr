@@ -7,6 +7,7 @@ import argparse
 import io
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -31,8 +32,8 @@ from unpackr.utils.platform_support import (
     platform_label,
     tool_missing_hint,
 )
-from unpackr.utils.presentation import argument_parser_kwargs, ascii_marks, paint
-from unpackr.version import MIN_PYTHON
+from unpackr.utils.presentation import argument_parser_kwargs, ascii_marks, format_bytes, paint, quote_cli_path
+from unpackr.version import MIN_PYTHON, __version__
 
 init(autoreset=True)
 
@@ -123,7 +124,7 @@ class UnpackrDoctor:
             actions.append(f"Fix the active config file: `{self._config_file()}`.")
         if "write permissions" in issue_text:
             actions.append("Run from a writable directory or adjust folder permissions.")
-        if "disk space" in issue_text or "gb free" in issue_text:
+        if "disk space" in issue_text or "gb free" in issue_text or "gib free" in issue_text:
             actions.append("Free disk space before processing large archives.")
         if "ffmpeg not found" in warning_text:
             actions.append(tool_missing_hint("ffmpeg", include_recipe=False))
@@ -417,17 +418,17 @@ class UnpackrDoctor:
             import shutil
 
             _total, _used, free = shutil.disk_usage(Path.cwd())
-            free_gb = free // (2**30)
+            free_gib = free // (2**30)
 
-            if free_gb > 10:
-                print(_mark("ok", f"{free_gb}GB available"))
+            if free_gib > 10:
+                print(_mark("ok", f"{free_gib} GiB available"))
                 self.passed.append("Disk space")
-            elif free_gb > 5:
-                print(_mark("warn", f"{free_gb}GB available (getting low)"))
-                self.warnings.append(f"Only {free_gb}GB free")
+            elif free_gib > 5:
+                print(_mark("warn", f"{free_gib} GiB available (getting low)"))
+                self.warnings.append(f"Only {free_gib} GiB free")
             else:
-                print(_mark("fail", f"{free_gb}GB available (very low!)"))
-                self.issues.append(f"Only {free_gb}GB free - may not be enough")
+                print(_mark("fail", f"{free_gib} GiB available (very low!)"))
+                self.issues.append(f"Only {free_gib} GiB free - may not be enough")
         except Exception:
             print(_mark("warn", "Could not check"))
 
@@ -521,7 +522,9 @@ class UnpackrDoctor:
             conflicts = detect_running_helpers(["7-Zip", "par2"])
             if conflicts:
                 print(_mark("warn", f"Running on {platform_label()}: {', '.join(conflicts)}"))
-                self.warnings.append(f"Processes running: {', '.join(conflicts)} (will auto-kill)")
+                self.warnings.append(
+                    f"Processes running: {', '.join(conflicts)} (unpackr only stops helpers locked on its source folder)"
+                )
             else:
                 print(_mark("ok", f"No conflicts ({platform_label()})"))
                 self.passed.append("Process check")
@@ -538,17 +541,18 @@ class UnpackrDoctor:
         config = Config(self.config_path) if self.config_path else Config()
         runs = list_runs(self.source)
         held_files = sum(r.quarantine_files for r in runs)
-        held_mb = sum(r.quarantine_bytes for r in runs) / (1024 * 1024)
+        held_bytes = sum(r.quarantine_bytes for r in runs)
+        held_mib = held_bytes / (1024 * 1024)
         limit_mb = config.quarantine_warn_mb
         print(f"{self._step(11)} Checking quarantine in {self.source}...")
         print(
             f"  mode: {config.delete_mode}, retention: {config.quarantine_retention_days} days, "
-            f"held: {held_files} files, {held_mb:.1f} MB in {sum(1 for r in runs if r.quarantine_files)} run(s)"
+            f"held: {held_files} files, {format_bytes(held_bytes)} in {sum(1 for r in runs if r.quarantine_files)} run(s)"
         )
-        if limit_mb and held_mb > limit_mb:
+        if limit_mb and held_mib > limit_mb:
             self.warnings.append(
-                f"Quarantine holds {held_mb:.0f} MB (over quarantine_warn_mb {limit_mb}); "
-                "it is purged after quarantine_retention_days, or review with `unpackr runs`"
+                f"Quarantine holds {format_bytes(held_bytes)} (over quarantine_warn_mb {limit_mb} MiB); "
+                f"it is purged after quarantine_retention_days, or review with `unpackr runs --source {quote_cli_path(self.source)}`"
             )
         else:
             self.passed.append("Quarantine size")
@@ -640,10 +644,20 @@ def main() -> None:
         **argument_parser_kwargs(),
         description="Diagnose unpackr runtime requirements and setup.",
     )
+    parser.add_argument("--version", action="version", version=f"unpackr-doctor {__version__}")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON results")
-    parser.add_argument("--config", type=existing_file_path, help="Path to an existing custom config file")
-    parser.add_argument("--source", help="Also report the quarantine held in this source directory")
+    parser.add_argument("-c", "--config", type=existing_file_path, help="Path to an existing custom config file")
+    parser.add_argument("-s", "--source", help="Also report the quarantine held in this source directory")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors (also respects NO_COLOR)")
     args = parser.parse_args()
+
+    if (
+        getattr(args, "no_color", False)
+        or os.environ.get("NO_COLOR") is not None
+        or os.environ.get("TERM", "").strip().lower() == "dumb"
+    ):
+        os.environ.setdefault("NO_COLOR", "1")
+        init(autoreset=True, strip=True)
 
     source = Path(args.source).expanduser() if args.source else None
     config_path = Path(args.config) if args.config else None

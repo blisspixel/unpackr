@@ -269,7 +269,7 @@ class SystemCheck:
         if not can_proceed:
             print(Fore.RED + "ERROR: Critical tools missing! Cannot continue." + Style.RESET_ALL)
             print(
-                f"{Fore.YELLOW}TIP: Update 'tool_paths' in the active config and pass it with --config{Style.RESET_ALL}"
+                f"{Fore.YELLOW}TIP: Run 'unpackr-doctor' for install commands, or update 'tool_paths' in config (--config){Style.RESET_ALL}"
             )
 
         return can_proceed

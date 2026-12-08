@@ -19,7 +19,8 @@ from typing import Any, Literal
 
 NormalizationForm = Literal["NFC", "NFD", "NFKC", "NFKD"]
 
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:(/|\\)")
+# Matches both absolute (C:\foo, C:/foo) and drive-relative (C:foo) Windows paths.
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -116,10 +117,17 @@ def find_case_collisions(names: list[str]) -> list[tuple[str, str]]:
 
 
 def is_linklike(path: Path) -> bool:
-    """Return True for symlinks and other reparse-point-like entries."""
+    """Return True for symlinks and other reparse-point-like entries.
+
+    A path that does not exist (``FileNotFoundError`` on ``lstat``) is not
+    linklike; a dangling symlink still exists to ``lstat`` and is caught by
+    ``is_symlink()`` above.
+    """
     try:
         if path.is_symlink():
             return True
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
 
@@ -131,6 +139,8 @@ def is_linklike(path: Path) -> bool:
         reparse_flag = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
         if reparse_flag and file_attributes & reparse_flag:
             return True
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
     return False
@@ -243,6 +253,9 @@ def containment_violation(member: str, target_folder: Path) -> str | None:
     normalized = normalize_member_path(member)
     if not normalized:
         return None
+    # Reject NTFS Alternate Data Streams (e.g. video.mp4:evil:$DATA) or drive colons in segments.
+    if ":" in normalized:
+        return f"colon/stream syntax in path: {member}"
 
     try:
         target_resolved = target_folder.resolve()

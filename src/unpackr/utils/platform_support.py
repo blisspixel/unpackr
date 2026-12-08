@@ -320,8 +320,10 @@ def force_delete_directory(folder: Path) -> bool:
         return True
 
     try:
-        if folder.is_symlink():
-            logging.warning(f"Refusing force-delete of symlink path: {folder}")
+        from unpackr.utils.filesystem_policy import is_linklike
+
+        if is_linklike(folder):
+            logging.warning(f"Refusing force-delete of symlink/reparse path: {folder}")
             return False
     except OSError:
         return False
@@ -333,18 +335,20 @@ def force_delete_directory(folder: Path) -> bool:
 
 def build_powershell_delete_command(folder: Path) -> list[str]:
     """
-    Build a PowerShell command that treats the folder path as data rather
-    than command text. Windows-only force-delete helper.
+    Build a PowerShell command that treats the folder path strictly as Base64-encoded
+    UTF-8 data rather than interpolated command text. Windows-only force-delete helper.
     """
     folder_text = str(folder)
     if "\n" in folder_text or "\r" in folder_text or "\x00" in folder_text:
         raise ValueError("refusing a force-delete path that contains a newline or NUL")
-    folder_literal = folder_text.replace("'", "''")
+    # Pass path via Base64 UTF-8 so neither ASCII quotes nor Unicode smart quotes
+    # (U+2018..U+201B) can ever break out of a PowerShell string literal.
+    target_b64 = base64.b64encode(folder_text.encode("utf-8")).decode("ascii")
     script = (
-        f"$target = '{folder_literal}'; "
+        f"$target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{target_b64}')); "
         "$item = Get-Item -LiteralPath $target -Force -ErrorAction Stop; "
         "if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 3 }; "
-        "$reparse = Get-ChildItem -LiteralPath $target -Force -Recurse -ErrorAction SilentlyContinue | "
+        "$reparse = Get-ChildItem -LiteralPath $target -Force -Recurse -ErrorAction Stop | "
         "Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1; "
         "if ($reparse) { exit 3 }; "
         "Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue"

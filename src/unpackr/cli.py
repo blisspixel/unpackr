@@ -64,11 +64,13 @@ from unpackr.utils.cli_runtime import build_unpackr_arg_parser, configure_window
 from unpackr.utils.cli_subcommands import SUBCOMMANDS, run_subcommand
 from unpackr.utils.defensive import InputValidator, StateValidator, ValidationError
 from unpackr.utils.dry_run_summary import DryRunPlan
+from unpackr.utils.filesystem_policy import is_linklike
 from unpackr.utils.platform_support import example_destination_path, example_source_path
 from unpackr.utils.presentation import (
     format_bytes,
     opening_banner,
     paint,
+    quote_cli_path,
     receipt_lines,
     removal_past,
     removal_verb,
@@ -384,13 +386,16 @@ def _stat_int(app: object, key: str) -> int:
     stats = getattr(app, "stats", None)
     if stats is None:
         return 0
-    get_all = getattr(stats, "get_all", None)
-    if callable(get_all):
-        data = get_all()
-        if isinstance(data, dict):
-            return int(cast("dict[str, Any]", data).get(key, 0) or 0)
+    for method_name in ("get_snapshot", "get_all"):
+        getter = getattr(stats, method_name, None)
+        if callable(getter):
+            data = getter()
+            if isinstance(data, dict):
+                return int(cast("dict[str, Any]", data).get(key, 0) or 0)
     if isinstance(stats, dict):
         return int(cast("dict[str, Any]", stats).get(key, 0) or 0)
+    with suppress(KeyError, TypeError, ValueError):
+        return int(stats[key] or 0)
     return 0
 
 
@@ -514,7 +519,7 @@ class UnpackrApp:
         subfolders: list[Path] = []
         for entry in root_entries:
             try:
-                if entry.is_dir():
+                if entry.is_dir() and not is_linklike(entry):
                     subfolders.append(entry)
             except (PermissionError, OSError):
                 continue
@@ -589,15 +594,22 @@ class UnpackrApp:
 
             # PERFORMANCE: Use os.scandir recursively for cached stat() calls (2-3x faster)
             # os.scandir returns DirEntry objects with cached stat info, avoiding repeated stat() calls
-            def scan_recursive(path: str | Path) -> Iterator[os.DirEntry[str]]:
+            max_depth = getattr(self.config, "max_subfolder_depth", 20)
+            depth_cap = int(max_depth) if isinstance(max_depth, int) and max_depth > 0 else 20
+
+            def scan_recursive(path: str | Path, depth: int = 0, limit: int = depth_cap) -> Iterator[os.DirEntry[str]]:
                 """Recursively scan directory using os.scandir for performance."""
+                if depth > limit:
+                    return
                 try:
                     with os.scandir(path) as entries:
                         for entry in entries:
                             try:
+                                if is_internal(Path(entry.name)) or is_linklike(Path(entry.path)):
+                                    continue
                                 if entry.is_dir(follow_symlinks=False):
                                     # Recurse into subdirectories
-                                    yield from scan_recursive(entry.path)
+                                    yield from scan_recursive(entry.path, depth + 1, limit)
                                 elif entry.is_file(follow_symlinks=False):
                                     yield entry
                             except (PermissionError, OSError):
@@ -609,7 +621,13 @@ class UnpackrApp:
 
             # The source root's own files only: its subfolders are releases counted on their own.
             scanned_entries = (
-                (e for e in os.scandir(folder) if e.is_file(follow_symlinks=False))
+                (
+                    e
+                    for e in os.scandir(folder)
+                    if e.is_file(follow_symlinks=False)
+                    and not is_internal(Path(e.name))
+                    and not is_linklike(Path(e.path))
+                )
                 if folder == source_dir
                 else scan_recursive(folder)
             )
@@ -648,7 +666,6 @@ class UnpackrApp:
             else:
                 # No videos or archives: music, photos and documents are what is worth keeping,
                 # however few (a 3-track single, a small photo folder). Thresholds default to 1.
-                image_total_mb = image_total_bytes / (1024 * 1024)
                 has_images = image_files > 0 and image_files >= self.config.min_image_files
 
                 if (
@@ -660,13 +677,13 @@ class UnpackrApp:
                     if music_files > 0 and music_files >= self.config.min_music_files:
                         reasons.append(f"{music_files} music files")
                     if has_images:
-                        reasons.append(f"{image_files} images ({image_total_mb:.1f}MB)")
+                        reasons.append(f"{image_files} images ({format_bytes(image_total_bytes)})")
                     if document_files > 0 and document_files >= self.config.min_documents:
                         reasons.append(f"{document_files} documents")
                     reason_str = ", ".join(reasons)
                     plan.add_content_folder(folder, reason_str)
-                else:
-                    # Not a video folder and not enough content to preserve by threshold
+                elif folder != source_dir:
+                    # Never classify the user's source root itself as a deletable junk folder.
                     plan.add_junk_folder(folder)
                     file_handler = getattr(self, "file_handler", None)
                     if file_handler is not None and not file_handler.is_folder_empty_or_removable(folder):
@@ -677,7 +694,7 @@ class UnpackrApp:
         video_extensions = set(self.config.video_extensions)
         for item in root_entries:
             try:
-                is_regular_file = item.is_file()
+                is_regular_file = item.is_file() and not is_linklike(item)
             except (PermissionError, OSError):
                 continue
             if is_regular_file and item.suffix.lower() in video_extensions:
@@ -789,7 +806,7 @@ class UnpackrApp:
                                     if avg_ratio > 0.5 and not UnpackrApp._longer_than_sample_cap(self, video):
                                         to_delete.append(video)
                                         logging.info(
-                                            f"Sample video detected: {video.name} ({sample_size / (1024 * 1024):.1f}MB) - full version: {other_video.name} ({other_size / (1024 * 1024):.1f}MB)"
+                                            f"Sample video detected: {video.name} ({format_bytes(sample_size)}) - full version: {other_video.name} ({format_bytes(other_size)})"
                                         )
                                         self.stats["videos_sample"] += 1
                                         break
@@ -939,13 +956,20 @@ class UnpackrApp:
             if (
                 par2_unjudged
                 and par2 is not None
-                and outcome.status == "failed"
-                and outcome.reason_code == "archive_corrupt"
+                and (
+                    (
+                        outcome.status == "failed"
+                        and outcome.reason_code in ("archive_corrupt", "archive_unlistable", "archive_incomplete")
+                    )
+                    or (
+                        outcome.status == "held" and outcome.reason_code in ("archive_incomplete", "archive_unlistable")
+                    )
+                )
             ):
-                # PAR2 timed out or hit a tool error, so a repairable set may not have been
-                # repaired yet. Hold both the archive volumes and the .par2 files for retry
-                # instead of discarding the set as archive_corrupt.
-                held_detail = f"{par2.detail}; extraction failed CRC"
+                # PAR2 timed out or hit a tool error, so a repairable or renamed set may not have
+                # been repaired yet. Hold both the archive volumes and the .par2 files for retry
+                # instead of discarding the set as broken.
+                held_detail = f"{par2.detail}; extraction did not complete ({outcome.reason_code})"
                 for volume in outcome.volumes:
                     self._record(volume, "kept", par2.reason_code, held_detail)
                 try:
@@ -1213,7 +1237,7 @@ class UnpackrApp:
                 sizes[video] = 0
             probe: Callable[[Path], float | None] | None = getattr(self.video_processor, "probe_duration", None)
             durations[video] = probe(video) if callable(probe) else None
-        samples = decide_release_samples(videos, durations, sizes, config)
+        samples = decide_release_samples(videos, durations, sizes, config, root=folder)
         self.release_samples.update(samples)
         dedupe = _config_get(config, "dedupe_same_title", False)
         if dedupe is True:
@@ -1250,7 +1274,7 @@ class UnpackrApp:
             rel = render_layout(DEFAULT_LAYOUT, video_file, release, deobfuscate) or Path(video_file.name)
         return destination_dir / rel.parent, rel.name
 
-    def _move_subtitles(self, video_file: Path, final_path: Path) -> None:
+    def _move_subtitles(self, video_file: Path, final_path: Path, *, single_video: bool | None = None) -> None:
         """Move subtitles that belong to a video next to its new location with a matching name."""
         config = getattr(self, "config", None)
         if _config_get(config, "keep_subtitles", True) is False:
@@ -1259,8 +1283,9 @@ class UnpackrApp:
         release = self._release_name(video_file)
         scope = (root / release) if (root is not None and release) else video_file.parent
         files = [f for f in self._release_files(scope) if f.exists()]
-        video_exts = set(getattr(config, "video_extensions", []) or [])
-        single_video = sum(1 for f in files if f.suffix.lower() in video_exts) <= 1
+        if single_video is None:
+            video_exts = set(getattr(config, "video_extensions", []) or [])
+            single_video = sum(1 for f in files if f.suffix.lower() in video_exts) <= 1
         for subtitle in files:
             if subtitle.suffix.lower() not in SUBTITLE_EXTENSIONS:
                 continue
@@ -1301,7 +1326,7 @@ class UnpackrApp:
         logging.info(f"Holding {video_file.name}: still being written ({activity.reason})")
         return False
 
-    def _handle_video(self, video_file: Path, destination_dir: Path) -> bool:
+    def _handle_video(self, video_file: Path, destination_dir: Path, *, single_video: bool | None = None) -> bool:
         """Validate one video, then move it to the destination or remove it.
 
         A file whose size or modification time changes during the check, or that
@@ -1366,7 +1391,7 @@ class UnpackrApp:
                 destination=planned,
                 size=size_bytes,
             )
-            self._move_subtitles(video_file, planned)
+            self._move_subtitles(video_file, planned, single_video=single_video)
             logging.info(f"[DRY-RUN] Would validate and move {video_file.name} to {destination_dir}")
             self.stats["videos_moved"] += 1
             return True
@@ -1387,7 +1412,7 @@ class UnpackrApp:
                 return self._hold_still_writing(video_file, Activity("active", "growing", activity.stamp), size_bytes)
             if self.file_handler.move_file(video_file, target_dir, target_name=target_name):
                 self.stats["videos_moved"] += 1
-                logging.info(f"MOVED: {video_file.name} ({size_bytes / (1024 * 1024):.1f}MB) -> {destination_dir}")
+                logging.info(f"MOVED: {video_file.name} ({format_bytes(size_bytes)}) -> {destination_dir}")
                 verdict = getattr(self.video_processor, "last_verdict", None)
                 renamed_from = getattr(self, "last_renamed_from", None)
                 self._record(
@@ -1402,7 +1427,7 @@ class UnpackrApp:
                 )
                 final_path = getattr(self.file_handler, "last_moved_to", None) or target_dir / target_name
                 if isinstance(final_path, Path):
-                    self._move_subtitles(video_file, final_path)
+                    self._move_subtitles(video_file, final_path, single_video=single_video)
                 return True
             self._note(
                 "warning", video_file.parent, video_file.name, "video_move_failed", "could not move to destination"
@@ -1462,6 +1487,11 @@ class UnpackrApp:
         self.recursion_guard.current_depth = 0
         self._folder_incomplete = False
 
+        if is_linklike(folder):
+            logging.warning(f"Skipping symlink or junction folder: {folder}")
+            self.stats["folders_processed"] += 1
+            return 0
+
         moved_count = 0
 
         # Update progress immediately when starting a folder
@@ -1505,12 +1535,29 @@ class UnpackrApp:
         # Note: videos_found is already set from work_plan.total_videos in run()
         # Don't increment here to avoid double-counting
 
+        # Compute single-video release status BEFORE moving videos so a multi-episode
+        # pack never looks like a single-video release once only its last episode remains.
+        video_exts = set(getattr(getattr(self, "config", None), "video_extensions", []) or [])
+        release_single_video: bool | None = None
+        if folder != getattr(self, "source_root", None) and hasattr(self, "_release_files"):
+            non_sample_videos = [
+                f
+                for f in self._release_files(folder)
+                if f.suffix.lower() in video_exts and f not in getattr(self, "release_samples", {})
+            ]
+            release_single_video = len(non_sample_videos) <= 1
+
         for idx, video_file in enumerate(video_files, 1):
             folder_context = f"[{folder.name[:30]}]" if len(folder.name) > 30 else f"[{folder.name}]"
             self._update_progress(
                 current, total, f"{folder_context} Validate {idx}/{len(video_files)}: {video_file.name[:40]}"
             )
-            if self._handle_video(video_file, destination_dir):
+            moved = (
+                self._handle_video(video_file, destination_dir, single_video=release_single_video)
+                if release_single_video is not None
+                else self._handle_video(video_file, destination_dir)
+            )
+            if moved:
                 moved_count += 1
 
         # Count images across the whole release tree before subfolder cleanup so a photo
@@ -1526,17 +1573,23 @@ class UnpackrApp:
         # subfolders are releases of their own and are processed as separate work items.
         if folder != getattr(self, "source_root", None):
             for subfolder in folder.iterdir():
-                if subfolder.is_dir() and not is_internal(Path(subfolder.name)):
+                if subfolder.is_dir() and not is_internal(Path(subfolder.name)) and not is_linklike(subfolder):
                     if preserve_images:
-                        self._process_subfolder(subfolder, destination_dir, preserve_images=True)
+                        self._process_subfolder(
+                            subfolder, destination_dir, preserve_images=True, single_video=release_single_video
+                        )
                     else:
-                        self._process_subfolder(subfolder, destination_dir)
+                        self._process_subfolder(subfolder, destination_dir, single_video=release_single_video)
 
-        # Clean up folder if possible
+        # Clean up folder if possible (never delete the source root directory itself)
         removable = (
-            self.file_handler.is_folder_empty_or_removable(folder, par2_error, archive_error, preserve_images=True)
-            if preserve_images
-            else self.file_handler.is_folder_empty_or_removable(folder, par2_error, archive_error)
+            False
+            if folder == getattr(self, "source_root", None)
+            else (
+                self.file_handler.is_folder_empty_or_removable(folder, par2_error, archive_error, preserve_images=True)
+                if preserve_images
+                else self.file_handler.is_folder_empty_or_removable(folder, par2_error, archive_error)
+            )
         )
         if removable:
             if self.dry_run:
@@ -1849,7 +1902,14 @@ class UnpackrApp:
         )
         sys.stdout.flush()
 
-    def _process_subfolder(self, subfolder: Path, destination_dir: Path, *, preserve_images: bool = False) -> None:
+    def _process_subfolder(
+        self,
+        subfolder: Path,
+        destination_dir: Path,
+        *,
+        preserve_images: bool = False,
+        single_video: bool | None = None,
+    ) -> None:
         """
         Recursively process subfolder, including archive extraction.
 
@@ -1857,6 +1917,10 @@ class UnpackrApp:
             subfolder: Path to subfolder
             destination_dir: Destination for video files
         """
+        if is_linklike(subfolder):
+            logging.warning(f"Skipping symlink or junction subfolder: {subfolder}")
+            return
+
         # Safety: prevent infinite recursion
         if not self.recursion_guard.enter():
             logging.error(f"[SAFETY] Max recursion depth reached at {subfolder}")
@@ -1869,22 +1933,24 @@ class UnpackrApp:
             archive_error, sets_here = self._process_archives(subfolder, par2=par2)
             if sets_here:
                 logging.info(f"Processed {sets_here} archive set(s) in subfolder {subfolder.name}")
+                self._decide_release_samples(subfolder)
             par2_error = UnpackrApp._finish_par2(self, subfolder, par2, archive_error, bool(sets_here))
 
             # Find and process videos in this subfolder
             video_files = self.file_handler.find_video_files(subfolder)
             # Track total videos found (before processing)
             self.stats["videos_found"] += len(video_files)
+            sub_single_video = single_video if single_video is not None else len(video_files) <= 1
             for video_file in video_files:
-                self._handle_video(video_file, destination_dir)
+                self._handle_video(video_file, destination_dir, single_video=sub_single_video)
 
             # Recursively process nested subfolders
             for sub in subfolder.iterdir():
-                if sub.is_dir() and not is_internal(Path(sub.name)):
+                if sub.is_dir() and not is_internal(Path(sub.name)) and not is_linklike(sub):
                     if preserve_images:
-                        self._process_subfolder(sub, destination_dir, preserve_images=True)
+                        self._process_subfolder(sub, destination_dir, preserve_images=True, single_video=single_video)
                     else:
-                        self._process_subfolder(sub, destination_dir)
+                        self._process_subfolder(sub, destination_dir, single_video=single_video)
 
             # Check if subfolder can be deleted
             sub_removable = (
@@ -2047,6 +2113,8 @@ class UnpackrApp:
                 for junk_folder in self.work_plan.junk_folders:
                     if self.cancellation_requested:
                         break
+                    if junk_folder == source_dir:
+                        continue
                     try:
                         if self.dry_run:
                             # Same check as the live run, so the plan keeps what the run keeps.
@@ -2223,7 +2291,7 @@ class UnpackrApp:
             "removed_bytes": remover.removed_bytes,
             "trashed_files": remover.trashed_files,
             "retention_days": retention if isinstance(retention, int) else 14,
-            "restore_command": f'unpackr restore {remover.run_id} --source "{source}"',
+            "restore_command": f"unpackr restore {remover.run_id} --source {quote_cli_path(source)}",
         }
 
     def finish_issues(self) -> tuple[list[str], list[str]]:
@@ -2299,9 +2367,9 @@ class UnpackrApp:
                 freed = int(getattr(remover, "removed_bytes", 0) or 0)
             folders_cleaned = self.stats["folders_deleted"] + self.stats["empty_folders_deleted"]
             source_text = shorten_path(source_root)
-            quoted_source = f'"{source_text}"' if " " in source_text else source_text
+            quoted_source = quote_cli_path(source_text)
             restore = f"unpackr restore latest --source {quoted_source}"
-            width = min(60, terminal_width())
+            width = min(100, max(40, terminal_width() - 4))
             for label, text, role in receipt_lines(
                 folders=folders_cleaned,
                 freed_bytes=freed,
@@ -2315,8 +2383,13 @@ class UnpackrApp:
                 dry_run=bool(getattr(self, "dry_run", False)),
                 width=width,
             ):
-                for line in wrap_field(label, text, width):
-                    print(f"  {paint(role, line)}")
+                wrapped = wrap_field(label, text, width)
+                for idx_line, line in enumerate(wrapped):
+                    if idx_line == 0 and line.startswith(label):
+                        rest = line[len(label) :]
+                        print(f"  {paint('muted', label)}{paint(role, rest)}")
+                    else:
+                        print(f"  {paint(role, line)}")
 
         removal = self.removal_summary()
         if removal and (removal["quarantined_files"] or removal["trashed_files"]) and source_root is None:
@@ -2347,6 +2420,10 @@ class UnpackrApp:
                 print(f"    {message}")
             if len(self.run_errors) > 10:
                 print(f"    ... and {len(self.run_errors) - 10} more (see the log or --json)")
+            if not self.dry_run:
+                print(
+                    f"  {Style.DIM}Tip: After resolving the items above, re-run with --resume to finish only what was held.{Style.RESET_ALL}"
+                )
 
         # Suggest vhealth for collection maintenance if videos were processed
         if self.stats["videos_moved"] > 0 and self.destination_dir:
@@ -2550,7 +2627,11 @@ def main() -> None:
                 locked = True
             if not locked:
                 holder = run_lock.holder()
-                message = f"another unpackr run is working on {source_dir}" + (f" (pid {holder})" if holder else "")
+                message = (
+                    f"another unpackr run is working on {source_dir}"
+                    + (f" (pid {holder})" if holder else "")
+                    + f" (lock: {run_lock.path})"
+                )
                 print(f"{Fore.YELLOW}Skipped: {message}.{Style.RESET_ALL}")
                 logging.info(f"Skipped: {message}")
                 emit_json_and_exit(1, "failed", errors=[f"[run_locked] {message}"])
@@ -2602,6 +2683,9 @@ def main() -> None:
         state_path = default_state_path(source_dir)
         runtime_app.run_state = RunState.load(state_path) if runtime_app.resume_enabled else RunState(path=state_path)
         runtime_app.run_state.configure(source_dir, destination_dir)
+        if not runtime_app.dry_run and not runtime_app.resume_enabled:
+            # A fresh live run starts a clean checkpoint rather than leaving stale resume state behind.
+            runtime_app.run_state.clear()
         if runtime_app.resume_enabled:
             logging.info(f"Resume enabled; state file: {state_path}")
 

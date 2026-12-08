@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
+from unpackr.utils.filesystem_policy import is_linklike
+
 LOCK_NAME = ".unpackr-lock"
 # Windows byte-range locks block reads of the locked bytes; lock one far past the PID text.
 _WIN_LOCK_OFFSET = 1 << 20
@@ -27,6 +29,8 @@ class RunLock:
         self._handle: TextIO | None = None
 
     def acquire(self) -> bool:
+        if is_linklike(self.path):
+            return False
         handle = open(self.path, "a+")  # noqa: SIM115 - kept open while the lock is held
         try:
             if sys.platform == "win32":
@@ -65,13 +69,19 @@ class RunLock:
         except OSError:
             pass
         handle.close()
-        with contextlib.suppress(OSError):
-            self.path.unlink()
+        # On POSIX, unlinking after flock(LOCK_UN) creates a race where a waiting process
+        # holds a lock on the unlinked inode while a third process creates a fresh inode.
+        # Stale lockfiles never block flock, so only unlink on Windows.
+        if sys.platform == "win32":
+            with contextlib.suppress(OSError):
+                self.path.unlink()
 
     def holder(self) -> str | None:
         """PID written by the current holder, for messages."""
         try:
-            return self.path.read_text().strip() or None
+            if is_linklike(self.path):
+                return None
+            return self.path.read_text(encoding="utf-8", errors="replace").strip() or None
         except OSError:
             return None
 

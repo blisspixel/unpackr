@@ -40,6 +40,8 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-.+].*)?$")
 _HTTP_TIMEOUT_SECONDS = 20
 _MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB hard ceiling for wheel download
+_MAX_CHECKSUM_BYTES = 1024 * 1024  # 1 MiB ceiling for checksum files
+_INSTALLER_TIMEOUT_SECONDS = 300
 
 
 class UpdateError(RuntimeError):
@@ -61,8 +63,11 @@ class ReleaseInfo:
     assets: tuple[ReleaseAsset, ...]
 
     def find_wheel(self) -> ReleaseAsset | None:
+        wheel_re = re.compile(
+            rf"^unpackr-{re.escape(self.version)}-[A-Za-z0-9._-]+-[A-Za-z0-9._-]+-[A-Za-z0-9._-]+\.whl$"
+        )
         for asset in self.assets:
-            if asset.name.endswith(".whl") and asset.name.startswith("unpackr-"):
+            if wheel_re.match(asset.name):
                 return asset
         return None
 
@@ -90,7 +95,7 @@ def is_newer_version(latest: str, current: str = __version__) -> bool:
     latest_v = parse_version(latest)
     current_v = parse_version(current)
     if latest_v is None or current_v is None:
-        return latest.lstrip("v") != current.lstrip("v")
+        return False
     return latest_v > current_v
 
 
@@ -123,9 +128,13 @@ class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _https_get_bytes(
     url: str, *, accept: str = "application/octet-stream", max_bytes: int = _MAX_DOWNLOAD_BYTES
 ) -> bytes:
-    """Fetch bytes over HTTPS from a trusted GitHub host (no file:// or plain HTTP handlers)."""
+    """Fetch bytes over HTTPS from a trusted GitHub host (no file://, http://, or ftp:// handlers)."""
     _validate_https_url(url)
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(), _TrustedRedirectHandler())
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(_TrustedRedirectHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     request = urllib.request.Request(
         url,
         headers={
@@ -150,6 +159,10 @@ def _https_get_bytes(
                 chunks.append(chunk)
             return b"".join(chunks)
     except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            raise UpdateError("GitHub rate limit reached (HTTP 403); retry later") from exc
+        if exc.code == 404:
+            raise UpdateError("No published GitHub release found yet (HTTP 404)") from exc
         raise UpdateError(f"GitHub request failed (HTTP {exc.code})") from exc
     except urllib.error.URLError as exc:
         raise UpdateError(f"Could not reach GitHub: {exc.reason}") from exc
@@ -175,7 +188,12 @@ def fetch_latest_release(
     data = cast("dict[str, Any]", payload)
 
     tag = str(data.get("tag_name") or "").strip()
-    html_url = str(data.get("html_url") or f"https://github.com/{REPO}/releases").strip()
+    default_html = f"https://github.com/{REPO}/releases"
+    raw_html = str(data.get("html_url") or default_html).strip()
+    try:
+        html_url = _validate_https_url(raw_html)
+    except UpdateError:
+        html_url = default_html
     if not tag:
         raise UpdateError("GitHub latest release response did not include a tag_name")
 
@@ -201,7 +219,7 @@ def fetch_latest_release(
     )
 
 
-def parse_sha256_for_file(checksum_text: str, filename: str) -> str | None:
+def parse_sha256_for_file(checksum_text: str, filename: str, *, allow_bare: bool = True) -> str | None:
     """Extract the expected lowercase 64-hex SHA-256 digest for ``filename``."""
     target = Path(filename).name
     for raw_line in checksum_text.splitlines():
@@ -215,8 +233,10 @@ def parse_sha256_for_file(checksum_text: str, filename: str) -> str | None:
         if not _SHA256_RE.match(digest):
             continue
         if len(parts) == 1:
-            # Bare single-digest sidecar (<file>.sha256)
-            return digest
+            if allow_bare:
+                # Bare single-digest sidecar (<file>.sha256)
+                return digest
+            continue
         listed_name = Path(parts[-1].lstrip("*")).name
         if listed_name == target:
             return digest
@@ -411,24 +431,39 @@ def run_update(
         if json_output:
             write(json.dumps(payload, indent=2))
         else:
-            write("Update cancelled; current installation unchanged.")
+            try:
+                non_tty = not sys.stdin.isatty()
+            except (AttributeError, ValueError):
+                non_tty = True
+            if confirm is None and not assume_yes and non_tty:
+                write("Update cancelled (no interactive terminal; pass --yes to install without prompting).")
+            else:
+                write("Update cancelled; current installation unchanged.")
         return 0
 
-    def _download(url: str) -> bytes:
+    def _download(url: str, *, max_bytes: int = _MAX_DOWNLOAD_BYTES) -> bytes:
         if fetcher is not None:
             return fetcher(url, "application/octet-stream")
-        return _https_get_bytes(url, accept="application/octet-stream")
+        return _https_get_bytes(url, accept="application/octet-stream", max_bytes=max_bytes)
 
     try:
         with tempfile.TemporaryDirectory(prefix="unpackr-update-") as tmp:
             tmp_dir = Path(tmp)
             wheel_path = tmp_dir / Path(wheel.name).name
+            if not json_output:
+                write(f"Downloading {wheel.name}...")
             wheel_path.write_bytes(_download(wheel.download_url))
 
             verified_sources = 0
             if checksum_asset is not None:
-                checksum_text = _download(checksum_asset.download_url).decode("utf-8", errors="replace")
-                expected_hex = parse_sha256_for_file(checksum_text, wheel.name)
+                if not json_output:
+                    write(f"Verifying SHA-256 against {checksum_asset.name}...")
+                checksum_text = _download(checksum_asset.download_url, max_bytes=_MAX_CHECKSUM_BYTES).decode(
+                    "utf-8", errors="replace"
+                )
+                expected_hex = parse_sha256_for_file(
+                    checksum_text, wheel.name, allow_bare=checksum_asset.name.endswith(".sha256")
+                )
                 if not expected_hex:
                     raise UpdateError(
                         f"Checksum file {checksum_asset.name} has no valid SHA-256 entry for {wheel.name}"
@@ -446,11 +481,24 @@ def run_update(
                 raise UpdateError(f"No checksum available to verify {wheel.name}")
 
             cmd = install_command_for(method, wheel_path)
+            if not json_output:
+                write(f"Installing via {method}...")
             if installer is not None:
                 rc = installer(cmd)
             else:
-                proc = subprocess.run(cmd, check=False)
-                rc = proc.returncode
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        check=False,
+                        timeout=_INSTALLER_TIMEOUT_SECONDS,
+                        capture_output=json_output,
+                        text=json_output,
+                    )
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired as exc:
+                    raise UpdateError(
+                        f"Installer timed out after {_INSTALLER_TIMEOUT_SECONDS}s; current installation may need re-check."
+                    ) from exc
             if rc != 0:
                 raise UpdateError(f"Installer exited with code {rc}; current installation unchanged.")
     except UpdateError as exc:

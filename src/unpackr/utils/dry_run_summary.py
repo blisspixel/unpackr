@@ -156,14 +156,16 @@ class DryRunPlan:
                 # Group by extension
                 by_extension: dict[str, int] = {}
                 for file in self.junk_files:
-                    ext = file.suffix.lower()
+                    ext = file.suffix.lower() or "(no ext)"
                     by_extension[ext] = by_extension.get(ext, 0) + 1
 
                 junk_summary = ", ".join(f"{count} {ext}" for ext, count in sorted(by_extension.items()))
-                print(f"  {verb} {len(self.junk_files)} junk files ({junk_summary})")
+                noun = "file" if len(self.junk_files) == 1 else "files"
+                print(f"  {verb} {len(self.junk_files)} junk {noun} ({junk_summary})")
 
             if self.folders_to_delete:
-                print(f"  {verb} {len(self.folders_to_delete)} empty/junk folders")
+                noun = "folder" if len(self.folders_to_delete) == 1 else "folders"
+                print(f"  {verb} {len(self.folders_to_delete)} empty/junk {noun}")
                 for folder in self.folders_to_delete[:5]:  # Show first 5
                     print(f"    - {folder.name}")
                 if len(self.folders_to_delete) > 5:
@@ -181,7 +183,12 @@ class DryRunPlan:
         if archives_freed > 0 or dest_used > 0:
             print("\nDISK SPACE:")
             if archives_freed > 0:
-                print(f"  Source freed: {self.format_size(archives_freed)} (after cleanup)")
+                if delete_mode == "quarantine":
+                    print(
+                        f"  Source archives moved to quarantine: {self.format_size(archives_freed)} (freed after retention)"
+                    )
+                else:
+                    print(f"  Source freed: {self.format_size(archives_freed)} (after cleanup)")
             if dest_used > 0:
                 print(f"  Destination used: {self.format_size(dest_used)}")
 

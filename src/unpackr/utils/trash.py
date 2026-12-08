@@ -61,10 +61,11 @@ def _freedesktop_trash(path: Path) -> Path:
         trash_root = home_trash
         info_path_value = str(path)
     else:
-        topdir = _mount_point(path.parent)
+        resolved_parent = path.parent.resolve()
+        topdir = _mount_point(resolved_parent)
         trash_root = topdir / f".Trash-{_posix_uid()}"
         trash_root.mkdir(exist_ok=True, mode=0o700)
-        info_path_value = str(path.relative_to(topdir))
+        info_path_value = str((resolved_parent / path.name).relative_to(topdir))
     files_dir = trash_root / "files"
     info_dir = trash_root / "info"
     files_dir.mkdir(exist_ok=True, mode=0o700)

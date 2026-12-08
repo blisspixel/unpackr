@@ -26,6 +26,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+from unpackr.utils.filesystem_policy import is_linklike
 from unpackr.utils.presentation import format_bytes
 from unpackr.utils.trash import send_to_trash
 
@@ -36,6 +37,14 @@ INTERNAL_PREFIX = ".unpackr-"
 RUN_ID_FORMAT = "%Y%m%d-%H%M%S"
 RUN_ID_UTC_FORMAT = "%Y%m%d-%H%M%SZ"
 _RUN_ID_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<seq>\d+)$")
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_run_id(run_id: str) -> str:
+    """Validate a run id so it cannot traverse directories or reference parent paths."""
+    if not run_id or ".." in run_id or "/" in run_id or "\\" in run_id or not _SAFE_RUN_ID_RE.match(run_id):
+        raise ValueError(f"invalid run id: {run_id!r}")
+    return run_id
 
 
 def is_internal(path: Path) -> bool:
@@ -114,20 +123,25 @@ class RunJournal:
         return False
 
     def _refuse_symlink(self, path: Path) -> None:
-        """Refuse to write recovery state through a symlink that could leave the source tree."""
-        if path.exists() and path.is_symlink():
-            raise RecoveryPrepareError(f"refusing to use symlink for recovery state: {path}")
+        """Refuse to write recovery state through a symlink/junction (even dangling) or outside source."""
+        if is_linklike(path):
+            raise RecoveryPrepareError(f"refusing to use symlink/junction for recovery state: {path}")
         root = self.source_root.resolve()
-        if path.exists():
-            resolved = path.resolve()
+        probe = path if os.path.lexists(path) else path.parent
+        if os.path.lexists(probe):
+            if is_linklike(probe):
+                raise RecoveryPrepareError(f"refusing to use symlink/junction for recovery state: {probe}")
+            resolved = probe.resolve()
             if os.path.commonpath([str(resolved), str(root)]) != str(root):
                 raise RecoveryPrepareError(f"recovery path escapes the source tree: {path}")
 
     def _atomic_write(self, path: Path, entry: dict[str, Any]) -> None:
         self._refuse_symlink(path.parent)
+        self._refuse_symlink(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._refuse_symlink(path.parent)
         temporary = path.with_name(path.name + ".tmp")
+        self._refuse_symlink(temporary)
         payload = json.dumps(entry, sort_keys=True) + "\n"
         with open(temporary, "w", encoding="utf-8") as handle:
             handle.write(payload)
@@ -176,6 +190,7 @@ class RunJournal:
 
     def _append(self, entry: dict[str, Any]) -> None:
         self._refuse_symlink(self.path.parent)
+        self._refuse_symlink(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, sort_keys=True) + "\n")
@@ -190,8 +205,10 @@ class RunJournal:
     def read(path: Path) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
         try:
+            if is_linklike(path):
+                return entries
             text = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return entries
         for line in text.splitlines():
             line = line.strip()
@@ -199,7 +216,7 @@ class RunJournal:
                 continue
             try:
                 entry = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError, ValueError):
                 entry = None
             if isinstance(entry, dict):
                 entries.append(cast(dict[str, Any], entry))
@@ -209,14 +226,14 @@ class RunJournal:
 
     def read_sidecars(self) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
-        if not self.pending_dir.is_dir():
+        if not self.pending_dir.is_dir() or is_linklike(self.pending_dir):
             return entries
         for path in sorted(self.pending_dir.glob("*.json")):
-            if path.name.endswith(".tmp"):
+            if path.name.endswith(".tmp") or is_linklike(path):
                 continue
             try:
                 entry = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
                 logging.warning(f"Skipping unreadable recovery sidecar {path}")
                 continue
             if isinstance(entry, dict):
@@ -351,8 +368,8 @@ class Remover:
         if self.mode == "quarantine":
             if self.source_root is not None:
                 quarantine_root = self.source_root / QUARANTINE_DIR
-                if quarantine_root.is_symlink():
-                    raise RecoveryPrepareError(f"refusing to quarantine through symlink {quarantine_root}")
+                if is_linklike(quarantine_root):
+                    raise RecoveryPrepareError(f"refusing to quarantine through symlink/junction {quarantine_root}")
             target = self._quarantine_target(path)
             action_id = self._prepare(
                 {
@@ -366,10 +383,25 @@ class Remover:
             )
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
-                shutil.move(str(path), str(target))
+                # For directories, prefer atomic os.rename on the same filesystem so a locked
+                # file inside a folder fails cleanly without shutil.move's copytree+rmtree
+                # fallback partially destroying unlocked files before failing.
+                if path.is_dir() and not is_linklike(path):
+                    try:
+                        os.rename(path, target)
+                    except OSError as rename_exc:
+                        if getattr(rename_exc, "errno", None) == 18:  # EXDEV: cross-device link
+                            shutil.move(str(path), str(target))
+                        else:
+                            raise
+                else:
+                    shutil.move(str(path), str(target))
             except Exception:
-                if path.exists() and target.exists():
-                    _discard_partial(target)
+                # Never discard target unless the source tree is proven intact (same file count).
+                if os.path.lexists(path) and os.path.lexists(target):
+                    src_files, _src_bytes = _tree_size(path)
+                    if src_files >= files:
+                        _discard_partial(target)
                 self._fail_relocation(action_id, path)
                 raise
             self.quarantined_files += files
@@ -415,7 +447,7 @@ class Remover:
         try:
             if permanent is not None:
                 permanent(path)
-            elif path.is_dir() and not path.is_symlink():
+            elif path.is_dir() and not is_linklike(path):
                 shutil.rmtree(path)
             else:
                 path.unlink()
@@ -532,12 +564,39 @@ class RestoreResult:
     skipped: list[str] = field(default_factory=list[str])
 
 
+def _path_stays_within(path: Path, root_resolved: Path) -> bool:
+    """Return True when ``path`` resolves inside ``root_resolved`` without crossing linklike ancestors."""
+    try:
+        resolved = path.resolve(strict=False)
+        resolved.relative_to(root_resolved)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    cur = path
+    while True:
+        if os.path.lexists(cur) and is_linklike(cur):
+            return False
+        try:
+            if cur.resolve(strict=False) == root_resolved:
+                break
+        except OSError:
+            return False
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return True
+
+
 def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dry_run: bool = False) -> RestoreResult:
     """Put quarantined files back and reverse moves for one run, newest action first."""
+    try:
+        validate_run_id(run_id)
+    except ValueError as exc:
+        raise FileNotFoundError(str(exc)) from exc
     journal = source_root / RUNS_DIR / f"{run_id}.jsonl"
     pending = source_root / RUNS_DIR / f"{run_id}.pending"
     if not journal.is_file() and not pending.is_dir():
         raise FileNotFoundError(f"No journal for run {run_id} in {source_root / RUNS_DIR}")
+    source_resolved = source_root.resolve()
     quarantine_root = (source_root / QUARANTINE_DIR).resolve()
     result = RestoreResult()
 
@@ -549,6 +608,12 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
         if path_glob and not fnmatch.fnmatch(src.as_posix(), path_glob) and not fnmatch.fnmatch(src.name, path_glob):
             continue
         if op == "quarantined" and dst is not None:
+            if not _path_stays_within(src, source_resolved):
+                result.skipped.append(f"{label}: restore target escapes source directory")
+                continue
+            if is_linklike(dst):
+                result.skipped.append(f"{label}: quarantine entry is a symlink or junction")
+                continue
             try:
                 dst.resolve().relative_to(quarantine_root)
             except ValueError:
@@ -565,6 +630,12 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
                 shutil.move(str(dst), str(src))
             result.restored.append(label)
         elif op == "moved" and dst is not None:
+            if not _path_stays_within(src, source_resolved):
+                result.skipped.append(f"{label}: restore target escapes source directory")
+                continue
+            if is_linklike(dst):
+                result.skipped.append(f"{label}: destination entry is a symlink or junction")
+                continue
             if not dst.exists():
                 result.skipped.append(f"{label}: no longer at {dst}")
                 continue
@@ -592,7 +663,7 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
 
 
 def _prune_empty_dirs(root: Path) -> None:
-    if not root.is_dir() or root.is_symlink():
+    if not root.is_dir() or is_linklike(root):
         return
     for current, _dirs, _files in os.walk(root, topdown=False):
         with contextlib.suppress(OSError):
@@ -617,12 +688,12 @@ def purge_quarantine(source_root: Path, retention_days: int, now: datetime | Non
     symlinks are never followed. Returns (runs_removed, bytes_freed).
     """
     qroot = source_root / QUARANTINE_DIR
-    if retention_days <= 0 or not qroot.is_dir() or qroot.is_symlink():
+    if retention_days <= 0 or not qroot.is_dir() or is_linklike(qroot):
         return 0, 0
     cutoff = ((now or datetime.now(UTC)) - timedelta(days=retention_days)).timestamp()
     removed = freed = 0
     for run_dir in qroot.iterdir():
-        if run_dir.is_symlink() or not run_dir.is_dir():
+        if is_linklike(run_dir) or not run_dir.is_dir():
             continue
         if _run_time(run_dir) >= cutoff:
             continue
@@ -640,7 +711,7 @@ def purge_quarantine(source_root: Path, retention_days: int, now: datetime | Non
 def _discard_partial(path: Path) -> None:
     """Remove a copy left behind when a relocation fails and the original is still in place."""
     try:
-        if path.is_symlink() or path.is_file():
+        if is_linklike(path) or path.is_file():
             path.unlink()
         elif path.is_dir():
             shutil.rmtree(path)
@@ -649,15 +720,15 @@ def _discard_partial(path: Path) -> None:
 
 
 def _sidecar_entries(pending_dir: Path) -> list[dict[str, Any]]:
-    if not pending_dir.is_dir() or pending_dir.is_symlink():
+    if not pending_dir.is_dir() or is_linklike(pending_dir):
         return []
     entries: list[dict[str, Any]] = []
     for path in sorted(pending_dir.glob("*.json")):
-        if path.name.endswith(".tmp") or path.is_symlink():
+        if path.name.endswith(".tmp") or is_linklike(path):
             continue
         try:
             entry = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             logging.warning(f"Skipping unreadable recovery sidecar {path}")
             continue
         if isinstance(entry, dict):

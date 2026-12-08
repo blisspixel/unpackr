@@ -4,6 +4,7 @@ Handles RAR extraction and PAR2 repair operations.
 """
 
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -18,14 +19,16 @@ from unpackr.core.remover import Remover, is_internal
 from unpackr.core.safety_invariants import InvariantEnforcer
 from unpackr.utils.defensive import StateValidator
 from unpackr.utils.error_messages import log_error
-from unpackr.utils.filesystem_policy import containment_violation
+from unpackr.utils.filesystem_policy import containment_violation, is_linklike, normalize_member_path
 from unpackr.utils.safety import LoopSafety, ProcessTracker, SafetyLimits, SubprocessSafety
 from unpackr.utils.system_check import SystemCheck
 
 _SPLIT_7Z = re.compile(r"^(?P<base>.+\.7z)\.(?P<num>\d{3})$", re.IGNORECASE)
-_RAR_PART = re.compile(r"^(?P<base>.+)\.part(?P<num>\d+)\.rar$", re.IGNORECASE)
+# Cap part digits to 5 (<= 99999) so a hostile filename like part999999999.rar cannot OOM.
+_RAR_PART = re.compile(r"^(?P<base>.+)\.part(?P<num>\d{1,5})\.rar$", re.IGNORECASE)
 _RAR_OLD_VOLUME = re.compile(r"^(?P<base>.+)\.r(?P<num>\d{2})$", re.IGNORECASE)
 _ZIP_VOLUME = re.compile(r"^(?P<base>.+)\.z(?P<num>\d{2})$", re.IGNORECASE)
+_MAX_RECORDED_GAPS = 200
 
 # Outcomes that leave the archive volumes in place so the user can fix and retry.
 HELD_STATUSES = ("held",)
@@ -66,7 +69,14 @@ def _volume_gaps(numbers: list[int], start: int) -> list[int]:
     if not numbers:
         return []
     present = set(numbers)
-    return [n for n in range(start, max(numbers) + 1) if n not in present]
+    high = max(numbers)
+    gaps: list[int] = []
+    for n in range(start, high + 1):
+        if n not in present:
+            gaps.append(n)
+            if len(gaps) >= _MAX_RECORDED_GAPS:
+                break
+    return gaps
 
 
 def find_archive_sets(folder: Path) -> list[ArchiveSet]:
@@ -83,10 +93,14 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
         return []
 
     split_7z: dict[str, dict[int, Path]] = {}
+    split_7z_names: dict[str, str] = {}
     rar_parts: dict[str, dict[int, tuple[Path, int]]] = {}
+    rar_parts_names: dict[str, str] = {}
     old_rar_volumes: dict[str, dict[int, Path]] = {}
+    old_rar_names: dict[str, str] = {}
     plain_rar: dict[str, Path] = {}
     zip_volumes: dict[str, dict[int, Path]] = {}
+    zip_vol_names: dict[str, str] = {}
     zip_heads: dict[str, Path] = {}
     sets: list[ArchiveSet] = []
 
@@ -95,29 +109,38 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
         lower = name.lower()
         m = _SPLIT_7Z.match(name)
         if m:
-            split_7z.setdefault(m.group("base"), {})[int(m.group("num"))] = f
+            key = m.group("base").lower()
+            split_7z_names.setdefault(key, m.group("base"))
+            split_7z.setdefault(key, {})[int(m.group("num"))] = f
             continue
         m = _RAR_PART.match(name)
         if m:
-            rar_parts.setdefault(m.group("base"), {})[int(m.group("num"))] = (f, len(m.group("num")))
+            key = m.group("base").lower()
+            rar_parts_names.setdefault(key, m.group("base"))
+            rar_parts.setdefault(key, {})[int(m.group("num"))] = (f, len(m.group("num")))
             continue
         m = _RAR_OLD_VOLUME.match(name)
         if m:
-            old_rar_volumes.setdefault(m.group("base"), {})[int(m.group("num"))] = f
+            key = m.group("base").lower()
+            old_rar_names.setdefault(key, m.group("base"))
+            old_rar_volumes.setdefault(key, {})[int(m.group("num"))] = f
             continue
         m = _ZIP_VOLUME.match(name)
         if m:
-            zip_volumes.setdefault(m.group("base"), {})[int(m.group("num"))] = f
+            key = m.group("base").lower()
+            zip_vol_names.setdefault(key, m.group("base"))
+            zip_volumes.setdefault(key, {})[int(m.group("num"))] = f
             continue
         if lower.endswith(".zip"):
-            zip_heads[name[:-4]] = f
+            zip_heads[name[:-4].lower()] = f
             continue
         if lower.endswith(".7z"):
             sets.append(ArchiveSet(name=name, kind="7z", volumes=[f], first=f))
         elif lower.endswith(".rar"):
-            plain_rar[name[:-4]] = f
+            plain_rar[name[:-4].lower()] = f
 
-    for base, vols in split_7z.items():
+    for key, vols in split_7z.items():
+        base = split_7z_names[key]
         nums = sorted(vols)
         missing = [f"{base}.{n:03d}" for n in _volume_gaps(nums, 1)]
         sets.append(
@@ -130,7 +153,8 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
             )
         )
 
-    for base, parts in rar_parts.items():
+    for key, parts in rar_parts.items():
+        base = rar_parts_names[key]
         nums = sorted(parts)
         width = parts[nums[0]][1]
         missing = [f"{base}.part{n:0{width}d}.rar" for n in _volume_gaps(nums, 1)]
@@ -145,8 +169,9 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
             )
         )
 
-    for base, head in plain_rar.items():
-        vols = old_rar_volumes.pop(base, {})
+    for key, head in plain_rar.items():
+        base = head.name[:-4]
+        vols = old_rar_volumes.pop(key, {})
         nums = sorted(vols)
         missing = [f"{base}.r{n:02d}" for n in _volume_gaps(nums, 0)]
         sets.append(
@@ -160,8 +185,9 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
         )
 
     # Spanned zip: data.z01, data.z02 ... with data.zip as the last volume (7-Zip opens the .zip).
-    for base, head in zip_heads.items():
-        vols = zip_volumes.pop(base, {})
+    for key, head in zip_heads.items():
+        base = head.name[:-4]
+        vols = zip_volumes.pop(key, {})
         nums = sorted(vols)
         missing = [f"{base}.z{n:02d}" for n in _volume_gaps(nums, 1)]
         sets.append(
@@ -173,7 +199,8 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
                 missing=missing,
             )
         )
-    for base, vols in zip_volumes.items():
+    for key, vols in zip_volumes.items():
+        base = zip_vol_names[key]
         nums = sorted(vols)
         missing = [f"{base}.z{n:02d}" for n in _volume_gaps(nums, 1)] + [f"{base}.zip"]
         sets.append(
@@ -181,7 +208,8 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
         )
 
     # .rNN volumes whose .rar head is missing
-    for base, vols in old_rar_volumes.items():
+    for key, vols in old_rar_volumes.items():
+        base = old_rar_names[key]
         nums = sorted(vols)
         missing = [f"{base}.rar"] + [f"{base}.r{n:02d}" for n in _volume_gaps(nums, 0)]
         sets.append(
@@ -226,8 +254,19 @@ _SEVENZIP_DIAGNOSTIC_PREFIXES = (
     "there is not enough space",
     "no space left on device",
 )
-_SEVENZIP_ENTRY_RE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+(?P<attr>[A-Za-z.]{5})\s+(?P<rest>.*)$")
+# Matches both dated entries ("2024-01-01 00:00:00 ....A ...") and entries whose archive
+# omitted timestamps (19 leading spaces before the 5-char Attr column).
+_SEVENZIP_ENTRY_RE = re.compile(
+    r"^(?:\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}|\s{19})\s+(?P<attr>[A-Za-z.]{5})\s+(?P<rest>.*)$"
+)
+_SEVENZIP_SEPARATOR_RE = re.compile(r"^\s*-{5,}(?:\s+-{3,})*\s*$")
 _LOOKS_LIKE_DRIVE_PATH = re.compile(r"^[a-zA-Z]:[\\/]")
+
+
+def _normalized_member_suffix(member_path: str) -> str:
+    """Return lowercased file suffix after stripping trailing dots/spaces (Windows NTFS normalization)."""
+    leaf = Path(member_path.replace("\\", "/")).name.rstrip(". ")
+    return Path(leaf).suffix.lower()
 
 
 def _looks_like_path_segment(segment: str) -> bool:
@@ -622,7 +661,7 @@ class ArchiveProcessor:
             stage_dir = Path(tempfile.mkdtemp(prefix=".unpackr-x-", dir=folder))
             try:
                 success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
-                    sevenzip_cmd + ["x", str(archive_file), f"-o{stage_dir}", "-aoa", "-p-", "-y"],
+                    sevenzip_cmd + ["x", f"-o{stage_dir}", "-aoa", "-p-", "-y", "--", str(archive_file.resolve())],
                     timeout=extraction_timeout,
                     cwd=folder,
                     operation=f"Archive extraction: {archive_file.name}",
@@ -632,12 +671,24 @@ class ArchiveProcessor:
                 elapsed = time.time() - start_time
 
                 if success:
-                    self._promote_staged_tree(stage_dir, folder)
+                    stage_issue = self._inspect_staged_tree(stage_dir, folder)
+                    if stage_issue is not None:
+                        reason_code, detail = stage_issue
+                        log_error(
+                            what_failed=f"SECURITY: Blocked extracted output from {archive_file.name}",
+                            reason=detail,
+                            action="Staged extraction discarded; inspect the archive manually",
+                            location=archive_file.parent,
+                        )
+                        return outcome("blocked", reason_code, detail)
+                    self._promote_staged_tree(
+                        stage_dir, folder, protected_names={v.name.lower() for v in archive_set.volumes}
+                    )
                     speed_mbps = file_size_mb / elapsed if elapsed > 0 else 0
                     logging.info(
-                        f"Extracted {archive_file.name} ({file_size_mb:.1f}MB in {elapsed:.1f}s, {speed_mbps:.1f}MB/s)"
+                        f"Extracted {archive_file.name} ({file_size_mb:.1f}MiB in {elapsed:.1f}s, {speed_mbps:.1f}MiB/s)"
                     )
-                    return outcome("extracted", "archive_extracted", f"{file_size_mb:.1f}MB in {elapsed:.1f}s")
+                    return outcome("extracted", "archive_extracted", f"{file_size_mb:.1f}MiB in {elapsed:.1f}s")
             finally:
                 if stage_dir.exists():
                     shutil.rmtree(stage_dir, ignore_errors=True)
@@ -663,28 +714,60 @@ class ArchiveProcessor:
             )
             return outcome("held", "archive_extract_error", str(e)[:200])
 
+    def _inspect_staged_tree(self, stage_dir: Path, target_folder: Path) -> tuple[str, str] | None:
+        """Verify extracted staged output contains no symlinks, internal paths, or dangerous files."""
+        dangerous = set(dangerous_extensions(self.config))
+        stage_root = stage_dir.resolve()
+        for current, dirs, files in os.walk(stage_dir, topdown=True, followlinks=False):
+            current_path = Path(current)
+            for name in list(dirs) + list(files):
+                entry = current_path / name
+                rel = entry.relative_to(stage_dir)
+                if is_linklike(entry):
+                    return "archive_unsafe_paths", f"archive extracted a symlink or reparse point ({rel})"
+                if is_internal(rel):
+                    return "archive_unsafe_paths", f"archive extracted an internal state path ({rel})"
+                try:
+                    entry.resolve(strict=False).relative_to(stage_root)
+                except ValueError:
+                    return "archive_unsafe_paths", f"staged entry escapes extraction root ({rel})"
+                if name in files and _normalized_member_suffix(name) in dangerous:
+                    return "archive_dangerous_member", f"archive extracted dangerous member ({rel})"
+            # Never allow promotion to overwrite an existing linklike destination directory.
+            for dname in dirs:
+                dest = target_folder / (current_path / dname).relative_to(stage_dir)
+                if os.path.lexists(dest) and is_linklike(dest):
+                    return "archive_unsafe_paths", f"destination path is a symlink or junction ({dest.name})"
+        return None
+
     @staticmethod
-    def _promote_staged_tree(stage_dir: Path, target_folder: Path) -> None:
-        """Move extracted files and directories from ``stage_dir`` into ``target_folder``."""
+    def _promote_staged_tree(stage_dir: Path, target_folder: Path, *, protected_names: set[str] | None = None) -> None:
+        """Move verified extracted entries from ``stage_dir`` into ``target_folder`` safely."""
+        protected = protected_names or set()
         for entry in list(stage_dir.iterdir()):
+            if is_linklike(entry) or is_internal(Path(entry.name)):
+                continue
             dest = target_folder / entry.name
-            if entry.is_dir() and not entry.is_symlink():
-                if dest.exists() and dest.is_dir() and not dest.is_symlink():
+            if entry.is_dir() and not is_linklike(entry):
+                if os.path.lexists(dest) and dest.is_dir() and not is_linklike(dest):
                     ArchiveProcessor._promote_staged_tree(entry, dest)
                     entry.rmdir()
                 else:
-                    if dest.exists() or dest.is_symlink():
-                        if dest.is_dir() and not dest.is_symlink():
-                            shutil.rmtree(dest)
-                        else:
-                            dest.unlink()
+                    if os.path.lexists(dest) and (is_linklike(dest) or not dest.is_dir()):
+                        raise RuntimeError(f"Refusing to overwrite non-directory or link at {dest}")
                     shutil.move(str(entry), str(dest))
             else:
-                if dest.exists() or dest.is_symlink():
-                    if dest.is_dir() and not dest.is_symlink():
-                        shutil.rmtree(dest)
-                    else:
-                        dest.unlink()
+                if entry.name.lower() in protected and os.path.lexists(dest):
+                    # Avoid overwriting an archive's own volume name before _delete_volumes runs.
+                    stem, suffix = dest.stem, dest.suffix
+                    counter = 1
+                    while os.path.lexists(dest):
+                        dest = target_folder / f"{stem}.extracted{counter}{suffix}"
+                        counter += 1
+                if os.path.lexists(dest):
+                    if is_linklike(dest) or dest.is_dir():
+                        raise RuntimeError(f"Refusing to overwrite existing directory or link at {dest}")
+                    dest.unlink()
                 shutil.move(str(entry), str(dest))
 
     def _delete_volumes(self, volumes: list[Path]) -> None:
@@ -758,7 +841,7 @@ class ArchiveProcessor:
 
         start_time = time.time()
         success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
-            par2_cmd + ["r", main.name, "*"],
+            par2_cmd + ["r", "--", main.name, "*"],
             timeout=par2_timeout,
             cwd=folder,
             operation=f"PAR2 repair: {main.name}",
@@ -781,8 +864,12 @@ class ArchiveProcessor:
 
     def remove_par2_files(self, folder: Path) -> None:
         """Remove a folder's ``.par2`` files once its content has been verified and extracted."""
-        for file in sorted(folder.glob("*.par2")) + sorted(folder.glob("*.PAR2")):
-            if file.is_file():
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            return
+        for file in entries:
+            if file.is_file() and not is_linklike(file) and file.suffix.lower() == ".par2":
                 self._delete_path(file, extraction_verified=True)
 
     def _delete_path(self, file: Path, extraction_verified: bool) -> None:
@@ -857,20 +944,26 @@ class ArchiveProcessor:
                 stripped = line.strip()
                 if not stripped:
                     return True
-                if "Date" in line and "Name" in line and "Attr" in line:
-                    name_col[:] = [line.index("Name")]
-                    return True
-                if "---" in line or "Date" in line or "Path" in line:
-                    return True
-
+                # Match actual archive entry rows FIRST so filenames containing "Date", "Path",
+                # or "---" can never bypass containment or dangerous-extension validation.
                 entry_match = _SEVENZIP_ENTRY_RE.match(line)
                 if entry_match is None:
+                    if "Date" in line and "Name" in line and "Attr" in line:
+                        name_col[:] = [line.index("Name")]
+                        return True
+                    if _SEVENZIP_SEPARATOR_RE.match(line):
+                        return True
                     # Only inspect non-entry diagnostic lines for password errors so a member
                     # filename containing "wrong password" cannot trigger a false positive.
                     low = stripped.lower()
                     if "wrong password" in low or "encrypted archive" in low:
                         unsafe_password["seen"] = "1"
                     return True
+
+                attr = entry_match.group("attr")
+                if "L" in attr:
+                    unsafe["reason"] = f"symlink/reparse member in archive ({stripped[:120]})"
+                    return False
 
                 rest = entry_match.group("rest")
                 rest_parts = rest.split()
@@ -900,14 +993,18 @@ class ArchiveProcessor:
                 if reason:
                     unsafe["reason"] = reason
                     return False
-                if Path(file_path.replace("\\", "/")).suffix.lower() in dangerous:
+                normalized_rel = normalize_member_path(file_path)
+                if normalized_rel and is_internal(Path(normalized_rel)):
+                    unsafe["reason"] = f"internal state path {file_path}"
+                    return False
+                if _normalized_member_suffix(file_path) in dangerous:
                     unsafe["reason"] = f"dangerous member {file_path}"
                     unsafe["dangerous"] = "1"
                     return False
                 return True
 
             success, stderr_sample, code = SubprocessSafety.run_with_line_handler(
-                sevenzip_cmd + ["l", "-p-", str(archive_file)],
+                sevenzip_cmd + ["l", "-p-", "--", str(archive_file.resolve())],
                 timeout=30,  # Listing should be fast
                 line_handler=check_line,
                 operation=f"Archive path validation: {archive_file.name}",

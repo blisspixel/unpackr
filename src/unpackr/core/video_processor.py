@@ -81,7 +81,7 @@ def parse_ffmpeg_duration(stderr: str) -> float | None:
             h, m, sec = duration_str.split(":")
             return int(h) * 3600 + int(m) * 60 + float(sec)
         except (ValueError, IndexError):
-            return None
+            continue
     return None
 
 
@@ -121,8 +121,10 @@ def parse_avi_header_duration(video_file: Path) -> float | None:
     odml_total_frames = 0
     strh_durations: list[float] = []
 
-    def walk(start: int, end: int) -> None:
+    def walk(start: int, end: int, depth: int = 0) -> None:
         nonlocal avih_us_per_frame, avih_total_frames, odml_total_frames
+        if depth >= 16:
+            return
         pos = start
         while pos + 8 <= end:
             fourcc = data[pos : pos + 4]
@@ -133,7 +135,7 @@ def parse_avi_header_duration(video_file: Path) -> float | None:
             if fourcc == b"LIST" and payload_start + 4 <= payload_end:
                 list_type = data[payload_start : payload_start + 4]
                 if list_type in (b"hdrl", b"strl", b"odml"):
-                    walk(payload_start + 4, payload_end)
+                    walk(payload_start + 4, payload_end, depth + 1)
             elif fourcc == b"avih" and payload_start + 20 <= payload_end:
                 avih_us_per_frame = struct.unpack_from("<I", data, payload_start)[0]
                 avih_total_frames = struct.unpack_from("<I", data, payload_start + 16)[0]
@@ -163,6 +165,20 @@ def parse_avi_header_duration(video_file: Path) -> float | None:
 
     positive = [d for d in candidates if d > 0]
     return max(positive) if positive else None
+
+
+def _looks_like_missing_executable(stderr: str) -> bool:
+    lower = stderr.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "no such file or directory",
+            "cannot find the file",
+            "command not found",
+            "not recognized as an internal or external command",
+            "winerror 2",
+        )
+    )
 
 
 def _summarize_ffmpeg_stderr(stderr: str, limit: int = 200) -> str:
@@ -205,7 +221,7 @@ class VideoProcessor:
         """Read the container duration without decoding (fast, read-only)."""
         try:
             _ok, _out, stderr, _code = SubprocessSafety.run_with_timeout(
-                self._ffmpeg_cmd() + ["-hide_banner", "-i", str(video_file)],
+                self._ffmpeg_cmd() + ["-hide_banner", "-protocol_whitelist", "file", "-i", str(video_file)],
                 timeout=10,
                 operation=f"Video metadata check: {video_file.name}",
                 expected_codes=[0, 1],
@@ -283,7 +299,7 @@ class VideoProcessor:
             # Step 1: container metadata (ffmpeg prints it to stderr and exits 1 without an output).
             logging.debug(f"Checking video metadata: {video_file.name}")
             meta_success, _stdout, stderr, meta_code = SubprocessSafety.run_with_timeout(
-                ffmpeg_cmd + ["-i", str(video_file)],
+                ffmpeg_cmd + ["-protocol_whitelist", "file", "-i", str(video_file)],
                 timeout=10,
                 operation=f"Video metadata check: {video_file.name}",
                 expected_codes=[0, 1],
@@ -292,6 +308,14 @@ class VideoProcessor:
 
             stderr = stderr or ""
             if not meta_success and meta_code == -1:
+                if _looks_like_missing_executable(stderr):
+                    logging.warning("FFMPEG is not installed. Skipping health check - ASSUMING VIDEO IS GOOD")
+                    self.last_verdict = VideoVerdict(
+                        True, "unverified", "video_unverified_no_ffmpeg", "ffmpeg not found"
+                    )
+                    if check_quality:
+                        return (True, False, None, None)
+                    return True
                 detail = "metadata probe timed out" if "timeout" in stderr.lower() or not stderr else stderr[:160]
                 log_error(
                     what_failed=f"Video metadata check did not finish: {video_file.name}",
@@ -311,8 +335,13 @@ class VideoProcessor:
                 if "bitrate:" in line:
                     with contextlib.suppress(ValueError, IndexError):
                         bitrate_kbps = float(line.split("bitrate:")[1].strip().split()[0])
-                if "Stream" in line and "Video:" in line:
-                    match = re.search(r"(\d{3,4})x(\d{3,4})", line)
+                if (
+                    resolution is None
+                    and "Stream" in line
+                    and "Video:" in line
+                    and "(attached pic)" not in line.lower()
+                ):
+                    match = re.search(r"(\d{3,5})x(\d{3,5})", line)
                     if match:
                         resolution = (int(match.group(1)), int(match.group(2)))
 
@@ -347,6 +376,8 @@ class VideoProcessor:
                     "-nostats",
                     "-progress",
                     "pipe:1",
+                    "-protocol_whitelist",
+                    "file",
                     "-i",
                     str(video_file),
                     "-map",
