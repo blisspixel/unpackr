@@ -67,7 +67,12 @@ chmod +x unpackr.sh unpackr-doctor.sh vhealth.sh
 ./unpackr.sh --help
 ```
 
-If needed, place wrappers in a directory that is already on your `PATH`.
+If an installed console launcher is unavailable, run `./unpackr.sh` (Linux/macOS) or `unpackr.bat` (Windows) from the repository checkout, then reinstall with `uv tool install --reinstall .`.
+
+## CLI Path Invocation Notes
+
+- Source and destination must be provided together (`unpackr --source DIR --destination DIR` or positional `unpackr DIR DEST`); incomplete or conflicting path arguments exit with a usage error instead of entering interactive mode.
+- The canonical flag is `--destination` (the legacy typo `--destinantion` remains accepted for backwards compatibility, but scripts should use `--destination`).
 
 Platform package recipes and filesystem notes: [PLATFORMS.md](PLATFORMS.md).
 
