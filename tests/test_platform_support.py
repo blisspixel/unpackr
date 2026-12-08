@@ -226,7 +226,7 @@ def test_detect_running_helpers_windows_tasklist(monkeypatch):
     monkeypatch.setattr(platform_support, "is_windows", lambda: True)
 
     def fake_run(cmd, **kwargs):
-        assert cmd[0] == "tasklist"
+        assert Path(cmd[0]).stem.lower() == "tasklist"
         return type("R", (), {"stdout": '"ffmpeg.exe","1234","Console"\n'})()
 
     monkeypatch.setattr(platform_support.subprocess, "run", fake_run)
@@ -259,7 +259,7 @@ def test_kill_helper_processes_windows_taskkill(monkeypatch):
 
     monkeypatch.setattr(platform_support.subprocess, "run", fake_run)
     assert platform_support.kill_helper_processes(["7-Zip", "par2", "ffmpeg"]) is True
-    assert any(cmd[:3] == ["taskkill", "/F", "/IM"] for cmd in calls)
+    assert any(Path(cmd[0]).stem.lower() == "taskkill" and cmd[1:3] == ["/F", "/IM"] for cmd in calls)
 
 
 def test_kill_helper_processes_exception_returns_false(monkeypatch):

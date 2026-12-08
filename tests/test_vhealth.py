@@ -82,21 +82,24 @@ class TestVideoHealthChecker:
         assert large_file.stat().st_size > 50 * 1024 * 1024
 
     def test_sample_threshold_respects_config(self, temp_dir):
-        """Sample detection threshold should come from config, not hardcoded values."""
+        """Sample fallback threshold comes from config and requires sample evidence (never size alone)."""
         config = Config()
         config.set("min_sample_size_mb", 1)
         checker = VideoHealthChecker(config)
 
-        tiny = temp_dir / "tiny.mp4"
-        large = temp_dir / "large.mp4"
-        tiny.write_bytes(b"x" * (200 * 1024))  # 0.2MB -> sample at 1MB threshold
-        large.write_bytes(b"x" * (2 * 1024 * 1024))  # 2MB -> not sample at 1MB threshold
+        tiny_sample = temp_dir / "tiny.sample.mp4"
+        large_sample = temp_dir / "large.sample.mp4"
+        plain_small = temp_dir / "episode.mp4"
+        tiny_sample.write_bytes(b"x" * (200 * 1024))  # 0.2MiB + sample name -> sample when duration unreadable
+        large_sample.write_bytes(b"x" * (2 * 1024 * 1024))  # 2MiB -> above 1MiB threshold
+        plain_small.write_bytes(b"x" * (200 * 1024))  # small without sample name -> kept
 
-        with patch("builtins.input", return_value="n"):
+        with patch.object(checker, "_get_duration", return_value=None), patch("builtins.input", return_value="n"):
             checker.check_path(temp_dir, skip_health=True)
 
-        assert tiny in checker.sample_videos
-        assert large not in checker.sample_videos
+        assert tiny_sample in checker.sample_videos
+        assert large_sample not in checker.sample_videos
+        assert plain_small not in checker.sample_videos
 
     def test_empty_confirm_input_does_not_delete(self, checker, temp_dir):
         """Interactive delete prompt should default to safe 'no' on empty input."""

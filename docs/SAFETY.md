@@ -34,8 +34,8 @@ Usenet and torrent releases are mostly not the video you wanted. Each top-level 
 
 | Item | Configurable? |
 |------|---------------|
-| Junk files (NFO, SFV, URL, DIZ, TXT, M3U) | Yes: `removable_extensions` |
-| Sample videos (< 50MB) | Yes: `min_sample_size_mb` |
+| Junk files (NFO, SFV, URL, TXT) | Yes: `removable_extensions` |
+| Sample videos (name/folder evidence within duration cap, or < 50 MiB if duration unreadable) | Yes: `max_sample_duration_seconds`, `min_sample_size_mb` |
 | Previews and samples shorter than 10 seconds | Yes: `min_video_duration_seconds` |
 | Corrupt/truncated videos | No: always deleted, listed under DAMAGED, RE-DOWNLOAD |
 | Unfinished downloads | Yes: `incomplete_download_markers` |
@@ -57,7 +57,8 @@ Usenet and torrent releases are mostly not the video you wanted. Each top-level 
 | Folders with documents | Yes: `min_documents` (default 1) |
 | Loose music, photos and documents in the source folder | Always kept |
 | Folders with files of an unrecognized extension | Always preserved |
-| Archive sets held back by the machine: disk full, extraction timeout, 7-Zip missing or failing | Kept for retry; the run exits `3` |
+| Video whose health check timed out (`video_check_timeout`) | Kept for retry; the run exits `3` |
+| Archive sets held back by the machine: disk full, extraction timeout, PAR2 timeout/tool error before CRC failure, 7-Zip missing or failing | Kept for retry; the run exits `3` |
 | A PAR2 release par2 could not judge (not installed, tool error) next to unrecognized files, which may be renamed volumes | Kept; the run exits `3` |
 | Anything in destination directory | Never touched |
 
@@ -75,9 +76,9 @@ Details and resume semantics: [PRESERVATION.md](PRESERVATION.md).
 ### Fail-Closed Validation
 - When uncertain about a file that might be good, keep it and say why
 - Archive volumes are grouped into sets. A set with a missing volume, a set 7-Zip cannot list, a password-protected set, or a set that fails its CRC is removed and listed under DAMAGED, RE-DOWNLOAD (`archive_volume_missing`, `archive_unlistable`, `archive_password`, `archive_corrupt`). The run still exits `0`
-- Machine problems are different: disk full, an extraction timeout, or 7-Zip missing keeps the set and the run exits `3`
-- Only a set that extracted successfully has its volumes removed as a normal cleanup
-- Video validation requires ffmpeg for full reliability
+- Machine problems are different: disk full, an extraction timeout, a PAR2 timeout/tool error followed by CRC failure, a video check timeout (`video_check_timeout`), or 7-Zip missing keeps the files and the run exits `3`
+- Only a set that extracted successfully has its volumes removed as a normal cleanup; failed extractions are staged and cleaned up so partial output is never validated or moved
+- Video validation requires ffmpeg for full reliability. Truncation checks compare how far the stream demuxes against the declared duration (including RIFF/AVI header frame counts). MPEG-PS (`.mpg`) and MPEG-TS (`.ts`) containers carry no total declared duration, so a "healthy" verdict for those containers means "demuxed without error", not "complete". Non-fatal Matroska/EBML stderr messages are logged and included in the verdict detail without deleting the file
 - A recovery record is written before any removal or move. If that record cannot be prepared, the original stays. If the move finishes and the completion record cannot be written, the prepared record remains and the run exits `3` (`recovery_unconfirmed`)
 
 ## Decision matrix
@@ -103,8 +104,8 @@ A manual run means "clean now". Human text and `--json` use the same reason. Dry
 - Global runtime limit (default `48` hours; `max_runtime_hours`)
 
 ### Disk Space Protection
-- Checks 3x archive size available before extraction
-- Partial extractions cleaned up on failure
+- Checks 1.1x the unpacked size from the 7-Zip listing plus 100 MiB free before extraction (falls back to 3x archive size when the listing gives no sizes)
+- Partial extractions are isolated in a staging directory and cleaned up on failure
 
 ### Process Safety
 - Subprocesses killed on timeout
@@ -123,10 +124,10 @@ All operations logged with `[DRY-RUN]` prefix. No files moved or deleted.
 
 ## Logging
 
-Every run creates a timestamped log in `logs/`:
+Every run creates a timestamped log in the per-user state folder (`~/.local/state/unpackr/logs/` on Linux, `~/Library/Logs/unpackr/logs/` on macOS, `%LOCALAPPDATA%\unpackr\logs\` on Windows; or your custom `log_folder` when absolute):
 
 ```
-logs/unpackr-20251224-143022.log
+~/.local/state/unpackr/logs/unpackr-20261208-143022.log
 ```
 
 Logs include:

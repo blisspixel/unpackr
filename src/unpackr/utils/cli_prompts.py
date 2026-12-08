@@ -10,6 +10,7 @@ from colorama import Fore, Style
 
 from unpackr.core.config import Config
 from unpackr.utils.cli_render import AnimationMode
+from unpackr.utils.presentation import format_bytes
 
 
 def clean_path(path_str: str) -> str:
@@ -25,7 +26,10 @@ def get_user_input(prompt: str) -> Path:
     while True:
         user_input = input(prompt).strip()
         cleaned = clean_path(user_input)
-        path = Path(cleaned)
+        if not cleaned:
+            print(Fore.RED + "Please enter a directory path (cannot be empty)." + Style.RESET_ALL)
+            continue
+        path = Path(cleaned).expanduser()
 
         if path.is_dir():
             return path
@@ -35,7 +39,13 @@ def get_user_input(prompt: str) -> Path:
             print(Fore.YELLOW + f"Tip: Path was cleaned to: {cleaned}" + Style.RESET_ALL)
 
 
-def quick_preflight(config: object, source_dir: Path, destination_dir: Path) -> bool:
+def quick_preflight(
+    config: object,
+    source_dir: Path,
+    destination_dir: Path,
+    *,
+    interactive: bool = True,
+) -> bool:
     """
     Quick pre-flight check before processing starts.
     Silent if everything is OK; only shows output if issues are found.
@@ -46,19 +56,20 @@ def quick_preflight(config: object, source_dir: Path, destination_dir: Path) -> 
     try:
         import shutil
 
-        _total, _used, free = shutil.disk_usage(destination_dir)
-        free_gb = free // (2**30)
-        if free_gb < 5:
-            confirmation_warnings.append(f"Very low disk space: {free_gb}GB available (may run out)")
-        elif free_gb < 10:
-            advisories.append(f"Low disk space: {free_gb}GB available")
+        disk_target = destination_dir if destination_dir.exists() else destination_dir.parent
+        _total, _used, free = shutil.disk_usage(disk_target)
+        free_gib = free // (2**30)
+        if free_gib < 5:
+            confirmation_warnings.append(f"Very low disk space: {format_bytes(free)} available (may run out)")
+        elif free_gib < 10:
+            advisories.append(f"Low disk space: {format_bytes(free)} available")
     except OSError:
         pass
 
     try:
         dir_list = list(source_dir.iterdir())
         if not dir_list:
-            confirmation_warnings.append("Source directory is empty - nothing to process")
+            advisories.append("Source directory is empty - nothing to process")
     except Exception as e:
         confirmation_warnings.append(f"Cannot read source directory: {e}")
 
@@ -66,9 +77,9 @@ def quick_preflight(config: object, source_dir: Path, destination_dir: Path) -> 
     if warnings:
         print(f"\n{Fore.YELLOW}Pre-flight Check:{Style.RESET_ALL}")
         for warning in warnings:
-            print(f"  {Fore.YELLOW}⚠{Style.RESET_ALL} {warning}")
+            print(f"  {Fore.YELLOW}!{Style.RESET_ALL} {warning}")
 
-    if confirmation_warnings:
+    if confirmation_warnings and interactive:
         print(f"\n{Fore.YELLOW}Continue anyway?{Style.RESET_ALL} {Style.DIM}[y/N]{Style.RESET_ALL}: ", end="")
         try:
             response = input().strip().lower()

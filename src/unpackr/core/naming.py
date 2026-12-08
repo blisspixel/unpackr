@@ -183,7 +183,7 @@ def subtitle_suffix(subtitle: Path, video: Path) -> str | None:
     """
     vstem = video.stem.lower()
     sstem = subtitle.stem
-    if sstem.lower().startswith(vstem):
+    if sstem.lower().startswith(vstem) and (len(sstem) == len(vstem) or sstem[len(vstem)] in "._- [("):
         return sstem[len(video.stem) :]
     parent = subtitle.parent.name.lower()
     if parent == vstem or parent in ("subs", "subtitles", "sub"):

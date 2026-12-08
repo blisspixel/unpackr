@@ -43,7 +43,7 @@ Without ffmpeg, health-check reliability is reduced.
 ### Videos Not Moving To Destination
 
 1. Check destination path exists and is writable
-2. Check logs for errors: `logs/unpackr-YYYYMMDD-HHMMSS.log`
+2. Check logs for errors in the per-user log directory (`~/.local/state/unpackr/logs/`, `~/Library/Logs/unpackr/logs/`, or `%LOCALAPPDATA%\unpackr\logs\`)
 3. Run with `--dry-run` to see what would happen
 4. Search logs for `Video health check FAILED` (corrupt videos are deleted, not moved)
 
@@ -100,10 +100,10 @@ This checks:
 
 ## Log Files
 
-Logs are in the `logs/` folder:
+Logs are written under the per-user state folder (`~/.local/state/unpackr/logs/` on Linux, `~/Library/Logs/unpackr/logs/` on macOS, `%LOCALAPPDATA%\unpackr\logs\` on Windows) unless `log_folder` is an absolute path:
 
 ```
-logs/unpackr-20251224-143022.log
+~/.local/state/unpackr/logs/unpackr-20261208-143022.log
 ```
 
 Search for:

@@ -91,11 +91,15 @@ class DashboardRenderer:
             self._last = now
 
     def stop(self) -> None:
+        if not self._started and not self._drawn:
+            return
         if self._pending is not None:
             self._paint()
         if self._drawn:
             sys.stdout.write("\n")
             sys.stdout.flush()
+        self._pending = None
+        self._drawn = False
         self._started = False
 
     def _paint(self) -> None:

@@ -42,7 +42,8 @@ def test_receipt_uses_measured_bytes_and_a_real_restore_command():
         width=60,
     )
     text = " ".join(row[1] for row in rows)
-    assert "1.5 MB" in text
+    assert "1.5 MiB" in text
+    assert "moved to quarantine (freed after 14 days)" in text
     assert "unpackr restore latest --source ~/Downloads" in text
     assert "14 days" in text
     assert "saved" not in text.lower()

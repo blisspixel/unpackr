@@ -557,7 +557,7 @@ class SafetyInvariants:
 
         # I6: Filename safety
         if operation.type in (OperationType.WRITE, OperationType.MOVE):
-            filename = operation.path.name
+            filename = (operation.destination or operation.path).name
             if not self.never_create_dangerous_filename(filename):
                 violations.append("I6: Dangerous filename")
 

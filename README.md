@@ -6,7 +6,7 @@ Commercial/enterprise products require separate license from Nick Seal.
 
 # Unpackr
 
-**Version 1.7.0** · October 2026
+**Version 1.8.0** · December 2026
 
 Unpackr turns a messy downloads folder (Usenet, torrents, whatever landed there) into a clean one. It repairs and unpacks archives, checks every video, moves the good ones to your library, keeps the music, photos and documents it finds, and **deletes everything else**. Deleting the junk is the point. It runs on **Windows, Linux, and macOS**.
 
@@ -53,7 +53,7 @@ brew install sevenzip par2 ffmpeg   # provides 7zz
 
 Windows: install [7-Zip](https://www.7-zip.org/), then put `par2` and `ffmpeg` on `PATH` (or set absolute paths in config `tool_paths`).
 
-No root access: the official static `7zz` from [7-zip.org](https://www.7-zip.org/download.html) runs from any folder; set `"tool_paths": {"7z": "/path/to/7zz"}` in your config.
+No root access: the official static `7zz` from [7-zip.org](https://www.7-zip.org/download.html) runs from any folder; set `"tool_paths": {"7z": ["/path/to/7zz"]}` in your config.
 
 Archives: RAR (single, `.partNN.rar`, `.rar` + `.rNN`), 7z (single and `.7z.NNN`) and ZIP (single and spanned `.zNN` + `.zip`) are extracted.
 
@@ -64,11 +64,13 @@ Logs go to a per-user folder (`~/.local/state/unpackr/logs` on Linux, `~/Library
 Arch, Debian, Ubuntu, and other systems mark Python as externally managed (PEP 668), so install Unpackr into its own environment:
 
 ```bash
-uv tool install git+https://github.com/blisspixel/unpackr
+# Install a pinned release tag (or download a verified wheel from GitHub Releases)
+uv tool install git+https://github.com/blisspixel/unpackr@v1.8.0
 # or, from a checkout: uv tool install .
-# pipx install git+https://github.com/blisspixel/unpackr
+# pipx install git+https://github.com/blisspixel/unpackr@v1.8.0
 unpackr --help
 unpackr-doctor
+unpackr update --check   # on-demand check against GitHub Releases (no automatic phone-home)
 ```
 
 Run `unpackr-doctor` before live processing and resolve blocking issues first.
@@ -147,9 +149,9 @@ This project is a technical tool, not legal advice, and is provided "as is." The
 
 ## Tooling And Exit Codes
 
-- `unpackr`: processing pipeline
-- `unpackr-doctor`: environment and dependency checks
-- `vhealth`: post-run video health checks (Windows / Linux / macOS; prefers `ffmpeg`). Without a terminal it answers delete prompts with No; use `--yes` or `--no` to decide up front, `--json` for a machine summary, `--no-color` for plain output
+- `unpackr`: processing pipeline (`unpackr runs`, `unpackr restore`, and `unpackr update [--check]` subcommands)
+- `unpackr-doctor`: environment and dependency checks (`--version`, `--no-color`, `--json`, `-c`/`--config`, `-s`/`--source`)
+- `vhealth`: post-run video health checks (Windows / Linux / macOS; prefers `ffmpeg`). Runs health validation before byte-exact duplicate matching, removes files through Unpackr's `delete_mode` (quarantine by default), and reports similar/copy-named files without deleting them. Without a terminal it answers delete prompts with No; use `--yes` or `--no` to decide up front, `--json` for a machine summary, `--no-color` for plain output
 - Quality gate: `ruff`, `mypy`, `pyright`, `bandit`, `pytest`, `coverage`, `pre-commit`
 
 Exit semantics:

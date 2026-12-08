@@ -7,6 +7,7 @@ import argparse
 import io
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from typing import ClassVar, Literal, TypeAlias, TypedDict, cast
 from colorama import Fore, Style, init
 
 from unpackr.bundled import config_dir as bundled_config_dir
-from unpackr.utils.cli_runtime import existing_file_path
+from unpackr.utils.cli_runtime import configure_windows_console_utf8, existing_file_path
 from unpackr.utils.filesystem_policy import probe_filesystem
 from unpackr.utils.platform_support import (
     detect_running_helpers,
@@ -29,10 +30,11 @@ from unpackr.utils.platform_support import (
     merge_tool_candidates,
     package_manager_install_hint,
     platform_label,
+    safe_which,
     tool_missing_hint,
 )
-from unpackr.utils.presentation import argument_parser_kwargs, ascii_marks, paint
-from unpackr.version import MIN_PYTHON
+from unpackr.utils.presentation import argument_parser_kwargs, ascii_marks, format_bytes, paint, quote_cli_path
+from unpackr.version import MIN_PYTHON, __version__
 
 init(autoreset=True)
 
@@ -123,7 +125,7 @@ class UnpackrDoctor:
             actions.append(f"Fix the active config file: `{self._config_file()}`.")
         if "write permissions" in issue_text:
             actions.append("Run from a writable directory or adjust folder permissions.")
-        if "disk space" in issue_text or "gb free" in issue_text:
+        if "disk space" in issue_text or "gb free" in issue_text or "gib free" in issue_text:
             actions.append("Free disk space before processing large archives.")
         if "ffmpeg not found" in warning_text:
             actions.append(tool_missing_hint("ffmpeg", include_recipe=False))
@@ -138,7 +140,7 @@ class UnpackrDoctor:
             actions.append(f"{platform_label()} package hint: {package_manager_install_hint()}")
 
         if not self.issues:
-            source = example_source_path()
+            source = quote_cli_path(self.source) if self.source is not None else example_source_path()
             destination = example_destination_path()
             actions.append(f"Preview a run: unpackr --dry-run --source {source} --destination {destination}")
         else:
@@ -200,7 +202,14 @@ class UnpackrDoctor:
             required_keys = ["tool_paths", "video_extensions", "removable_extensions"]
             missing_keys = [k for k in required_keys if k not in config]
 
-            if missing_keys:
+            from unpackr.core.config import Config
+
+            valid_schema, schema_errors = Config.validate_dict(cast(dict[str, object], config))
+            if not valid_schema:
+                first_err = schema_errors[0].splitlines()[0] if schema_errors else "Invalid config values"
+                print(_mark("fail", first_err))
+                self.issues.append(f"Config validation failed: {first_err}")
+            elif missing_keys:
                 print(_mark("warn", f"Missing keys: {', '.join(missing_keys)}"))
                 self.warnings.append(f"Config missing keys: {', '.join(missing_keys)}")
             else:
@@ -215,19 +224,25 @@ class UnpackrDoctor:
             self.issues.append("Config file cannot be read")
 
     def check_tool(self, tool_name: str, commands: Sequence[str], critical: bool = True) -> tuple[bool, str | None]:
-        """Check if external tool is available."""
+        """Check if external tool is available without executing relative CWD binaries."""
         for cmd in commands:
+            candidate = (cmd or "").strip()
+            if not candidate:
+                continue
+            path_obj = Path(candidate)
+            if path_obj.is_absolute():
+                resolved = candidate if path_obj.is_file() else ""
+            elif os.sep in candidate or "/" in candidate or candidate.startswith("."):
+                # Refuse relative filesystem paths (CWD hijacking protection).
+                continue
+            else:
+                resolved = safe_which(candidate)
+            if not resolved:
+                continue
             try:
-                # Handle both string paths and command names
-                if Path(cmd).exists():
-                    # It's a file path
-                    subprocess.run([cmd], capture_output=True, timeout=2)
-                    return True, cmd
-                else:
-                    # It's a command name
-                    test_cmd = [cmd] if tool_name != "ffmpeg" else [cmd, "-version"]
-                    subprocess.run(test_cmd, capture_output=True, timeout=2)
-                    return True, cmd
+                test_cmd = [resolved] if tool_name != "ffmpeg" else [resolved, "-version"]
+                subprocess.run(test_cmd, capture_output=True, timeout=2)
+                return True, resolved
             except (OSError, ValueError, subprocess.TimeoutExpired):  # missing, not executable, malformed, or hung
                 continue
 
@@ -300,9 +315,12 @@ class UnpackrDoctor:
         found_text = self._format_version(found)
         min_text = self._format_version(minimum)
         if critical:
+            self.passed = [entry for entry in self.passed if entry != display_name]
             self.issues.append(f"{display_name} version too old: {found_text} (need {min_text}+)")
+            print(f"    {_mark('fail', f'Version {found_text} is too old (need {min_text}+)')}")
         else:
             self.warnings.append(f"{display_name} version too old: {found_text} (need {min_text}+)")
+            print(f"    {_mark('warn', f'Version {found_text} is below recommended {min_text}+')}")
 
     def check_external_tools(self) -> None:
         """Check external tools (7z, par2, ffmpeg)."""
@@ -417,17 +435,17 @@ class UnpackrDoctor:
             import shutil
 
             _total, _used, free = shutil.disk_usage(Path.cwd())
-            free_gb = free // (2**30)
+            free_gib = free // (2**30)
 
-            if free_gb > 10:
-                print(_mark("ok", f"{free_gb}GB available"))
+            if free_gib > 10:
+                print(_mark("ok", f"{free_gib} GiB available"))
                 self.passed.append("Disk space")
-            elif free_gb > 5:
-                print(_mark("warn", f"{free_gb}GB available (getting low)"))
-                self.warnings.append(f"Only {free_gb}GB free")
+            elif free_gib > 5:
+                print(_mark("warn", f"{free_gib} GiB available (getting low)"))
+                self.warnings.append(f"Only {free_gib} GiB free")
             else:
-                print(_mark("fail", f"{free_gb}GB available (very low!)"))
-                self.issues.append(f"Only {free_gb}GB free - may not be enough")
+                print(_mark("fail", f"{free_gib} GiB available (very low!)"))
+                self.issues.append(f"Only {free_gib} GiB free - may not be enough")
         except Exception:
             print(_mark("warn", "Could not check"))
 
@@ -521,7 +539,9 @@ class UnpackrDoctor:
             conflicts = detect_running_helpers(["7-Zip", "par2"])
             if conflicts:
                 print(_mark("warn", f"Running on {platform_label()}: {', '.join(conflicts)}"))
-                self.warnings.append(f"Processes running: {', '.join(conflicts)} (will auto-kill)")
+                self.warnings.append(
+                    f"Processes running: {', '.join(conflicts)} (unpackr only stops helpers locked on its source folder)"
+                )
             else:
                 print(_mark("ok", f"No conflicts ({platform_label()})"))
                 self.passed.append("Process check")
@@ -532,23 +552,29 @@ class UnpackrDoctor:
         """Report quarantine size for --source and warn when it passes quarantine_warn_mb."""
         if self.source is None:
             return
+        print(f"{self._step(11)} Checking quarantine in {self.source}...")
+        if not self.source.is_dir():
+            print(f"  {_mark('fail', f'Source directory not found: {self.source}')}")
+            self.issues.append(f"Source directory not found: {self.source}")
+            return
         from unpackr.core.config import Config
         from unpackr.core.remover import list_runs
 
-        config = Config(self.config_path) if self.config_path else Config()
+        config_bad = any("config" in i.lower() for i in self.issues)
+        config = Config(self.config_path) if (self.config_path and not config_bad) else Config()
         runs = list_runs(self.source)
         held_files = sum(r.quarantine_files for r in runs)
-        held_mb = sum(r.quarantine_bytes for r in runs) / (1024 * 1024)
+        held_bytes = sum(r.quarantine_bytes for r in runs)
+        held_mib = held_bytes / (1024 * 1024)
         limit_mb = config.quarantine_warn_mb
-        print(f"{self._step(11)} Checking quarantine in {self.source}...")
         print(
             f"  mode: {config.delete_mode}, retention: {config.quarantine_retention_days} days, "
-            f"held: {held_files} files, {held_mb:.1f} MB in {sum(1 for r in runs if r.quarantine_files)} run(s)"
+            f"held: {held_files} files, {format_bytes(held_bytes)} in {sum(1 for r in runs if r.quarantine_files)} run(s)"
         )
-        if limit_mb and held_mb > limit_mb:
+        if limit_mb and held_mib > limit_mb:
             self.warnings.append(
-                f"Quarantine holds {held_mb:.0f} MB (over quarantine_warn_mb {limit_mb}); "
-                "it is purged after quarantine_retention_days, or review with `unpackr runs`"
+                f"Quarantine holds {format_bytes(held_bytes)} (over quarantine_warn_mb {limit_mb} MiB); "
+                f"it is purged after quarantine_retention_days, or review with `unpackr runs --source {quote_cli_path(self.source)}`"
             )
         else:
             self.passed.append("Quarantine size")
@@ -570,15 +596,16 @@ class UnpackrDoctor:
         status = paint("success", "READY") if not self.issues else paint("error", "BLOCKED")
         print(f"Status: {status}")
 
+        bullet = "-" if ascii_marks() else "•"
         if self.warnings:
             print(f"\n{Fore.YELLOW}Warnings:{Style.RESET_ALL}")
             for w in self.warnings:
-                print(f"  • {w}")
+                print(f"  {bullet} {w}")
 
         if self.issues:
             print(f"\n{Fore.RED}Critical Issues:{Style.RESET_ALL}")
             for i in self.issues:
-                print(f"  • {i}")
+                print(f"  {bullet} {i}")
             print(f"\n{Fore.RED}Fix blocking issues before running Unpackr.{Style.RESET_ALL}")
         else:
             print(paint("success", "Ready."))
@@ -636,14 +663,27 @@ class UnpackrDoctor:
 
 def main() -> None:
     """Main entry point for unpackr-doctor command."""
+    configure_windows_console_utf8()
     parser = argparse.ArgumentParser(
         **argument_parser_kwargs(),
         description="Diagnose unpackr runtime requirements and setup.",
     )
+    parser.add_argument("--version", action="version", version=f"unpackr-doctor {__version__}")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON results")
-    parser.add_argument("--config", type=existing_file_path, help="Path to an existing custom config file")
-    parser.add_argument("--source", help="Also report the quarantine held in this source directory")
+    parser.add_argument("-c", "--config", type=existing_file_path, help="Path to an existing custom config file")
+    parser.add_argument("-s", "--source", help="Also report the quarantine held in this source directory")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors (also respects NO_COLOR)")
     args = parser.parse_args()
+
+    env_unpackr_no_color = os.environ.get("UNPACKR_NO_COLOR", "").strip().lower() in {"1", "true", "yes", "on"}
+    if (
+        getattr(args, "no_color", False)
+        or env_unpackr_no_color
+        or os.environ.get("NO_COLOR") is not None
+        or os.environ.get("TERM", "").strip().lower() == "dumb"
+    ):
+        os.environ.setdefault("NO_COLOR", "1")
+        init(autoreset=True, strip=True)
 
     source = Path(args.source).expanduser() if args.source else None
     config_path = Path(args.config) if args.config else None

@@ -21,7 +21,7 @@ Output fields (schema version 1):
 | `metrics.sequential_read_mbps` | rough sequential read probe |
 | `metrics.random_read_mbps` | rough random read probe |
 | `metrics.cpu_score` | relative CPU micro-score |
-| `metrics.default_extraction_speed_mbps` | starting estimate used by adaptive policy |
+| `metrics.default_extraction_speed_mbps` | baseline estimate from the benchmark-only `core/adaptive_policy.py` module (not used at runtime; runtime uses explicit formulas in `utils/safety.py`) |
 
 These are **micro-benchmarks** for relative comparison on one machine, not guaranteed archive throughput.
 

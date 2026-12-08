@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
+from unpackr.utils.filesystem_policy import is_linklike
+
 LOCK_NAME = ".unpackr-lock"
 # Windows byte-range locks block reads of the locked bytes; lock one far past the PID text.
 _WIN_LOCK_OFFSET = 1 << 20
@@ -27,26 +29,54 @@ class RunLock:
         self._handle: TextIO | None = None
 
     def acquire(self) -> bool:
-        handle = open(self.path, "a+")  # noqa: SIM115 - kept open while the lock is held
-        try:
-            if sys.platform == "win32":
+        if is_linklike(self.path):
+            return False
+        if sys.platform == "win32":
+            handle = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115 - kept open while the lock is held
+            try:
                 import msvcrt
 
                 handle.seek(_WIN_LOCK_OFFSET)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
+            except OSError:
+                handle.close()
+                return False
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"{os.getpid()}\n")
+            handle.flush()
+            self._handle = handle
+            return True
 
+        import fcntl
+
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        for _ in range(3):
+            if is_linklike(self.path):
+                return False
+            try:
+                fd = os.open(self.path, flags, 0o600)
+            except OSError:
+                return False
+            handle = os.fdopen(fd, "r+", encoding="utf-8")
+            try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            handle.close()
-            return False
-        handle.seek(0)
-        handle.truncate()
-        handle.write(f"{os.getpid()}\n")
-        handle.flush()
-        self._handle = handle
-        return True
+                fd_stat = os.fstat(handle.fileno())
+                path_stat = os.lstat(self.path)
+            except OSError:
+                handle.close()
+                return False
+            # If the previous holder unlinked the lockfile just before closing, retry on a fresh inode.
+            if fd_stat.st_ino != path_stat.st_ino or fd_stat.st_dev != path_stat.st_dev:
+                handle.close()
+                continue
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"{os.getpid()}\n")
+            handle.flush()
+            self._handle = handle
+            return True
+        return False
 
     def release(self) -> None:
         handle, self._handle = self._handle, None
@@ -61,17 +91,24 @@ class RunLock:
             else:
                 import fcntl
 
+                # Unlink while still holding the exclusive lock so no waiter locks the old inode;
+                # acquire() checks st_ino/st_dev to close any remaining race window.
+                with contextlib.suppress(OSError):
+                    self.path.unlink()
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         except OSError:
             pass
         handle.close()
-        with contextlib.suppress(OSError):
-            self.path.unlink()
+        if sys.platform == "win32":
+            with contextlib.suppress(OSError):
+                self.path.unlink()
 
     def holder(self) -> str | None:
         """PID written by the current holder, for messages."""
         try:
-            return self.path.read_text().strip() or None
+            if is_linklike(self.path):
+                return None
+            return self.path.read_text(encoding="utf-8", errors="replace").strip() or None
         except OSError:
             return None
 

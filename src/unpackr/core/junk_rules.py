@@ -96,6 +96,23 @@ def _is_binary(path: Path, probe_bytes: int = 4096) -> bool:
             chunk = handle.read(probe_bytes)
     except OSError:
         return False
+    if not chunk:
+        return False
+    # UTF-16 / UTF-32 subtitle files naturally contain NUL bytes; decode them as text first.
+    if chunk.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        trimmed = chunk[: len(chunk) - (len(chunk) % 4)]
+        try:
+            decoded = trimmed.decode("utf-32")
+            return "\x00" in decoded
+        except UnicodeDecodeError:
+            return True
+    if chunk.startswith((b"\xff\xfe", b"\xfe\xff")):
+        trimmed = chunk[: len(chunk) - (len(chunk) % 2)]
+        try:
+            decoded = trimmed.decode("utf-16")
+            return "\x00" in decoded
+        except UnicodeDecodeError:
+            return True
     return b"\x00" in chunk
 
 
@@ -196,10 +213,16 @@ def sample_folder_names(config: Any) -> list[str]:
     return _lower_str_list(_get(config, "sample_folder_names", None), DEFAULT_SAMPLE_FOLDER_NAMES)
 
 
-def looks_like_sample(path: Path, config: Any) -> str | None:
+def looks_like_sample(path: Path, config: Any, root: Path | None = None) -> str | None:
     """Name or folder evidence that a video is a sample/proof/trailer; returns the reason code."""
     folders = set(sample_folder_names(config))
-    if any(part.lower() in folders for part in path.parts[:-1]):
+    rel_parts = path.parts[:-1]
+    if root is not None:
+        try:
+            rel_parts = path.relative_to(root).parts[:-1]
+        except ValueError:
+            rel_parts = ()
+    if any(part.lower() in folders for part in rel_parts):
         return "sample_folder"
     if SAMPLE_NAME_PATTERN.search(path.stem):
         return "sample_named"
@@ -211,6 +234,7 @@ def decide_release_samples(
     durations: Mapping[Path, float | None],
     sizes: Mapping[Path, int],
     config: Any,
+    root: Path | None = None,
 ) -> dict[Path, SampleDecision]:
     """Pick the samples in one release. Returns {path: (reason_code, detail)}.
 
@@ -228,10 +252,13 @@ def decide_release_samples(
     raw_min_size = _get(config, "min_sample_size_mb", 50)
     min_size_mb: float = raw_min_size if isinstance(raw_min_size, (int, float)) else 50
 
-    def key_len(v: Path) -> float:
-        return float(durations.get(v) or 0) or sizes.get(v, 0) / 1e9
-
-    main = max(videos, key=key_len)
+    # Rank "main" by duration only when every video has a positive duration;
+    # otherwise rank all videos by file size so seconds and bytes never mix.
+    all_have_duration = all((durations.get(v) or 0) > 0 for v in videos)
+    if all_have_duration:
+        main = max(videos, key=lambda v: float(durations.get(v) or 0))
+    else:
+        main = max(videos, key=lambda v: sizes.get(v, 0))
     main_duration = durations.get(main) or 0
     decided: dict[Path, SampleDecision] = {}
     for video in videos:
@@ -239,7 +266,7 @@ def decide_release_samples(
             continue
         duration = durations.get(video)
         size_mb = sizes.get(video, 0) / (1024 * 1024)
-        reason = looks_like_sample(video, config)
+        reason = looks_like_sample(video, config, root=root)
         if reason and video != main:
             if duration is not None and duration <= cap:
                 decided[video] = (reason, f"{duration:.0f}s, at most the {cap:g}s sample limit")
@@ -256,16 +283,24 @@ def decide_release_samples(
 
 
 _RELEASE_TAGS = re.compile(
-    r"\b(2160p|1080p|720p|576p|480p|4k|uhd|hdr10?|dv|x26[45]|h\.?26[45]|hevc|avc|av1|xvid|"
+    r"(?<![A-Za-z0-9])("
+    r"2160p|1080p|720p|576p|480p|4k|uhd|hdr(?:10\+?)?|dv|x26[45]|h\.?26[45]|hevc|avc|av1|xvid|"
     r"web-?dl|webrip|bluray|blu-ray|bdrip|brrip|remux|hdtv|dvdrip|aac|ac3|dts|ddp?5\.1|atmos|"
-    r"10bit|8bit|proper|repack)\b",
+    r"10bit|8bit|proper|repack"
+    r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+# Multi-part suffixes (CD1, Disc2, Disk1, Part2) belong to the title, never a release group.
+_PART_SUFFIX = re.compile(r"-(?:cd|disc|disk|part)\d+$", re.IGNORECASE)
+_HYPHEN_TAG_SUFFIX = re.compile(r"(?:web-dl|blu-ray|dts-hd)$", re.IGNORECASE)
 
 
 def normalized_title(path: Path) -> str:
     """Title without quality and codec tags, for spotting two encodes of the same thing."""
-    stem = re.sub(r"-[A-Za-z][A-Za-z0-9]*$", "", path.stem)  # trailing release group, "-GRP"
+    stem = path.stem
+    if not _PART_SUFFIX.search(stem) and not _HYPHEN_TAG_SUFFIX.search(stem):
+        stem = re.sub(r"-[A-Za-z][A-Za-z0-9]*$", "", stem)  # trailing release group, "-GRP"
+    stem = stem.replace("_", " ")
     stem = _RELEASE_TAGS.sub(" ", stem)
     stem = re.sub(r"[\W_]+", " ", stem)
     return " ".join(stem.lower().split())

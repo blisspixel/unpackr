@@ -17,15 +17,18 @@ def _checker():
 
 def test_check_video_all_result_branches(tmp_path):
     checker = _checker()
+    sample_video = tmp_path / "v.sample.mp4"
+    sample_video.write_bytes(b"x" * (2 * 1024 * 1024))
     video = tmp_path / "v.mp4"
     video.write_bytes(b"x" * (2 * 1024 * 1024))
 
+    checker._get_duration = lambda _p: 30.0  # type: ignore[method-assign]
     checker.video_processor = types.SimpleNamespace(
         is_sample_file=lambda _p: True,
         check_video_health=lambda *_a, **_k: (True, False, None, (1920, 1080)),
     )
-    checker._check_video(video)
-    assert checker.sample_videos == [video]
+    checker._check_video(sample_video)
+    assert checker.sample_videos == [sample_video]
 
     checker.sample_videos = []
     checker.video_processor = types.SimpleNamespace(

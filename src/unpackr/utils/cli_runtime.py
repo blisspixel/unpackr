@@ -94,7 +94,12 @@ def build_unpackr_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         **argument_parser_kwargs(),
         description="Automated video file processing and cleanup tool.",
-        epilog="Examples:\n"
+        epilog="Commands:\n"
+        "  unpackr runs --source DIR              List recent runs and quarantine size\n"
+        "  unpackr restore RUN_ID --source DIR    Restore quarantined files and moved videos\n"
+        "  unpackr update [--check] [--yes]       Check for or install a checksummed release\n"
+        "\n"
+        "Examples:\n"
         f'  unpackr --source "{source_example}" --destination "{destination_example}"\n'
         f'  unpackr "{source_example}" "{destination_example}"\n'
         "  unpackr  (interactive mode)",

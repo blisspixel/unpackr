@@ -15,7 +15,7 @@ from typing import Any
 import psutil
 
 from unpackr.core.junk_rules import junk_name_reason
-from unpackr.core.remover import RecoveryPrepareError, Remover
+from unpackr.core.remover import RecoveryPrepareError, Remover, is_internal
 from unpackr.core.run_report import RunReport
 from unpackr.core.safety_invariants import InvariantEnforcer
 from unpackr.utils.defensive import ErrorRecovery, InputValidator, StateValidator, ValidationError
@@ -358,7 +358,9 @@ class FileHandler:
             # Only look for videos directly in this folder (not recursive)
             # Subfolders are processed separately via _process_subfolder
             return [
-                result_base / f.name for f in folder.iterdir() if f.is_file() and f.suffix.lower() in video_extensions
+                result_base / f.name
+                for f in folder.iterdir()
+                if f.is_file() and not self._is_linklike_path(f) and f.suffix.lower() in video_extensions
             ]
 
         except Exception as e:
@@ -437,21 +439,86 @@ class FileHandler:
         """Dry run: treat this file as already handled when judging its folder."""
         self.planned_gone.add(self._held_key(path))
 
-    def is_folder_empty_or_removable(self, folder: Path, par2_error: bool = False, archive_error: bool = False) -> bool:
+    def release_has_image_collection(self, folder: Path) -> bool:
+        """Return True when the whole release tree holds a real photo collection.
+
+        Counts non-linklike, non-planned-gone image files across ``folder`` and all
+        nested subdirectories as one total, matching the ``RELEASE_IMAGE_COLLECTION_FILES``
+        and ``RELEASE_IMAGE_COLLECTION_MB`` thresholds.
+        """
+        image_extensions = self.config.image_extensions
+        totals = [0, 0]  # [count, total_bytes]
+        threshold_bytes = RELEASE_IMAGE_COLLECTION_MB * 1024 * 1024
+
+        def walk(current: Path) -> bool:
+            if self._is_linklike_path(current):
+                return False
+            try:
+                entries = list(current.iterdir())
+            except (OSError, PermissionError):
+                return False
+            for entry in entries:
+                if self._is_linklike_path(entry):
+                    continue
+                if self.planned_gone and self._held_key(entry) in self.planned_gone:
+                    continue
+                try:
+                    is_dir = entry.is_dir()
+                except (OSError, PermissionError):
+                    continue
+                if is_dir:
+                    if walk(entry):
+                        return True
+                    continue
+                if entry.suffix.lower() in image_extensions:
+                    totals[0] += 1
+                    with suppress(OSError, FileNotFoundError):
+                        totals[1] += entry.stat().st_size
+                    if totals[0] >= RELEASE_IMAGE_COLLECTION_FILES and totals[1] > threshold_bytes:
+                        return True
+            return False
+
+        return walk(folder)
+
+    def is_folder_empty_or_removable(
+        self,
+        folder: Path,
+        par2_error: bool = False,
+        archive_error: bool = False,
+        *,
+        preserve_images: bool = False,
+    ) -> bool:
         """
         Check if folder is empty or contains only removable files.
+
+        Image counts are aggregated across the whole subtree of ``folder`` so a
+        photo collection split across subdirectories is never misclassified as
+        cover art. When ``preserve_images`` is True (because the enclosing
+        top-level release holds an image collection), any image keeps the folder.
 
         Args:
             folder: Path to check
             par2_error: Whether PAR2 processing had errors
             archive_error: Whether archive extraction had errors
+            preserve_images: Keep the folder if it contains any image file
 
         Returns:
             True if folder can be safely deleted, False otherwise
         """
+        return self._is_folder_removable_walk(
+            folder, par2_error, archive_error, image_totals=[0, 0], preserve_images=preserve_images
+        )
+
+    def _is_folder_removable_walk(
+        self,
+        folder: Path,
+        par2_error: bool,
+        archive_error: bool,
+        *,
+        image_totals: list[int],
+        preserve_images: bool,
+    ) -> bool:
         removable_extensions = self.config.removable_extensions
-        image_count = 0
-        image_total_bytes = 0
         image_extensions = self.config.image_extensions
 
         if self._is_linklike_path(folder):
@@ -475,6 +542,10 @@ class FileHandler:
                 logging.info(f"Folder '{folder}' not deleted: contains symlink or junction '{file.name}'")
                 return False
 
+            if is_internal(Path(file.name)):
+                logging.info(f"Folder '{folder}' not deleted: contains internal Unpackr path '{file.name}'")
+                return False
+
             held = self.held_paths and self.held_reason(file)
             if held:
                 logging.info(f"Folder '{folder}' not deleted: '{file.name}' is kept ({held})")
@@ -484,27 +555,32 @@ class FileHandler:
                 continue
 
             if is_dir:
-                # Recursively check if subdirectory is also removable. Link-like
-                # directories are rejected above so recursion stays inside the tree.
-                if not self.is_folder_empty_or_removable(file, par2_error, archive_error):
+                # Recursively check if subdirectory is also removable, sharing image_totals
+                # across the whole tree so collections split across subfolders are preserved.
+                if not self._is_folder_removable_walk(
+                    file, par2_error, archive_error, image_totals=image_totals, preserve_images=preserve_images
+                ):
                     logging.info(f"Folder '{folder}' not deleted: contains non-removable subdirectory '{file.name}'")
                     return False
-                # Subdirectory is removable, continue checking other files
                 continue
 
             file_ext = file.suffix.lower()
 
-            # Count image files (distinguish between single cover art vs image collection)
+            # Count image files across the whole tree (distinguish cover art vs image collection)
             if file_ext in image_extensions:
-                image_count += 1
+                if preserve_images:
+                    logging.info(f"Folder '{folder}' not deleted: belongs to a release image collection")
+                    return False
+                image_totals[0] += 1
                 with suppress(OSError, FileNotFoundError):
-                    image_total_bytes += file.stat().st_size
+                    image_totals[1] += file.stat().st_size
                 # Inside a release, a few images are cover art or screenshots; 10+ images over
-                # 10MB look like a real collection and keep the folder.
-                image_total_mb = image_total_bytes / (1024 * 1024)
-                if image_count >= RELEASE_IMAGE_COLLECTION_FILES and image_total_mb > RELEASE_IMAGE_COLLECTION_MB:
+                # 10MiB look like a real collection and keep the folder.
+                image_total_mb = image_totals[1] / (1024 * 1024)
+                if image_totals[0] >= RELEASE_IMAGE_COLLECTION_FILES and image_total_mb > RELEASE_IMAGE_COLLECTION_MB:
                     logging.info(
-                        f"Folder '{folder}' not deleted: contains image collection ({image_count} images, {image_total_mb:.1f}MB)"
+                        f"Folder '{folder}' not deleted: contains image collection "
+                        f"({image_totals[0]} images, {image_total_mb:.1f}MiB)"
                     )
                     return False
                 continue  # Single images and small collections (cover art) are treated as removable
@@ -555,6 +631,8 @@ class FileHandler:
         par2_error: bool = False,
         archive_error: bool = False,
         reason_code: str = "folder_cleanup",
+        *,
+        preserve_images: bool = False,
     ) -> bool:
         """
         Safely delete a folder with retry logic and fallback methods.
@@ -583,7 +661,7 @@ class FileHandler:
 
         # RACE CONDITION FIX: Double-check folder is still removable before deletion
         # Prevents deleting folders whose contents changed since initial check
-        if not self.is_folder_empty_or_removable(folder, par2_error, archive_error):
+        if not self.is_folder_empty_or_removable(folder, par2_error, archive_error, preserve_images=preserve_images):
             logging.warning(f"RACE CONDITION PREVENTED: Folder {folder} contents changed, not removable anymore")
             return False
 
@@ -786,6 +864,11 @@ class FileHandler:
         Returns:
             True if successful, False otherwise
         """
+        # Refuse symlinks/junctions before InputValidator.validate_path resolves them.
+        if source.is_symlink() or (source.exists() and self._is_linklike_path(source)):
+            logging.warning(f"Refusing to move symlink or junction: {source}")
+            return False
+
         # Defensive: validate inputs
         try:
             validated_source = InputValidator.validate_path(source, must_exist=True, must_be_file=True)
@@ -998,16 +1081,29 @@ class FileHandler:
             delay = getattr(self.config, "file_lock_wait_delay", 1)
         max_attempts = max_attempts or 10
         delay = delay or 1
+        path_obj = Path(file_path)
         for _attempt in range(max_attempts):
             is_locked = False
 
-            for proc in psutil.process_iter(attrs=["pid", "name"]):
-                try:
-                    if file_path in (f.path for f in proc.open_files()):
-                        is_locked = True
-                        break
-                except (psutil.AccessDenied, psutil.NoSuchProcess):
-                    continue
+            # On Windows, psutil.Process.open_files() across every system process can hang
+            # for minutes on busy named pipes. When the file exists on disk, check exclusive
+            # sharing via CreateFileW first (sub-millisecond).
+            win_locked: bool | None = None
+            if is_windows() and path_obj.exists():
+                from unpackr.core.write_activity import writer_visible
+
+                win_locked = writer_visible(path_obj)
+
+            if win_locked is not None:
+                is_locked = win_locked
+            else:
+                for proc in psutil.process_iter(attrs=["pid", "name"]):
+                    try:
+                        if file_path in (f.path for f in proc.open_files()):
+                            is_locked = True
+                            break
+                    except (psutil.AccessDenied, psutil.NoSuchProcess):
+                        continue
 
             if not is_locked:
                 return True
@@ -1026,12 +1122,14 @@ class FileHandler:
         """
         if allowed_processes is None:
             allowed_processes = ["ffmpeg", "7z"]
+        allowed_normalized = {name.lower().removesuffix(".exe") for name in allowed_processes}
 
         for process in psutil.process_iter(["pid", "name"]):
             try:
                 process_name = process.name()
                 process_pid = process.pid
-                if process_name in allowed_processes and file_name in process.cmdline():
+                process_key = process_name.lower().removesuffix(".exe")
+                if process_key in allowed_normalized and file_name in process.cmdline():
                     process.terminate()
                     logging.info(f"Terminated process {process_name} (PID: {process_pid}) using file {file_name}")
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):

@@ -2,6 +2,7 @@ name: Quality
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -144,6 +145,11 @@ jobs:
           tests/test_journal_durability.py
           tests/test_presentation_contract.py
           tests/test_policy_matrix.py
+          tests/test_wave2_integrity.py
+          tests/test_wave3_resume_and_cleanup.py
+          tests/test_wave4_vhealth_and_summary.py
+          tests/test_wave5_updater.py
+          tests/test_wave6_hardening_and_ux.py
 
   windows-real-tools:
     runs-on: windows-latest
@@ -223,7 +229,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path $par2Dir | Out-Null
           $zip = Join-Path $env:RUNNER_TEMP "par2.zip"
           $url = "https://github.com/animetosho/par2cmdline-turbo/releases/download/v1.5.0/par2cmdline-turbo-1.5.0-win-x64.zip"
+          $expectedSha256 = "873a6f25822415f432224cc6f734407ca2732004184e002960fc68ed1e99c5d7"
           Invoke-WebRequest -Uri $url -OutFile $zip
+          $actualSha256 = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "par2cmdline-turbo SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+          }
           Expand-Archive -Path $zip -DestinationPath $par2Dir -Force
           $par2 = Get-ChildItem $par2Dir -Recurse -Filter par2.exe | Select-Object -First 1
           if (-not $par2) { throw "par2.exe was not in $url" }
@@ -248,7 +259,7 @@ jobs:
           }
 
       - name: Real-tool pytest
-        run: python -m pytest -q --junitxml=windows-real-tools.xml tests/test_par2_and_parity.py tests/test_video_archive_safety.py tests/test_naming_layout.py tests/test_quarantine_restore.py tests/test_external_tools_optional.py tests/test_policy_matrix.py tests/test_write_activity.py tests/test_journal_durability.py
+        run: python -m pytest -q --junitxml=windows-real-tools.xml tests/test_par2_and_parity.py tests/test_video_archive_safety.py tests/test_naming_layout.py tests/test_quarantine_restore.py tests/test_external_tools_optional.py tests/test_policy_matrix.py tests/test_write_activity.py tests/test_journal_durability.py tests/test_wave2_integrity.py
 
       - name: Fail if a required test was skipped
         run: python scripts/assert_junit_executed.py windows-real-tools.xml

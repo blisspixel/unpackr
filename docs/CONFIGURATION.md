@@ -23,11 +23,11 @@ Invalid or unreadable configuration is blocking. The commands exit instead of co
     "par2": ["par2"],
     "ffmpeg": ["ffmpeg"]
   },
-  "video_extensions": [".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".m4v", ".mpg", ".mpeg"],
+  "video_extensions": [".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".3gp", ".webm"],
   "music_extensions": [".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".wma"],
   "image_extensions": [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"],
   "document_extensions": [".pdf", ".doc", ".docx", ".txt", ".xls", ".xlsx"],
-  "removable_extensions": [".nfo", ".sfv", ".url", ".diz", ".txt", ".m3u"],
+  "removable_extensions": [".nfo", ".sfv", ".url", ".txt"],
   "min_sample_size_mb": 50,
   "min_video_duration_seconds": 10,
   "delete_mode": "quarantine",
@@ -62,9 +62,9 @@ Paths to external tools. Each value is an array; entries are tried in order unti
 
 ### `min_sample_size_mb`
 
-Videos smaller than this threshold (MB) are treated as samples and deleted. Default: `50`.
+Fallback size threshold (MiB) used only when a video already has sample evidence (name or sample folder) and its duration could not be read. Default: `50`. Videos are never removed on file size alone.
 
-To keep nearly all small videos, lower the threshold to `1`. Raising the value classifies more videos as samples and deletes more files.
+To keep nearly all small videos when duration is unreadable, lower the threshold to `1`. Raising the value classifies more duration-unreadable sample-named videos as samples and removes more files.
 
 ### `min_video_duration_seconds`
 
@@ -74,7 +74,7 @@ Videos shorter than this many seconds are previews, samples or trailers rather t
 
 A folder with no videos or archives is kept when it holds at least this many music files, images or documents. Default: `1`, so any music, photos or documents are kept, however few. Raise them if you want small leftovers (a stray `poster.jpg`) cleaned up too. Junk extensions such as `.txt` and `.nfo` never count as documents.
 
-Inside a video release, images are different: after the video is moved, fewer than 10 images (or 10 MB) are cover art or screenshots and go with the folder; a larger set keeps the folder.
+Inside a video release, images are different: after the video is moved, fewer than 10 images (or 10 MiB across the whole release tree) are cover art or screenshots and go with the folder; a larger set keeps the folder.
 
 ### `removable_extensions`
 
@@ -146,7 +146,14 @@ Days to keep a quarantined run before the next live run purges it. Default: `14`
 
 ### `quarantine_warn_mb`
 
-`unpackr-doctor --source <dir>` warns when the quarantine holds more than this many MB. Default: `20480` (20 GB).
+`unpackr-doctor --source <dir>` warns when the quarantine holds more than this many MiB. Default: `20480` (20 GiB).
+
+### `animations` and `no_color`
+
+Optional terminal presentation settings (also controlled via `--animations` / `UNPACKR_ANIMATIONS` and `--no-color` / `NO_COLOR` / `UNPACKR_NO_COLOR`):
+
+- `animations`: `"auto"` (default), `"off"`, `"light"`, or `"full"`
+- `no_color`: `true` or `false` (default)
 
 ### `log_folder`
 
@@ -191,12 +198,12 @@ All safety and retry values must be positive integers. Invalid values block CLI 
 
 **Keep .txt files:**
 ```json
-{ "removable_extensions": [".nfo", ".sfv", ".url", ".diz", ".m3u"] }
+{ "removable_extensions": [".nfo", ".sfv", ".url"] }
 ```
 
-**Add .ts video format:**
+**Add `.ogv` video format:**
 ```json
-{ "video_extensions": [".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".m4v", ".mpg", ".mpeg", ".ts"] }
+{ "video_extensions": [".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".3gp", ".webm", ".ogv"] }
 ```
 
 ## Custom Comments

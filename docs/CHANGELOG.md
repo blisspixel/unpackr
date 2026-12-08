@@ -4,8 +4,38 @@ Release dates are included where recorded.
 
 ## Unreleased
 
-- The README matches the safety contract: unfinished-download markers are junk, and a final-name video that is still being written is kept.
-- `unpackr restore latest` selects the newest run, including one whose recovery records are only sidecars.
+## v1.8.0 (2026-12-08)
+
+Reliability, safety, and operator-polish release covering video/archive integrity, `vhealth` safety, resume durability, security hardening, and verified on-demand updates.
+
+**Upgrade notes**
+- `vhealth` removals now honor `delete_mode` (quarantine by default, restorable via `unpackr restore <run_id> --source <dir>`) and only auto-delete exact byte-for-byte (size + full SHA-256) duplicates after health checks complete. Similar-size and copy-named matches are reported under `Potential duplicates` and never deleted automatically.
+- Byte sizes across summaries, receipts, dry-run plans, `unpackr runs`, `vhealth`, and `unpackr-doctor` now consistently use binary IEC units (`KiB`, `MiB`, `GiB`, `TiB`), and quarantine receipts report `"moved to quarantine (freed after N days)"` rather than `"freed"`.
+- New live runs assign UTC run IDs (`YYYYMMDD-HHMMSSZ`, with `-2`/`-3` suffixes for same-second runs); existing local-time run IDs remain readable, restorable, and purgeable.
+- Check for or install future releases on demand with `unpackr update --check` or `unpackr update` (verifies SHA-256 checksums from GitHub Releases; never runs automatically).
+
+**Video, archive, and PAR2 integrity**
+- Video demux and metadata timeouts no longer remove large healthy videos as corrupt: the read timeout scales with file size (`180s` floor + `size / 20 MiB/s`, capped at `7200s`), and timeouts return a `held` verdict (`video_check_timeout`, exit `3`) kept for retry (#53).
+- PAR2 repair timeouts scale with the folder's protected data size (`600s` floor, `10 MiB/s x 1.5`, capped at `21600s`) and hold archive volumes plus `.par2` files instead of discarding repairable sets when PAR2 times out or errors (#56).
+- Archive extraction stages into `.unpackr-x-*` inside the release folder, verifies unpacked disk space (`1.1x` listed unpacked size + `100 MiB`, fallback `3x` archive size), validates staged trees against symlinks/internal/dangerous files before promotion, and cleans up partial output on failure (#56).
+- 7-Zip failure classification strips archive paths and extracts diagnostic lines before matching keywords, so filenames containing words like `"password"` or `"crc"` no longer misclassify extraction failures (#55).
+- Added pure-Python AVI RIFF header parsing (`avih`, `dmlh`, `vids` `strh` with recursion cap) to catch truncated `.avi` files, documented the MPEG-PS/TS container limit in `docs/SAFETY.md`, and preserved non-fatal ffmpeg stderr messages (such as Matroska EBML warnings) in healthy verdict details without deleting healthy files (#57).
+
+**`vhealth` safety and summary accuracy**
+- `vhealth` now runs health checks before duplicate detection, keeps the healthy/original copy when duplicates share bytes, excludes `.unpackr-*` internal folders from rescans, uses evidence-based sample detection (never size alone), skips double-probing already-screened files, and fixes ETA calculation after the first 5 completed files (#54, #59).
+- `vhealth` supports `-c`/`--config`, accurate `--clean` help text, `NO_COLOR`/`TERM=dumb` handling, non-TTY safe progress output, and JSON error reporting.
+
+**Resume durability and release cleanup**
+- `--dry-run` never clears an interrupted live run's `.unpackr-state.json` checkpoint and never runs empty-folder cleanup; live runs only mark a folder completed when it finishes cleanly without holds, errors, security failures, failed deletions, or safety stops (#48, #49).
+- Release image collections split across subdirectories are aggregated across the full release tree so photo collections are preserved; `dedupe_same_title` preserves multi-part markers (`-CD1`, `-DISC1`, `-PART1`) and matches `hdr`/`hdr10`/`hdr10+` tags cleanly; sample ranking uses uniform units (duration only when all videos have positive duration, else file size for all) (#58).
+- UTF-16/UTF-32 subtitles are accepted as text instead of flagged as binary malware; subtitle matching enforces stem word boundaries; `Config` validates `sample_folder_names` and `junk_name_patterns` without requiring leading dots; `source_root` is never classified or deleted as a junk folder.
+
+**Security, CI, and UX hardening**
+- Hardened Windows PowerShell force-delete with Base64 UTF-8 path encoding (eliminating Unicode smart-quote injection) and `-ErrorAction Stop` on reparse checks; hardened archive path validation against header spoofing, blank timestamps, NTFS ADS, trailing dots/spaces, symlinks, internal `.unpackr-*` names, and `--` option injection; bounded RAR part gap checks; validated `run_id` and containment on `restore_run`; used atomic `os.rename()` for directory quarantine; restricted ffmpeg to `-protocol_whitelist file`.
+- Added `unpackr update [--check] [--yes] [--json]` and `.github/workflows/release.yml` publishing wheel, sdist, `SHA256SUMS.txt`, `.sha256` sidecars, and GitHub build provenance attestations (#51).
+- Added repository workflow instructions (`AGENTS.md`) and pinned `actions/upload-artifact` to `v7.0.2` by commit SHA, verified `par2cmdline-turbo` SHA-256 in Windows real-tool CI, and restricted push CI runs to `main` (#47, #50).
+- Added `Commands:` help section to `unpackr --help`, `--version`/`--no-color`/`-c`/`-s` to `unpackr-doctor`, shell-safe path quoting for restore commands, and `--resume` hints after exit `3`.
+- The README matches the safety contract: unfinished-download markers are junk, and a final-name video that is still being written is kept; `unpackr restore latest` selects the newest run, including sidecar-only runs.
 
 ## v1.7.0 (2026-10-20)
 
