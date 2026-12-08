@@ -151,6 +151,20 @@ def shorten_path(path: Path | str) -> str:
     return text.replace("\\", "/")
 
 
+def quote_cli_path(path: Path | str) -> str:
+    """Quote a path for copy-paste into a shell when it contains spaces or metacharacters."""
+    text = str(path)
+    if not text:
+        return '""'
+    needs_quote = any(ch.isspace() or ch in "&()[]{}^=;!'+,`~$<>|\"'" for ch in text)
+    if not needs_quote:
+        return text
+    escaped = text.replace('"', '\\"')
+    if escaped.endswith("\\"):
+        escaped += "\\"
+    return f'"{escaped}"'
+
+
 def wrap_field(label: str, value: str, width: int) -> list[str]:
     """``label`` plus ``value``, wrapped with a hanging indent. Every line fits ``width``."""
     width = max(len(label) + 2, width)
@@ -186,10 +200,12 @@ def format_bytes(size: int) -> str:
     if size < 1024:
         return f"{size} B"
     if size < 1024 * 1024:
-        return f"{size / 1024:.1f} KB"
+        return f"{size / 1024:.1f} KiB"
     if size < 1024 * 1024 * 1024:
-        return f"{size / (1024 * 1024):.1f} MB"
-    return f"{size / (1024 * 1024 * 1024):.2f} GB"
+        return f"{size / (1024 * 1024):.1f} MiB"
+    if size < 1024 * 1024 * 1024 * 1024:
+        return f"{size / (1024 * 1024 * 1024):.2f} GiB"
+    return f"{size / (1024 * 1024 * 1024 * 1024):.2f} TiB"
 
 
 def receipt_lines(
@@ -207,16 +223,25 @@ def receipt_lines(
     width: int,
 ) -> list[tuple[str, str, str]]:
     """Three receipt rows: (label, text, role). ``role`` colours the value, not the label."""
-    freed = format_bytes(freed_bytes)
+    _ = width
+    amount = format_bytes(freed_bytes)
     source_short = shorten_path(source)
     dest_short = shorten_path(destination)
     video_word = "video" if videos_moved == 1 else "videos"
     folder_word = "folder" if folders == 1 else "folders"
+    if mode == "quarantine":
+        after = f" (freed after {retention_days} days)" if retention_days else ""
+        if dry_run:
+            cleaned = f"{folders} {folder_word}, {amount} would be moved to quarantine{after} in {source_short}"
+        else:
+            cleaned = f"{folders} {folder_word}, {amount} moved to quarantine{after} in {source_short}"
+    elif dry_run:
+        cleaned = f"{folders} {folder_word}, {amount} would be freed in {source_short}"
+    else:
+        cleaned = f"{folders} {folder_word}, {amount} freed in {source_short}"
     if dry_run:
-        cleaned = f"{folders} {folder_word}, {freed} would be freed in {source_short}"
         kept = f"{videos_moved} {video_word} would be moved to {dest_short}"
     else:
-        cleaned = f"{folders} {folder_word}, {freed} freed in {source_short}"
         kept = f"{videos_moved} {video_word} moved to {dest_short}"
     if redownload:
         noun = "needs" if redownload == 1 else "need"
@@ -225,8 +250,15 @@ def receipt_lines(
         undo = "removed permanently (delete_mode)"
         undo_role = "warning"
     elif mode == "trash":
-        undo = "restore from the system trash"
+        undo = "would send to the system trash" if dry_run else "restore from the system trash"
         undo_role = "info"
+    elif dry_run:
+        days = f" (kept {retention_days} days)" if retention_days else ""
+        undo = f"dry run - no files changed; a live run would be restorable via quarantine{days}"
+        undo_role = "info"
+    elif not restore_command:
+        undo = "nothing changed"
+        undo_role = "muted"
     else:
         days = f"  ({retention_days} days)" if retention_days else ""
         undo = f"{restore_command}{days}"

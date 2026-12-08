@@ -4,7 +4,7 @@ Unpackr turns a messy downloads folder into a clean one: it keeps the good conte
 
 ## Version Focus
 
-- Current line: `1.7.x` (latest: `1.7.0`, October 2026) — first-class **Windows, Linux, and macOS**, Python `3.11` to `3.15`
+- Current line: `1.8.x` (latest: `1.8.0`, December 2026) — first-class **Windows, Linux, and macOS**, Python `3.11` to `3.15`
 - Primary objective: delete the junk decisively, never the good file, and make every removal reversible and explained
 
 ## Quality Baseline
@@ -110,6 +110,13 @@ Status:
 ### Done: Windows Real-Tool Gate (`1.7.0`)
 
 - The Windows Quality job installs 7-Zip, PAR2 (animetosho par2cmdline-turbo 1.5.0) and ffmpeg, then runs the repair, restore, and video checks with those tools. A skip because one of them is missing fails the job. A skip that belongs to another platform does not.
+
+### Done: Integrity, Recovery, and Verified Updates (`1.8.0`)
+
+- Size-scaled video read and PAR2 repair timeouts, AVI RIFF header truncation detection, staged archive extraction with unpacked-size disk prechecks, and path-stripped 7-Zip failure classification.
+- Safe `vhealth` execution order (health before byte-exact SHA-256 duplicates, quarantine by default, evidence-based sample checks).
+- Durable `--resume` semantics (dry-run never clears live checkpoints; held/errored folders are revisited on resume) and release cleanup fixes (subtree image totals, multi-disc preservation, uniform-unit sample ranking).
+- Binary IEC byte formatting (`KiB`/`MiB`/`GiB`), quarantine-accurate receipts, UTC run IDs with collision suffixes, and on-demand `unpackr update [--check]` against checksummed, provenance-attested GitHub Releases.
 
 ### Next
 

@@ -112,17 +112,17 @@ def test_check_disk_space_branches(monkeypatch, doc, capsys):
     monkeypatch.setitem(__import__("sys").modules, "shutil", fake_shutil)
     doc.check_disk_space()
     out = capsys.readouterr().out
-    assert "11GB available" in out
+    assert "11 GiB available" in out
 
     fake_shutil.disk_usage = lambda _: (100, 10, 6 * (2**30))
     doc.warnings = []
     doc.check_disk_space()
-    assert any("Only 6GB free" in w for w in doc.warnings)
+    assert any("Only 6 GiB free" in w for w in doc.warnings)
 
     fake_shutil.disk_usage = lambda _: (100, 10, 4 * (2**30))
     doc.issues = []
     doc.check_disk_space()
-    assert any("Only 4GB free" in i for i in doc.issues)
+    assert any("Only 4 GiB free" in i for i in doc.issues)
 
 
 def test_check_comments_file_variants(monkeypatch, doc, capsys, tmp_path):

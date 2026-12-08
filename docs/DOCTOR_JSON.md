@@ -8,10 +8,12 @@
 unpackr-doctor --json
 ```
 
-To diagnose the same custom configuration used for a run:
+To diagnose the same custom configuration and source quarantine used for a run:
 
 ```bash
-unpackr-doctor --config "C:\path\to\config.json" --json
+unpackr-doctor --config "C:\path\to\config.json" --source "G:\Downloads" --json
+unpackr-doctor --version
+unpackr-doctor --no-color
 ```
 
 The command exits with:
@@ -55,7 +57,7 @@ The command exits with:
   "issues": [],
   "recommended_actions": [
     "Install ffmpeg if you want full video health validation.",
-    "Re-run `unpackr-doctor` and confirm zero issues before live run."
+    "Preview a run: unpackr --dry-run --source ~/Downloads --destination ~/Videos"
   ]
 }
 ```

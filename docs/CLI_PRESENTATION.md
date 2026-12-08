@@ -32,7 +32,7 @@ unpackr --animations off
 
 Six lines, redrawn in place at most ten times a second. The first paint is immediate. A stopped dashboard flushes one last paint and then moves to the next line.
 
-1. Spinner (`-`, `\`, `|`, `/`), the verb, `current/total`, and the percent. The spinner is cyan.
+1. Spinner (`-`, `\`, `|`, `/`), the verb, `current/total`, and the percent (rendered in cyan).
 2. A bar of `#` and `-`.
 3. Counts. Labels are dim. `moved` and `repaired` are green. `bad` is red. `extracted` is blue. `found`, `cleaned`, `empty`, and `junk` use the default foreground.
 4. `speed: … folders/min | eta: …`
@@ -43,7 +43,7 @@ Lines are truncated to the terminal width minus one. Truncation ignores ANSI col
 
 The wordmark is printed once, after configuration, when the terminal is wide enough. `--version` exits during argument parsing, before that banner.
 
-The end of a run is a three-line receipt: folders and bytes freed, videos moved, and the restore command including `--source`. It does not clear the screen and it does not print the wordmark again. The receipt is skipped when there is no source directory to report.
+The end of a run is a three-line receipt: folders and bytes moved to quarantine (or freed, in binary IEC units), videos moved, and the restore command including `--source` (in `--dry-run`, the undo row notes that no files changed instead of printing a restore command). It does not clear the screen and it does not print the wordmark again. The receipt is skipped when there is no source directory to report.
 
 ## Colour
 

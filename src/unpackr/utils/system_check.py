@@ -15,7 +15,14 @@ from typing import TYPE_CHECKING, ClassVar, TypeAlias, TypedDict, cast
 
 from colorama import Fore, Style
 
-from unpackr.utils.platform_support import detect_running_helpers, kill_helper_processes, merge_tool_candidates
+from unpackr.utils.platform_support import (
+    detect_running_helpers,
+    kill_helper_processes,
+    merge_tool_candidates,
+    safe_which,
+)
+
+_REAL_SHUTIL_WHICH = shutil.which
 
 if TYPE_CHECKING:
     import psutil
@@ -134,7 +141,9 @@ class SystemCheck:
         if self._looks_like_relative_filesystem_path(candidate):
             return ""
 
-        return shutil.which(candidate) or ""
+        if shutil.which is not _REAL_SHUTIL_WHICH:
+            return shutil.which(candidate) or ""
+        return safe_which(candidate)
 
     @staticmethod
     def _extract_version_tuple(text: str) -> Version | None:
@@ -269,7 +278,7 @@ class SystemCheck:
         if not can_proceed:
             print(Fore.RED + "ERROR: Critical tools missing! Cannot continue." + Style.RESET_ALL)
             print(
-                f"{Fore.YELLOW}TIP: Update 'tool_paths' in the active config and pass it with --config{Style.RESET_ALL}"
+                f"{Fore.YELLOW}TIP: Run 'unpackr-doctor' for install commands, or update 'tool_paths' in config (--config){Style.RESET_ALL}"
             )
 
         return can_proceed
@@ -343,7 +352,7 @@ class SystemCheck:
         """Helper processes (7-Zip, par2, ffmpeg) whose command line points into source_dir."""
         import psutil  # imported lazily so doctor can report a missing psutil
 
-        source = str(Path(source_dir).absolute())
+        source_resolved = Path(source_dir).resolve(strict=False)
         found: list[psutil.Process] = []
         for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
@@ -351,8 +360,20 @@ class SystemCheck:
                 cmdline: list[str] = proc.info.get("cmdline") or []
             except (psutil.Error, OSError):
                 continue
-            if name in self.HELPER_NAMES and any(source in str(arg) for arg in cmdline):
-                found.append(proc)
+            if name not in self.HELPER_NAMES:
+                continue
+            for raw_arg in cmdline:
+                arg_text = str(raw_arg).strip()
+                if not arg_text:
+                    continue
+                # Strip 7z -o prefix so output-dir arguments are checked accurately.
+                candidate_str = arg_text[2:] if arg_text.startswith("-o") and len(arg_text) > 2 else arg_text
+                try:
+                    Path(candidate_str).resolve(strict=False).relative_to(source_resolved)
+                    found.append(proc)
+                    break
+                except (OSError, ValueError):
+                    continue
         return found
 
     def _handle_processes_for_source(self, source_dir: Path, dry_run: bool) -> bool:

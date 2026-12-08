@@ -265,8 +265,8 @@ class Config:
                 '  Example: "quarantine"'
             )
 
-        # Validate list fields (must be lists of strings)
-        list_fields = {
+        # Validate extension list fields (must be lists of dot-prefixed strings)
+        extension_fields = {
             "video_extensions": [".mp4", ".mkv", ".avi"],
             "music_extensions": [".mp3", ".flac", ".wav"],
             "image_extensions": [".jpg", ".png", ".gif"],
@@ -274,11 +274,15 @@ class Config:
             "removable_extensions": [".nfo", ".sfv", ".txt"],
             "dangerous_extensions": [".exe", ".lnk", ".scr"],
             "incomplete_download_markers": [".!qB", ".part", ".crdownload"],
+        }
+
+        # Validate name/pattern list fields (plain strings, no leading dot required)
+        name_list_fields = {
             "sample_folder_names": ["sample", "proof"],
             "junk_name_patterns": ["RARBG*.txt", "Thumbs.db"],
         }
 
-        for field, examples in list_fields.items():
+        for field, examples in {**extension_fields, **name_list_fields}.items():
             if field in config:
                 value = config[field]
                 if not isinstance(value, list):
@@ -297,7 +301,7 @@ class Config:
                         f"  Expected: All entries must be strings\n"
                         f"  Example: {examples}"
                     )
-                elif not all(ext.startswith(".") for ext in value):
+                elif field in extension_fields and not all(ext.startswith(".") for ext in value):
                     errors.append(
                         f"ERROR: Invalid config value\n"
                         f"  Field: {field}\n"
@@ -327,8 +331,26 @@ class Config:
             elif "\x00" in log_folder:
                 errors.append("log_folder must not contain null bytes")
 
+        if "animations" in config and config["animations"] not in ("auto", "off", "light", "full"):
+            errors.append(
+                "ERROR: Invalid config value\n"
+                "  Field: animations\n"
+                f"  Value: {config['animations']!r}\n"
+                '  Expected: "auto", "off", "light", or "full"'
+            )
+        if "no_color" in config and not isinstance(config["no_color"], bool):
+            errors.append(
+                f"ERROR: Invalid config value\n  Field: no_color\n  Value: {config['no_color']!r}\n  Expected: true or false"
+            )
+
         self._warn_unknown_keys(config)
         return (len(errors) == 0, errors)
+
+    @classmethod
+    def validate_dict(cls, config: dict[str, Any]) -> tuple[bool, list[str]]:
+        """Validate a parsed JSON configuration dictionary without loading defaults from disk."""
+        validator = cls.__new__(cls)
+        return validator._validate_config(config)
 
     def _warn_unknown_keys(self, config: dict[str, Any]) -> None:
         """Warn about keys that are not in the defaults. Do not block loading."""
@@ -336,8 +358,8 @@ class Config:
             "settle_minutes": "no longer used",
             "notify": "no longer used",
         }
-        # tool_paths is applied and validated, but it has no default value.
-        known = set(self.DEFAULT_CONFIG) | {"tool_paths"}
+        # tool_paths, animations, and no_color are supported optional keys without mandatory defaults.
+        known = set(self.DEFAULT_CONFIG) | {"tool_paths", "animations", "no_color"}
         for key in sorted(config):
             if key in known:
                 continue

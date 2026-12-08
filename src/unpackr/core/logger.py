@@ -46,7 +46,7 @@ def setup_logging(log_folder: str = "logs", max_log_files: int = 5) -> Path:
 
     # Configure logging
     log_formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
-    log_handler = logging.FileHandler(log_file)
+    log_handler = logging.FileHandler(log_file, encoding="utf-8")
     log_handler.setFormatter(log_formatter)
 
     logger = logging.getLogger()

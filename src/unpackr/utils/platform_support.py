@@ -191,6 +191,35 @@ def merge_tool_candidates(configured: object, tool_key: str) -> list[str]:
     return merged
 
 
+def safe_which(command: str) -> str:
+    """Resolve ``command`` on PATH while stripping empty/'.' CWD entries (Python 3.11 Windows safety)."""
+    raw_path = os.environ.get("PATH", "")
+    parts = [p for p in raw_path.split(os.pathsep) if p and p.strip() not in (".", "./", ".\\")]
+    filtered_path = os.pathsep.join(parts)
+    try:
+        found = shutil.which(command, path=filtered_path) if filtered_path else None
+    except TypeError:
+        found = shutil.which(command)
+    if not found:
+        return ""
+    if is_windows():
+        try:
+            cwd = Path.cwd().resolve()
+            resolved = Path(found).resolve()
+            if resolved.parent == cwd and str(cwd).casefold() not in {p.casefold() for p in parts}:
+                return ""
+        except OSError:
+            pass
+    return found
+
+
+def _windows_system_exe(exe_name: str, *subdirs: str) -> str:
+    """Resolve a built-in Windows system executable under System32 to avoid CWD hijacking."""
+    system_root = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+    candidate = system_root.joinpath("System32", *subdirs, exe_name)
+    return str(candidate) if candidate.is_file() else exe_name
+
+
 def resolve_first_available_tool(tool_key: str, configured: object = None) -> str:
     """
     Resolve the first usable executable for a tool key.
@@ -209,7 +238,7 @@ def resolve_first_available_tool(tool_key: str, configured: object = None) -> st
         # Reject relative filesystem paths for safety (same policy as SystemCheck).
         if os.sep in candidate or "/" in candidate or candidate.startswith("."):
             continue
-        found = shutil.which(candidate)
+        found = safe_which(candidate)
         if found:
             return found
     return ""
@@ -245,7 +274,7 @@ def detect_running_helpers(labels: Iterable[str] | None = None) -> list[str]:
     try:
         if is_windows():
             result = subprocess.run(
-                ["tasklist", "/FO", "CSV", "/NH"],
+                [_windows_system_exe("tasklist.exe"), "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -285,14 +314,15 @@ def kill_helper_processes(labels: Sequence[str]) -> bool:
     """
     try:
         if is_windows():
+            taskkill = _windows_system_exe("taskkill.exe")
             for label in labels:
                 if label == "7-Zip":
                     for exe in ["7z.exe", "7zFM.exe", "7zG.exe"]:
-                        subprocess.run(["taskkill", "/F", "/IM", exe], capture_output=True, timeout=5)
+                        subprocess.run([taskkill, "/F", "/IM", exe], capture_output=True, timeout=5)
                 elif label == "par2":
-                    subprocess.run(["taskkill", "/F", "/IM", "par2.exe"], capture_output=True, timeout=5)
+                    subprocess.run([taskkill, "/F", "/IM", "par2.exe"], capture_output=True, timeout=5)
                 elif label == "ffmpeg":
-                    subprocess.run(["taskkill", "/F", "/IM", "ffmpeg.exe"], capture_output=True, timeout=5)
+                    subprocess.run([taskkill, "/F", "/IM", "ffmpeg.exe"], capture_output=True, timeout=5)
             return True
 
         for label in labels:
@@ -320,8 +350,10 @@ def force_delete_directory(folder: Path) -> bool:
         return True
 
     try:
-        if folder.is_symlink():
-            logging.warning(f"Refusing force-delete of symlink path: {folder}")
+        from unpackr.utils.filesystem_policy import is_linklike
+
+        if is_linklike(folder):
+            logging.warning(f"Refusing force-delete of symlink/reparse path: {folder}")
             return False
     except OSError:
         return False
@@ -333,18 +365,20 @@ def force_delete_directory(folder: Path) -> bool:
 
 def build_powershell_delete_command(folder: Path) -> list[str]:
     """
-    Build a PowerShell command that treats the folder path as data rather
-    than command text. Windows-only force-delete helper.
+    Build a PowerShell command that treats the folder path strictly as Base64-encoded
+    UTF-8 data rather than interpolated command text. Windows-only force-delete helper.
     """
     folder_text = str(folder)
     if "\n" in folder_text or "\r" in folder_text or "\x00" in folder_text:
         raise ValueError("refusing a force-delete path that contains a newline or NUL")
-    folder_literal = folder_text.replace("'", "''")
+    # Pass path via Base64 UTF-8 so neither ASCII quotes nor Unicode smart quotes
+    # (U+2018..U+201B) can ever break out of a PowerShell string literal.
+    target_b64 = base64.b64encode(folder_text.encode("utf-8")).decode("ascii")
     script = (
-        f"$target = '{folder_literal}'; "
+        f"$target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{target_b64}')); "
         "$item = Get-Item -LiteralPath $target -Force -ErrorAction Stop; "
         "if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 3 }; "
-        "$reparse = Get-ChildItem -LiteralPath $target -Force -Recurse -ErrorAction SilentlyContinue | "
+        "$reparse = Get-ChildItem -LiteralPath $target -Force -Recurse -ErrorAction Stop | "
         "Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1; "
         "if ($reparse) { exit 3 }; "
         "Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue"
@@ -358,8 +392,11 @@ def _force_delete_windows(folder: Path) -> bool:
         if any(char in str(folder) for char in ("\n", "\r", "\x00")):
             logging.error(f"Refusing force-delete of a path with a newline or NUL: {folder!r}")
             return False
+        cmd = build_powershell_delete_command(folder)
+        if cmd and cmd[0] == "powershell":
+            cmd = [_windows_system_exe("powershell.exe", "WindowsPowerShell", "v1.0"), *cmd[1:]]
         subprocess.run(
-            build_powershell_delete_command(folder),
+            cmd,
             capture_output=True,
             text=True,
             timeout=60,

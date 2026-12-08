@@ -15,7 +15,7 @@ Stable contracts for CI and automation. Prefer machine JSON when available.
 | Code | When |
 |------|------|
 | `0` | Successful processing; dry-run finished; user cancelled countdown; process-conflict abort before work |
-| `1` | Invalid/missing config; path validation failure; logging setup failure; missing required tools; scan/preflight failure; initialization failure; force-cancel after first Ctrl+C |
+| `1` | Invalid/missing config; path validation failure; logging setup failure; another run holds `<source>/.unpackr-lock` (`run_locked`); missing required tools; scan/preflight failure; initialization failure; force-cancel after first Ctrl+C |
 | `2` | Invalid CLI arguments (argparse) |
 | `3` | Live run completed, but some items need attention: an archive set was kept because of the machine (disk full, timeout, 7-Zip missing or failing), an archive was blocked for unsafe paths; a release contained bait; a video was still being written (`video_still_writing`); a move finished before its recovery record did (`recovery_unconfirmed`); or par2 could not judge a release with unrecognized files (possibly renamed volumes). Details are in `errors`. Damaged downloads that were removed are listed in `damaged` and do not change the exit code. A dry run that predicts `video_still_writing` still exits `0`. |
 
@@ -47,7 +47,8 @@ Entries in `errors` and `warnings` start with a reason code in brackets, then `f
 | `archive_unsafe_paths` | error | Entries would extract outside the folder; blocked |
 | `archive_corrupt` | warning | CRC or data error; treated as junk and listed in `damaged` |
 | `par2_damaged` | warning | PAR2 says the data is damaged beyond repair; with archives, 7-Zip's CRC check still decides; without, the release is junk and listed in `damaged` |
-| `par2_tool_error`, `par2_unavailable` | warning or error | par2 could not judge the data (tool error, not installed). A warning when extraction went ahead; an error when unrecognized files (possibly renamed volumes) were kept |
+| `par2_timeout`, `par2_tool_error`, `par2_unavailable` | warning or error | par2 could not judge the data (timed out, tool error, not installed). A warning when extraction went ahead cleanly; an error when a repairable archive failed CRC after a PAR2 timeout/tool error or when unrecognized files (possibly renamed volumes) were kept |
+| `video_check_timeout` | error | ffmpeg metadata probe or full read check timed out; video is kept for retry and the run exits `3` |
 | `archive_dangerous_member` | error | The archive contains an executable, script or shortcut; not extracted |
 | `security_executable`, `security_dangerous_ext`, `security_double_extension`, `security_bidi_name`, `security_suspicious_subtitle` | error | Bait file removed; its release fails |
 | `folder_failed_security` | error | Release contained bait; nothing was moved from it |
@@ -68,7 +69,7 @@ A dry run reports problems it can predict (for example `archive_volume_missing`)
 
 ### Removal block
 
-Live runs add `removal`: `mode`, `run_id`, `journal`, `quarantine_path`, `quarantined_files`, `quarantined_bytes`, `trashed_files`, `retention_days` and `restore_command`. When anything was quarantined, `recommended_actions` starts with the restore command.
+Live runs add `removal`: `mode`, `run_id`, `journal`, `quarantine_path`, `quarantined_files`, `quarantined_bytes`, `removed_files`, `removed_bytes`, `trashed_files`, `retention_days` and `restore_command`. When anything was quarantined, `recommended_actions` starts with the restore command.
 
 ### Run subcommands
 
@@ -76,6 +77,7 @@ Live runs add `removal`: `mode`, `run_id`, `journal`, `quarantine_path`, `quaran
 |---------|------|
 | `unpackr runs --source DIR [--json]` | `0` |
 | `unpackr restore RUN_ID\|latest --source DIR [--path GLOB] [--dry-run] [--json]` | `0` when the run has a journal or recovery sidecars (skipped items are listed), `1` when that run is missing or no runs exist |
+| `unpackr update [--check] [--yes] [--json]` | `0` when up to date, check succeeded, cancelled, or verified update installed; `1` on network, verification, or install error |
 
 ### Per-file items
 
@@ -134,4 +136,4 @@ vhealth "~/Videos" --min-resolution 720p
 
 ## Versioning
 
-Package version is defined in `version.py` and shown by `vhealth --version` and in unpackr JSON `version`.
+Package version is defined in `src/unpackr/version.py` and shown by `unpackr --version`, `unpackr-doctor --version`, `vhealth --version`, and in machine JSON `version`.

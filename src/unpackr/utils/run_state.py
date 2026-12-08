@@ -21,6 +21,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+from unpackr.utils.filesystem_policy import is_linklike
+
 _path_locks: dict[str, threading.RLock] = {}
 _path_locks_guard = threading.Lock()
 
@@ -43,14 +45,14 @@ def _lock_for(path: Path) -> threading.RLock:
 def _read_payload(path: Path) -> dict[str, Any] | None:
     """Return parsed JSON object or None when missing/corrupt."""
     try:
-        if not path.is_file():
+        if is_linklike(path) or not path.is_file():
             return None
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             logging.warning(f"Ignoring corrupt run state (not an object): {path}")
             return None
         return cast(dict[str, Any], payload)
-    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError, ValueError) as exc:
         logging.warning(f"Ignoring unreadable run state {path}: {exc}")
         return None
 
@@ -137,8 +139,12 @@ class RunState:
             self._save_unlocked()
 
     def _save_unlocked(self) -> None:
+        if is_linklike(self.path):
+            raise OSError(f"Refusing to write run state through symlink/junction: {self.path}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        if is_linklike(tmp):
+            raise OSError(f"Refusing to write run state temp through symlink/junction: {tmp}")
         payload = json.dumps(self.to_dict(), indent=2, sort_keys=True)
         tmp.write_text(payload + "\n", encoding="utf-8")
         last_error: OSError | None = None

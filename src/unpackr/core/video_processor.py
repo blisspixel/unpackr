@@ -6,6 +6,7 @@ Handles video file health checks and validation.
 import contextlib
 import logging
 import re
+import struct
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -47,10 +48,11 @@ TRUNCATION_MIN_GAP_SECONDS = 2.0
 class VideoVerdict:
     """Outcome of one video check.
 
-    category is one of "healthy", "preview", "corrupt", "truncated" or "unverified".
+    category is one of "healthy", "preview", "corrupt", "truncated", "held" or "unverified".
     "preview" means the file is a real video that is too short to be the wanted
     content (a preview, sample or trailer); it is removed like a sample, not
-    reported as damage.
+    reported as damage. "held" means the check did not finish (for example a
+    timeout) so the video is kept for retry rather than removed.
     """
 
     ok: bool
@@ -79,7 +81,7 @@ def parse_ffmpeg_duration(stderr: str) -> float | None:
             h, m, sec = duration_str.split(":")
             return int(h) * 3600 + int(m) * 60 + float(sec)
         except (ValueError, IndexError):
-            return None
+            continue
     return None
 
 
@@ -92,6 +94,100 @@ def parse_progress_seconds(stdout: str) -> float | None:
             # ffmpeg reports both keys in microseconds.
             last = int(value.strip()) / 1_000_000
     return last
+
+
+_AVI_HEADER_READ_BYTES = 256 * 1024
+
+
+def parse_avi_header_duration(video_file: Path) -> float | None:
+    """Return the declared duration in seconds from an AVI RIFF header, or None.
+
+    Reads only the container header (``avih``, OpenDML ``dmlh``, and video ``strh``)
+    without external dependencies. For truncated AVI files where ffmpeg estimates
+    duration from the bytes present, the AVI header still carries the original
+    declared frame count.
+    """
+    try:
+        with video_file.open("rb") as fh:
+            data = fh.read(_AVI_HEADER_READ_BYTES)
+    except OSError:
+        return None
+
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"AVI ":
+        return None
+
+    avih_us_per_frame = 0
+    avih_total_frames = 0
+    odml_total_frames = 0
+    strh_durations: list[float] = []
+
+    def walk(start: int, end: int, depth: int = 0) -> None:
+        nonlocal avih_us_per_frame, avih_total_frames, odml_total_frames
+        if depth >= 16:
+            return
+        pos = start
+        while pos + 8 <= end:
+            fourcc = data[pos : pos + 4]
+            chunk_size = struct.unpack_from("<I", data, pos + 4)[0]
+            payload_start = pos + 8
+            payload_end = min(payload_start + chunk_size, end)
+
+            if fourcc == b"LIST" and payload_start + 4 <= payload_end:
+                list_type = data[payload_start : payload_start + 4]
+                if list_type in (b"hdrl", b"strl", b"odml"):
+                    walk(payload_start + 4, payload_end, depth + 1)
+            elif fourcc == b"avih" and payload_start + 20 <= payload_end:
+                avih_us_per_frame = struct.unpack_from("<I", data, payload_start)[0]
+                avih_total_frames = struct.unpack_from("<I", data, payload_start + 16)[0]
+            elif fourcc == b"dmlh" and payload_start + 4 <= payload_end:
+                odml_total_frames = struct.unpack_from("<I", data, payload_start)[0]
+            elif fourcc == b"strh" and payload_start + 36 <= payload_end:
+                fcc_type = data[payload_start : payload_start + 4]
+                if fcc_type == b"vids":
+                    scale, rate = struct.unpack_from("<II", data, payload_start + 20)
+                    length = struct.unpack_from("<I", data, payload_start + 32)[0]
+                    if scale > 0 and rate > 0 and length > 0:
+                        strh_durations.append((length * scale) / rate)
+
+            # RIFF chunks are word-aligned (even byte boundary).
+            step = chunk_size + (chunk_size & 1)
+            next_pos = payload_start + step
+            if next_pos <= pos or next_pos >= end:
+                break
+            pos = next_pos
+
+    walk(12, len(data))
+
+    candidates: list[float] = list(strh_durations)
+    total_frames = max(avih_total_frames, odml_total_frames)
+    if avih_us_per_frame > 0 and total_frames > 0:
+        candidates.append((avih_us_per_frame * total_frames) / 1_000_000)
+
+    positive = [d for d in candidates if d > 0]
+    return max(positive) if positive else None
+
+
+def _looks_like_missing_executable(stderr: str) -> bool:
+    lower = stderr.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "no such file or directory",
+            "cannot find the file",
+            "command not found",
+            "not recognized as an internal or external command",
+            "winerror 2",
+        )
+    )
+
+
+def _summarize_ffmpeg_stderr(stderr: str, limit: int = 200) -> str:
+    """Condense non-fatal ffmpeg stderr messages into a single short note."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    summary = "; ".join(lines)
+    return summary if len(summary) <= limit else f"{summary[: limit - 3]}..."
 
 
 class VideoProcessor:
@@ -125,7 +221,7 @@ class VideoProcessor:
         """Read the container duration without decoding (fast, read-only)."""
         try:
             _ok, _out, stderr, _code = SubprocessSafety.run_with_timeout(
-                self._ffmpeg_cmd() + ["-hide_banner", "-i", str(video_file)],
+                self._ffmpeg_cmd() + ["-nostdin", "-hide_banner", "-protocol_whitelist", "file", "-i", str(video_file)],
                 timeout=10,
                 operation=f"Video metadata check: {video_file.name}",
                 expected_codes=[0, 1],
@@ -183,7 +279,8 @@ class VideoProcessor:
             If check_quality is True: tuple (is_healthy: bool, is_low_quality: bool, quality_reason: str, resolution: tuple)
         """
         self.last_verdict = None
-        file_size_mb = video_file.stat().st_size / (1024 * 1024)
+        file_size_bytes = video_file.stat().st_size
+        file_size_mb = file_size_bytes / (1024 * 1024)
 
         if file_size_mb < 1:
             log_error(
@@ -201,8 +298,8 @@ class VideoProcessor:
 
             # Step 1: container metadata (ffmpeg prints it to stderr and exits 1 without an output).
             logging.debug(f"Checking video metadata: {video_file.name}")
-            _success, _stdout, stderr, _code = SubprocessSafety.run_with_timeout(
-                ffmpeg_cmd + ["-i", str(video_file)],
+            meta_success, _stdout, stderr, meta_code = SubprocessSafety.run_with_timeout(
+                ffmpeg_cmd + ["-nostdin", "-protocol_whitelist", "file", "-i", str(video_file)],
                 timeout=10,
                 operation=f"Video metadata check: {video_file.name}",
                 expected_codes=[0, 1],
@@ -210,6 +307,27 @@ class VideoProcessor:
             )
 
             stderr = stderr or ""
+            if not meta_success and meta_code == -1:
+                if _looks_like_missing_executable(stderr):
+                    logging.warning("FFMPEG is not installed. Skipping health check - ASSUMING VIDEO IS GOOD")
+                    self.last_verdict = VideoVerdict(
+                        True, "unverified", "video_unverified_no_ffmpeg", "ffmpeg not found"
+                    )
+                    if check_quality:
+                        return (True, False, None, None)
+                    return True
+                detail = "metadata probe timed out" if "timeout" in stderr.lower() or not stderr else stderr[:160]
+                log_error(
+                    what_failed=f"Video metadata check did not finish: {video_file.name}",
+                    reason=detail,
+                    action="File kept for retry; check disk/NAS throughput and ffmpeg availability",
+                    location=video_file.parent,
+                )
+                return self._fail(
+                    VideoVerdict(False, "held", "video_check_timeout", detail),
+                    check_quality,
+                )
+
             duration_seconds = parse_ffmpeg_duration(stderr)
             bitrate_kbps = None
             resolution: Resolution = None  # (width, height)
@@ -217,8 +335,13 @@ class VideoProcessor:
                 if "bitrate:" in line:
                     with contextlib.suppress(ValueError, IndexError):
                         bitrate_kbps = float(line.split("bitrate:")[1].strip().split()[0])
-                if "Stream" in line and "Video:" in line:
-                    match = re.search(r"(\d{3,4})x(\d{3,4})", line)
+                if (
+                    resolution is None
+                    and "Stream" in line
+                    and "Video:" in line
+                    and "(attached pic)" not in line.lower()
+                ):
+                    match = re.search(r"(\d{3,5})x(\d{3,5})", line)
                     if match:
                         resolution = (int(match.group(1)), int(match.group(2)))
 
@@ -243,44 +366,67 @@ class VideoProcessor:
             # Step 2: demux the first video stream to the end. -progress reports how far
             # the stream actually reaches, which exposes files cut short even when ffmpeg
             # exits 0 (a truncated Matroska file does).
-            logging.debug(f"Stream read test: {video_file.name}")
+            read_timeout = SafetyLimits.calculate_video_timeout(file_size_bytes)
+            logging.debug(f"Stream read test: {video_file.name} (timeout {read_timeout}s)")
             success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
                 ffmpeg_cmd
                 + [
+                    "-nostdin",
                     "-v",
                     "error",
                     "-nostats",
                     "-progress",
                     "pipe:1",
+                    "-protocol_whitelist",
+                    "file",
                     "-i",
                     str(video_file),
                     "-map",
-                    "0:v:0",
+                    "0:V:0",
                     "-c:v",
                     "copy",
                     "-f",
                     "null",
                     "-",
                 ],
-                timeout=SafetyLimits.VIDEO_CHECK_TIMEOUT,
+                timeout=read_timeout,
                 operation=f"Video decode test: {video_file.name}",
                 process_tracker=self.process_tracker,
             )
 
-            if not success:
+            if not success and code == -1:
+                detail = f"ffmpeg read check timed out after {read_timeout}s"
                 log_error(
-                    what_failed=f"Video decode test failed: {video_file.name}",
-                    reason="Operation timed out or ffmpeg failed to run",
-                    action="Check if file is playable and ffmpeg is working",
+                    what_failed=f"Video decode test did not finish: {video_file.name}",
+                    reason=detail,
+                    action="File kept for retry; check disk/NAS throughput and ffmpeg availability",
                     location=video_file.parent,
                 )
                 return self._fail(
-                    VideoVerdict(False, "corrupt", "video_read_failed", "ffmpeg did not finish"),
+                    VideoVerdict(False, "held", "video_check_timeout", detail),
                     check_quality,
                     resolution,
                 )
 
-            if code != 0:
+            stderr_lower = (stderr or "").lower()
+            if not success or code != 0:
+                for keyword in CORRUPTION_INDICATORS:
+                    if keyword in stderr_lower:
+                        category = (
+                            "truncated" if keyword in ("ended prematurely", "partial file", "truncated") else "corrupt"
+                        )
+                        log_error(
+                            what_failed=f"Video corruption detected: {video_file.name}",
+                            reason=f"Corruption indicator found: {keyword}",
+                            action="Re-extract archive or re-download file",
+                            location=video_file.parent,
+                            details=f"ffmpeg output: {(stderr or '')[:300]}",
+                        )
+                        return self._fail(
+                            VideoVerdict(False, category, f"video_{category}", f"ffmpeg reported '{keyword}'"),
+                            check_quality,
+                            resolution,
+                        )
                 log_error(
                     what_failed=f"Video decode failed: {video_file.name}",
                     reason=f"ffmpeg returned error code {code}",
@@ -293,7 +439,6 @@ class VideoProcessor:
                     resolution,
                 )
 
-            stderr_lower = (stderr or "").lower()
             for keyword in CORRUPTION_INDICATORS:
                 if keyword in stderr_lower:
                     log_error(
@@ -312,13 +457,18 @@ class VideoProcessor:
                         resolution,
                     )
 
+            declared_duration = duration_seconds
+            avi_duration = parse_avi_header_duration(video_file)
+            if avi_duration is not None and avi_duration > declared_duration:
+                declared_duration = avi_duration
+
             reached = parse_progress_seconds(stdout or "")
             if (
                 reached is not None
-                and reached < duration_seconds * TRUNCATION_MIN_RATIO
-                and duration_seconds - reached > TRUNCATION_MIN_GAP_SECONDS
+                and reached < declared_duration * TRUNCATION_MIN_RATIO
+                and declared_duration - reached > TRUNCATION_MIN_GAP_SECONDS
             ):
-                detail = f"stream ends at {reached:.1f}s of a declared {duration_seconds:.1f}s"
+                detail = f"stream ends at {reached:.1f}s of a declared {declared_duration:.1f}s"
                 log_error(
                     what_failed=f"Video appears truncated: {video_file.name}",
                     reason=detail,
@@ -349,12 +499,19 @@ class VideoProcessor:
                         is_low_quality = True
                         quality_reason = f"Low bitrate for 720p ({bitrate_kbps:.0f} kb/s)"
 
+            ffmpeg_note = _summarize_ffmpeg_stderr(stderr or "")
+            if ffmpeg_note:
+                logging.warning(f"Video passed demux with ffmpeg messages: {video_file.name} ({ffmpeg_note})")
+            verdict_detail = (
+                f"{duration_seconds:.1f}s; ffmpeg stderr: {ffmpeg_note}" if ffmpeg_note else f"{duration_seconds:.1f}s"
+            )
+
             quality_suffix = f" - {quality_reason}" if quality_reason else ""
             logging.info(
                 f"Video health check PASSED: {video_file.name} ({file_size_mb:.1f}MB, "
                 f"{duration_seconds:.1f}s){quality_suffix}"
             )
-            self.last_verdict = VideoVerdict(True, "healthy", "video_ok", f"{duration_seconds:.1f}s")
+            self.last_verdict = VideoVerdict(True, "healthy", "video_ok", verdict_detail)
 
             # Register validated video with ValidationCache to prevent accidental deletion
             metadata: dict[str, Any] = {"size_mb": file_size_mb, "duration_s": duration_seconds}
