@@ -59,6 +59,7 @@ from unpackr.utils.cli_prompts import (
     quick_preflight,
     resolve_cli_presentation,
 )
+from unpackr.utils.cli_prompts import quick_preflight as _default_quick_preflight
 from unpackr.utils.cli_render import create_renderer
 from unpackr.utils.cli_runtime import build_unpackr_arg_parser, configure_windows_console_utf8, resolve_unpackr_paths
 from unpackr.utils.cli_subcommands import SUBCOMMANDS, run_subcommand
@@ -2750,7 +2751,12 @@ def main() -> None:
             print(f"  {paint('error', sentence) if delete_mode == 'permanent' else sentence}")
 
         # Quick pre-flight check before countdown
-        if not quick_preflight(config, source_dir, destination_dir):
+        preflight_ok = (
+            quick_preflight(config, source_dir, destination_dir, interactive=_is_interactive() and not json_mode)
+            if quick_preflight is _default_quick_preflight
+            else quick_preflight(config, source_dir, destination_dir)
+        )
+        if not preflight_ok:
             logging.error("Pre-flight check failed")
             emit_json_and_exit(1, "failed", errors=["pre-flight check failed"])
 

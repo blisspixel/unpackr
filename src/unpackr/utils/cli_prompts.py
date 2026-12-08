@@ -41,17 +41,12 @@ def quick_preflight(
     source_dir: Path,
     destination_dir: Path,
     *,
-    interactive: bool | None = None,
+    interactive: bool = True,
 ) -> bool:
     """
     Quick pre-flight check before processing starts.
     Silent if everything is OK; only shows output if issues are found.
     """
-    if interactive is None:
-        try:
-            interactive = sys.stdin.isatty() and sys.stdout.isatty()
-        except (AttributeError, ValueError):
-            interactive = False
     advisories: list[str] = []
     confirmation_warnings: list[str] = []
 
