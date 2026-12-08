@@ -117,11 +117,12 @@ jobs:
       - name: Publish checksummed assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
           ASSETS=(dist/unpackr-*.whl dist/unpackr-*.tar.gz dist/SHA256SUMS.txt dist/*.sha256)
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${ASSETS[@]}"
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GH_REPO"
           else
-            gh release create "$RELEASE_TAG" "${ASSETS[@]}" --title "Unpackr ${RELEASE_TAG#v}" --generate-notes
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GH_REPO" --title "Unpackr ${RELEASE_TAG#v}" --generate-notes
           fi
