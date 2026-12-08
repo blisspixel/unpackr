@@ -228,10 +228,13 @@ def decide_release_samples(
     raw_min_size = _get(config, "min_sample_size_mb", 50)
     min_size_mb: float = raw_min_size if isinstance(raw_min_size, (int, float)) else 50
 
-    def key_len(v: Path) -> float:
-        return float(durations.get(v) or 0) or sizes.get(v, 0) / 1e9
-
-    main = max(videos, key=key_len)
+    # Rank "main" by duration only when every video has a positive duration;
+    # otherwise rank all videos by file size so seconds and bytes never mix.
+    all_have_duration = all((durations.get(v) or 0) > 0 for v in videos)
+    if all_have_duration:
+        main = max(videos, key=lambda v: float(durations.get(v) or 0))
+    else:
+        main = max(videos, key=lambda v: sizes.get(v, 0))
     main_duration = durations.get(main) or 0
     decided: dict[Path, SampleDecision] = {}
     for video in videos:
@@ -256,16 +259,24 @@ def decide_release_samples(
 
 
 _RELEASE_TAGS = re.compile(
-    r"\b(2160p|1080p|720p|576p|480p|4k|uhd|hdr10?|dv|x26[45]|h\.?26[45]|hevc|avc|av1|xvid|"
+    r"(?<![A-Za-z0-9])("
+    r"2160p|1080p|720p|576p|480p|4k|uhd|hdr(?:10\+?)?|dv|x26[45]|h\.?26[45]|hevc|avc|av1|xvid|"
     r"web-?dl|webrip|bluray|blu-ray|bdrip|brrip|remux|hdtv|dvdrip|aac|ac3|dts|ddp?5\.1|atmos|"
-    r"10bit|8bit|proper|repack)\b",
+    r"10bit|8bit|proper|repack"
+    r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+# Multi-part suffixes (CD1, Disc2, Disk1, Part2) belong to the title, never a release group.
+_PART_SUFFIX = re.compile(r"-(?:cd|disc|disk|part)\d+$", re.IGNORECASE)
+_HYPHEN_TAG_SUFFIX = re.compile(r"(?:web-dl|blu-ray|dts-hd)$", re.IGNORECASE)
 
 
 def normalized_title(path: Path) -> str:
     """Title without quality and codec tags, for spotting two encodes of the same thing."""
-    stem = re.sub(r"-[A-Za-z][A-Za-z0-9]*$", "", path.stem)  # trailing release group, "-GRP"
+    stem = path.stem
+    if not _PART_SUFFIX.search(stem) and not _HYPHEN_TAG_SUFFIX.search(stem):
+        stem = re.sub(r"-[A-Za-z][A-Za-z0-9]*$", "", stem)  # trailing release group, "-GRP"
+    stem = stem.replace("_", " ")
     stem = _RELEASE_TAGS.sub(" ", stem)
     stem = re.sub(r"[\W_]+", " ", stem)
     return " ".join(stem.lower().split())

@@ -378,6 +378,21 @@ def _config_get(config: object, key: str, default: object) -> Any:
     return getter(key, default)
 
 
+def _stat_int(app: object, key: str) -> int:
+    """Safely read an integer counter from ``app.stats`` (ThreadSafeStats, dict, or stub)."""
+    stats = getattr(app, "stats", None)
+    if stats is None:
+        return 0
+    get_all = getattr(stats, "get_all", None)
+    if callable(get_all):
+        data = get_all()
+        if isinstance(data, dict):
+            return int(cast("dict[str, Any]", data).get(key, 0) or 0)
+    if isinstance(stats, dict):
+        return int(cast("dict[str, Any]", stats).get(key, 0) or 0)
+    return 0
+
+
 def _comment_text(comment: ShownComment) -> str:
     """The text of a comment: the first field of a rarity tuple, or an old-format plain string."""
     if isinstance(comment, tuple):
@@ -968,6 +983,7 @@ class UnpackrApp:
                 self._record(volume, "deleted", outcome.reason_code, outcome.detail)
             else:
                 self._record(volume, "kept", outcome.reason_code, f"{outcome.detail}; could not be removed")
+                self._folder_incomplete = True
         self._note("warning", folder, outcome.name, outcome.reason_code, f"{outcome.detail}; removed, re-download it")
         damaged: list[str] | None = getattr(self, "damaged", None)
         if damaged is not None:
@@ -1129,6 +1145,7 @@ class UnpackrApp:
                     self._record(path, "deleted", "download_incomplete", "unfinished download")
                 else:
                     self._record(path, "blocked", "download_incomplete", "unfinished download; could not be removed")
+                    self._folder_incomplete = True
             self._note(
                 "warning", folder, partial[0].name, "download_incomplete", f"{len(partial)} unfinished file(s) removed"
             )
@@ -1311,6 +1328,7 @@ class UnpackrApp:
                 self._record(video_file, "deleted", reason_code, detail, size=size_bytes)
             else:
                 self._record(video_file, "kept", "video_delete_failed", f"{reason_code}: {detail}", size=size_bytes)
+                self._folder_incomplete = True
             return False
 
         if self.dry_run:
@@ -1387,6 +1405,7 @@ class UnpackrApp:
                 "warning", video_file.parent, video_file.name, "video_move_failed", "could not move to destination"
             )
             self._record(video_file, "kept", "video_move_failed", "could not move to destination", size=size_bytes)
+            self._folder_incomplete = True
             return False
 
         verdict = self.video_processor.last_verdict
@@ -1420,6 +1439,7 @@ class UnpackrApp:
             self._record(video_file, "deleted", reason_code, detail, size=size_bytes)
         else:
             self._record(video_file, "kept", "video_delete_failed", f"{reason_code}: {detail}", size=size_bytes)
+            self._folder_incomplete = True
         return False
 
     def process_folder(self, folder: Path, destination_dir: Path, current: int, total: int) -> int:
@@ -1437,6 +1457,7 @@ class UnpackrApp:
         """
         # Reset recursion guard for this folder (guard is per-folder, not global)
         self.recursion_guard.current_depth = 0
+        self._folder_incomplete = False
 
         moved_count = 0
 
@@ -1489,15 +1510,32 @@ class UnpackrApp:
             if self._handle_video(video_file, destination_dir):
                 moved_count += 1
 
+        # Count images across the whole release tree before subfolder cleanup so a photo
+        # collection split across subdirectories is never misclassified as cover art.
+        check_images = getattr(self.file_handler, "release_has_image_collection", None)
+        preserve_images = (
+            bool(check_images(folder))
+            if callable(check_images) and folder != getattr(self, "source_root", None)
+            else False
+        )
+
         # Process subfolders AFTER processing videos in this folder. The source root's
         # subfolders are releases of their own and are processed as separate work items.
         if folder != getattr(self, "source_root", None):
             for subfolder in folder.iterdir():
                 if subfolder.is_dir() and not is_internal(Path(subfolder.name)):
-                    self._process_subfolder(subfolder, destination_dir)
+                    if preserve_images:
+                        self._process_subfolder(subfolder, destination_dir, preserve_images=True)
+                    else:
+                        self._process_subfolder(subfolder, destination_dir)
 
         # Clean up folder if possible
-        if self.file_handler.is_folder_empty_or_removable(folder, par2_error, archive_error):
+        removable = (
+            self.file_handler.is_folder_empty_or_removable(folder, par2_error, archive_error, preserve_images=True)
+            if preserve_images
+            else self.file_handler.is_folder_empty_or_removable(folder, par2_error, archive_error)
+        )
+        if removable:
             if self.dry_run:
                 if self.dry_run_plan:
                     self.dry_run_plan.add_folder_delete(folder)
@@ -1506,7 +1544,16 @@ class UnpackrApp:
                 self.stats["folders_deleted"] += 1
             else:
                 # Pass par2_error and archive_error for double-check (race condition protection)
-                if self.file_handler.safe_delete_folder(folder, par2_error=par2_error, archive_error=archive_error):
+                deleted_ok = (
+                    self.file_handler.safe_delete_folder(
+                        folder, par2_error=par2_error, archive_error=archive_error, preserve_images=True
+                    )
+                    if preserve_images
+                    else self.file_handler.safe_delete_folder(
+                        folder, par2_error=par2_error, archive_error=archive_error
+                    )
+                )
+                if deleted_ok:
                     self.stats["folders_deleted"] += 1
                 else:
                     # Track failed deletion for retry
@@ -1799,7 +1846,7 @@ class UnpackrApp:
         )
         sys.stdout.flush()
 
-    def _process_subfolder(self, subfolder: Path, destination_dir: Path) -> None:
+    def _process_subfolder(self, subfolder: Path, destination_dir: Path, *, preserve_images: bool = False) -> None:
         """
         Recursively process subfolder, including archive extraction.
 
@@ -1831,18 +1878,35 @@ class UnpackrApp:
             # Recursively process nested subfolders
             for sub in subfolder.iterdir():
                 if sub.is_dir() and not is_internal(Path(sub.name)):
-                    self._process_subfolder(sub, destination_dir)
+                    if preserve_images:
+                        self._process_subfolder(sub, destination_dir, preserve_images=True)
+                    else:
+                        self._process_subfolder(sub, destination_dir)
 
             # Check if subfolder can be deleted
-            if self.file_handler.is_folder_empty_or_removable(subfolder, par2_error, archive_error):
+            sub_removable = (
+                self.file_handler.is_folder_empty_or_removable(
+                    subfolder, par2_error, archive_error, preserve_images=True
+                )
+                if preserve_images
+                else self.file_handler.is_folder_empty_or_removable(subfolder, par2_error, archive_error)
+            )
+            if sub_removable:
                 if self.dry_run:
                     self._record_folder_removed(subfolder, "processed_folder")
                     logging.info(f"[DRY-RUN] Would delete subfolder: {subfolder}")
                 else:
                     # Pass par2_error and archive_error for double-check (race condition protection)
-                    if not self.file_handler.safe_delete_folder(
-                        subfolder, par2_error=par2_error, archive_error=archive_error
-                    ):
+                    sub_deleted = (
+                        self.file_handler.safe_delete_folder(
+                            subfolder, par2_error=par2_error, archive_error=archive_error, preserve_images=True
+                        )
+                        if preserve_images
+                        else self.file_handler.safe_delete_folder(
+                            subfolder, par2_error=par2_error, archive_error=archive_error
+                        )
+                    )
+                    if not sub_deleted:
                         # Track failed deletion for retry
                         self.failed_deletions.append((subfolder, par2_error, archive_error))
                         logging.warning(f"Failed to delete subfolder {subfolder}, will retry later")
@@ -1946,9 +2010,27 @@ class UnpackrApp:
                     self.stats["safety_stops"] += 1
                     break
 
-                # Process folder
+                # Process folder and record completion only when it genuinely finished without
+                # holds, retryable errors, security failures, failed deletions, or safety stops.
+                errors_before = len(getattr(self, "run_errors", ()))
+                held_before = len(getattr(getattr(self, "file_handler", None), "held_paths", ()))
+                failed_rel_before = len(getattr(self, "failed_releases", ()))
+                failed_del_before = len(getattr(self, "failed_deletions", ()))
+                safety_stops_before = _stat_int(self, "safety_stops")
+                self._folder_incomplete = False
+
                 self.process_folder(folder, destination_dir, i, total)
-                if run_state is not None and not self.cancellation_requested and not getattr(self, "dry_run", False):
+
+                folder_clean = (
+                    not self.cancellation_requested
+                    and not getattr(self, "_folder_incomplete", False)
+                    and len(getattr(self, "run_errors", ())) == errors_before
+                    and len(getattr(getattr(self, "file_handler", None), "held_paths", ())) == held_before
+                    and len(getattr(self, "failed_releases", ())) == failed_rel_before
+                    and len(getattr(self, "failed_deletions", ())) == failed_del_before
+                    and _stat_int(self, "safety_stops") == safety_stops_before
+                )
+                if run_state is not None and folder_clean and not getattr(self, "dry_run", False):
                     run_state.mark_completed(folder)
 
                 # Mark progress for stuck detection
@@ -2060,6 +2142,8 @@ class UnpackrApp:
             source_dir: Root directory to scan
             show_progress: Show live progress updates during scan
         """
+        if getattr(self, "dry_run", False):
+            return
         logging.info("Starting final cleanup of empty folders (recursive, multi-pass)")
         total_deleted = 0
         max_passes = 5  # Keep trying until nothing left to delete
@@ -2645,8 +2729,13 @@ def main() -> None:
             collect_report_items()
             if runtime_app.cancellation_requested:
                 emit_json_and_exit(0, "cancelled", cancelled=True)
-            runtime_app.run_state.clear()
             run_errors, run_warnings = runtime_app.finish_issues()
+            safety_stops = _stat_int(runtime_app, "safety_stops")
+            has_failed_deletions = bool(getattr(runtime_app, "failed_deletions", ()))
+            # Preview runs must never retire a live run's resume checkpoint. Only clear
+            # durable state when a live run finished cleanly with no held/failed work left.
+            if not runtime_app.dry_run and not run_errors and safety_stops == 0 and not has_failed_deletions:
+                runtime_app.run_state.clear()
             if run_errors and not runtime_app.dry_run:
                 logging.warning(f"Completed with {len(run_errors)} item(s) needing attention")
                 emit_json_and_exit(
