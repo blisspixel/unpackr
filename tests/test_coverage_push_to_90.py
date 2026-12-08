@@ -238,7 +238,7 @@ def test_vhealth_duplicate_and_main_branches(tmp_path, monkeypatch):
     same_a = tmp_path / "same_a.mp4"
     same_b = tmp_path / "same_b.mp4"
     dup_name = tmp_path / "clip (copy).mp4"
-    dup_name_orig = tmp_path / "clip .mp4"
+    dup_name_orig = tmp_path / "clip.mp4"
 
     fav.write_bytes(b"a" * (1024 * 1024))
     dup.write_bytes(b"a" * (1024 * 1024))
@@ -252,10 +252,13 @@ def test_vhealth_duplicate_and_main_branches(tmp_path, monkeypatch):
     checker._detect_duplicates([fav, dup, orig, same_a, same_b, dup_name, dup_name_orig])
 
     reasons = {reason for _, _, reason in checker.duplicate_videos}
-    assert "Exact match (size + hash)" in reasons
-    assert "Same duration + hash" in reasons
-    assert any("Filename pattern" in reason for reason in reasons)
-    assert "Duplicate filename pattern" in reasons
+    assert "Exact match (size + full SHA-256)" in reasons
+    # Non-byte-exact matches (duration+head hash, filename copy markers) are reported as
+    # potential_duplicates only and never queued for deletion.
+    pot_pairs = {frozenset((a, b)) for a, b, _ in checker.potential_duplicates}
+    assert frozenset((same_a, same_b)) in pot_pairs
+    assert frozenset((dup_name_orig, dup_name)) in pot_pairs
+    assert not any(v in {same_a, same_b, dup_name, dup_name_orig} for v, _, _ in checker.duplicate_videos)
 
     class DummyChecker:
         def __init__(self, config):

@@ -186,10 +186,12 @@ def format_bytes(size: int) -> str:
     if size < 1024:
         return f"{size} B"
     if size < 1024 * 1024:
-        return f"{size / 1024:.1f} KB"
+        return f"{size / 1024:.1f} KiB"
     if size < 1024 * 1024 * 1024:
-        return f"{size / (1024 * 1024):.1f} MB"
-    return f"{size / (1024 * 1024 * 1024):.2f} GB"
+        return f"{size / (1024 * 1024):.1f} MiB"
+    if size < 1024 * 1024 * 1024 * 1024:
+        return f"{size / (1024 * 1024 * 1024):.2f} GiB"
+    return f"{size / (1024 * 1024 * 1024 * 1024):.2f} TiB"
 
 
 def receipt_lines(
@@ -207,16 +209,25 @@ def receipt_lines(
     width: int,
 ) -> list[tuple[str, str, str]]:
     """Three receipt rows: (label, text, role). ``role`` colours the value, not the label."""
-    freed = format_bytes(freed_bytes)
+    _ = width
+    amount = format_bytes(freed_bytes)
     source_short = shorten_path(source)
     dest_short = shorten_path(destination)
     video_word = "video" if videos_moved == 1 else "videos"
     folder_word = "folder" if folders == 1 else "folders"
+    if mode == "quarantine":
+        after = f" (freed after {retention_days} days)" if retention_days else ""
+        if dry_run:
+            cleaned = f"{folders} {folder_word}, {amount} would be moved to quarantine{after} in {source_short}"
+        else:
+            cleaned = f"{folders} {folder_word}, {amount} moved to quarantine{after} in {source_short}"
+    elif dry_run:
+        cleaned = f"{folders} {folder_word}, {amount} would be freed in {source_short}"
+    else:
+        cleaned = f"{folders} {folder_word}, {amount} freed in {source_short}"
     if dry_run:
-        cleaned = f"{folders} {folder_word}, {freed} would be freed in {source_short}"
         kept = f"{videos_moved} {video_word} would be moved to {dest_short}"
     else:
-        cleaned = f"{folders} {folder_word}, {freed} freed in {source_short}"
         kept = f"{videos_moved} {video_word} moved to {dest_short}"
     if redownload:
         noun = "needs" if redownload == 1 else "need"

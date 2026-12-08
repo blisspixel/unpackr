@@ -16,15 +16,17 @@ import fnmatch
 import json
 import logging
 import os
+import re
 import shutil
 import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+from unpackr.utils.presentation import format_bytes
 from unpackr.utils.trash import send_to_trash
 
 DELETE_MODES = ("quarantine", "trash", "permanent")
@@ -32,6 +34,8 @@ QUARANTINE_DIR = ".unpackr-quarantine"
 RUNS_DIR = ".unpackr-runs"
 INTERNAL_PREFIX = ".unpackr-"
 RUN_ID_FORMAT = "%Y%m%d-%H%M%S"
+RUN_ID_UTC_FORMAT = "%Y%m%d-%H%M%SZ"
+_RUN_ID_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<seq>\d+)$")
 
 
 def is_internal(path: Path) -> bool:
@@ -39,8 +43,31 @@ def is_internal(path: Path) -> bool:
     return any(part.startswith(INTERNAL_PREFIX) for part in path.parts)
 
 
-def new_run_id(now: datetime | None = None) -> str:
-    return (now or datetime.now()).strftime(RUN_ID_FORMAT)
+def _run_id_exists(source_root: Path, run_id: str) -> bool:
+    runs_dir = source_root / RUNS_DIR
+    q_dir = source_root / QUARANTINE_DIR
+    return (
+        os.path.lexists(runs_dir / f"{run_id}.jsonl")
+        or os.path.lexists(runs_dir / f"{run_id}.pending")
+        or os.path.lexists(q_dir / run_id)
+    )
+
+
+def new_run_id(now: datetime | None = None, source_root: Path | None = None) -> str:
+    """Return a UTC run id (``YYYYMMDD-HHMMSSZ``), adding ``-2``, ``-3`` on collision."""
+    if now is None:
+        dt = datetime.now(UTC)
+    elif now.tzinfo is not None:
+        dt = now.astimezone(UTC)
+    else:
+        dt = now.replace(tzinfo=UTC)
+    base = dt.strftime(RUN_ID_UTC_FORMAT)
+    if source_root is None or not _run_id_exists(source_root, base):
+        return base
+    seq = 2
+    while _run_id_exists(source_root, f"{base}-{seq}"):
+        seq += 1
+    return f"{base}-{seq}"
 
 
 def _tree_size(path: Path) -> tuple[int, int]:
@@ -203,7 +230,7 @@ class Remover:
 
     mode: str = "permanent"
     source_root: Path | None = None
-    run_id: str = field(default_factory=new_run_id)
+    run_id: str = ""
     journal: RunJournal | None = None
     quarantined_files: int = 0
     quarantined_bytes: int = 0
@@ -217,6 +244,8 @@ class Remover:
             raise ValueError(f"unknown delete_mode: {self.mode}")
         if self.mode == "quarantine" and self.source_root is None:
             raise ValueError("quarantine mode needs a source root")
+        if not self.run_id:
+            self.run_id = new_run_id(source_root=self.source_root)
         if self.journal is None and self.source_root is not None:
             self.journal = RunJournal(self.source_root, self.run_id)
 
@@ -345,7 +374,6 @@ class Remover:
                 raise
             self.quarantined_files += files
             self.quarantined_bytes += size
-            self._count_removed(files, size)
             self._finish(
                 action_id,
                 {
@@ -425,17 +453,44 @@ class RunInfo:
     quarantine_bytes: int
 
 
+def _split_run_id(run_id: str) -> tuple[str, int]:
+    """Split an optional numeric collision suffix (``20261101-084000Z-2`` -> base, 2)."""
+    match = _RUN_ID_SUFFIX_RE.match(run_id)
+    if match:
+        candidate_base = match.group("base")
+        # Only strip when the prefix parses as a timestamp run id.
+        if _parse_run_id_timestamp(candidate_base) is not None:
+            return candidate_base, int(match.group("seq"))
+    return run_id, 1
+
+
+def _parse_run_id_timestamp(base: str) -> float | None:
+    """Parse UTC (``YYYYMMDD-HHMMSSZ``), offset, or legacy local run id into epoch seconds."""
+    if base.endswith("Z"):
+        try:
+            return datetime.strptime(base, RUN_ID_UTC_FORMAT).replace(tzinfo=UTC).timestamp()
+        except ValueError:
+            return None
+    for fmt in ("%Y%m%d-%H%M%S%z", RUN_ID_FORMAT):
+        try:
+            return datetime.strptime(base, fmt).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
 def _run_id_time(run_id: str, hint: Path | None = None) -> float:
-    """Chronology of a run id. Timestamp ids use their clock; anything else uses mtime."""
-    try:
-        return datetime.strptime(run_id, RUN_ID_FORMAT).timestamp()
-    except ValueError:
-        if hint is not None:
-            try:
-                return hint.stat().st_mtime
-            except OSError:
-                return 0.0
-        return 0.0
+    """Chronology of a run id. Timestamp ids use their UTC/legacy clock; others use mtime."""
+    base, _seq = _split_run_id(run_id)
+    parsed = _parse_run_id_timestamp(base)
+    if parsed is not None:
+        return parsed
+    if hint is not None:
+        try:
+            return hint.stat().st_mtime
+        except OSError:
+            return 0.0
+    return 0.0
 
 
 def list_runs(source_root: Path) -> list[RunInfo]:
@@ -454,7 +509,11 @@ def list_runs(source_root: Path) -> list[RunInfo]:
         run_id = pending.name[: -len(".pending")]
         found.setdefault(run_id, runs_dir / f"{run_id}.jsonl")
         hints.setdefault(run_id, pending)
-    ordered = sorted(found, key=lambda run_id: (_run_id_time(run_id, hints.get(run_id)), run_id), reverse=True)
+    ordered = sorted(
+        found,
+        key=lambda run_id: (_run_id_time(run_id, hints.get(run_id)), _split_run_id(run_id)[1], run_id),
+        reverse=True,
+    )
     infos: list[RunInfo] = []
     for run_id in ordered:
         counts: dict[str, int] = {}
@@ -541,14 +600,14 @@ def _prune_empty_dirs(root: Path) -> None:
 
 
 def _run_time(run_dir: Path) -> float:
+    base, _seq = _split_run_id(run_dir.name)
+    parsed = _parse_run_id_timestamp(base)
+    if parsed is not None:
+        return parsed
     try:
-        datetime.strptime(run_dir.name, RUN_ID_FORMAT)
-    except ValueError:
-        try:
-            return run_dir.stat().st_mtime
-        except OSError:
-            return time.time()
-    return _run_id_time(run_dir.name)
+        return run_dir.stat().st_mtime
+    except OSError:
+        return time.time()
 
 
 def purge_quarantine(source_root: Path, retention_days: int, now: datetime | None = None) -> tuple[int, int]:
@@ -560,7 +619,7 @@ def purge_quarantine(source_root: Path, retention_days: int, now: datetime | Non
     qroot = source_root / QUARANTINE_DIR
     if retention_days <= 0 or not qroot.is_dir() or qroot.is_symlink():
         return 0, 0
-    cutoff = ((now or datetime.now()) - timedelta(days=retention_days)).timestamp()
+    cutoff = ((now or datetime.now(UTC)) - timedelta(days=retention_days)).timestamp()
     removed = freed = 0
     for run_dir in qroot.iterdir():
         if run_dir.is_symlink() or not run_dir.is_dir():
@@ -574,7 +633,7 @@ def purge_quarantine(source_root: Path, retention_days: int, now: datetime | Non
         shutil.rmtree(run_dir)
         removed += 1
         freed += size
-        logging.info(f"Purged quarantined run {run_dir.name} ({size / (1024 * 1024):.1f}MB)")
+        logging.info(f"Purged quarantined run {run_dir.name} ({format_bytes(size)})")
     return removed, freed
 
 

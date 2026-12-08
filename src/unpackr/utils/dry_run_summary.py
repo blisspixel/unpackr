@@ -8,7 +8,7 @@ Collects planned operations and displays them in a structured, readable format.
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from unpackr.utils.presentation import removal_verb, rule
+from unpackr.utils.presentation import format_bytes, removal_verb, rule
 
 
 @dataclass
@@ -86,15 +86,8 @@ class DryRunPlan:
         self.par2_to_process.append((folder, file_count))
 
     def format_size(self, size_bytes: int) -> str:
-        """Format byte size in human-readable format."""
-        if size_bytes < 1024:
-            return f"{size_bytes} B"
-        elif size_bytes < 1024 * 1024:
-            return f"{size_bytes / 1024:.1f} KB"
-        elif size_bytes < 1024 * 1024 * 1024:
-            return f"{size_bytes / (1024 * 1024):.1f} MB"
-        else:
-            return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
+        """Format byte size in binary IEC units (B, KiB, MiB, GiB, TiB)."""
+        return format_bytes(size_bytes)
 
     def print_summary(self, delete_mode: str = "quarantine") -> None:
         """Print formatted dry-run summary. The removal verb follows delete_mode."""

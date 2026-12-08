@@ -8,9 +8,11 @@ on PATH for full health validation.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import threading
 from collections.abc import Callable
@@ -21,6 +23,8 @@ from colorama import Fore, Style, init
 
 from unpackr.bundled import config_file
 from unpackr.core import Config
+from unpackr.core.junk_rules import decide_release_samples, looks_like_sample
+from unpackr.core.remover import DELETE_MODES, Remover, is_internal
 from unpackr.core.video_processor import VideoProcessor, VideoVerdict
 from unpackr.utils.cli_runtime import existing_file_path
 from unpackr.utils.filesystem_policy import is_linklike
@@ -30,7 +34,7 @@ from unpackr.utils.platform_support import (
     resolve_first_available_tool,
     tool_missing_hint,
 )
-from unpackr.utils.presentation import argument_parser_kwargs
+from unpackr.utils.presentation import argument_parser_kwargs, format_bytes, removal_past, removal_verb
 from unpackr.utils.safety import SubprocessSafety
 from unpackr.version import __version__
 
@@ -46,6 +50,52 @@ class VHealthCounts(TypedDict):
     low_quality: int
     duplicates: int
     potential_duplicates: int
+    held: NotRequired[int]
+    deleted: NotRequired[int]
+
+
+_COPY_MARKER_SUFFIXES = (" copy", " duplicate", "(1)", "(2)", "(3)", " - copy", "-copy")
+_COPY_MARKER_PATTERNS = (
+    r"\(\s*copy\s*\)",
+    r"\(\s*duplicate\s*\)",
+    r"\(\s*\d+\s*\)",
+    r"\s*-\s*copy\b",
+    r"\s+copy\b",
+    r"\s*-\s*duplicate\b",
+    r"\s+duplicate\b",
+)
+_COPY_MARKER_RE = re.compile("|".join(_COPY_MARKER_PATTERNS), re.IGNORECASE)
+
+
+def _has_copy_marker(path: Path) -> bool:
+    stem_low = path.stem.lower()
+    if any(stem_low.endswith(suffix) for suffix in _COPY_MARKER_SUFFIXES):
+        return True
+    return _COPY_MARKER_RE.search(path.stem) is not None
+
+
+def _fast_sample_hash(path: Path, size: int) -> str:
+    """Hash up to 64 KiB from start, middle, and end to reject non-identical files quickly."""
+    block = 64 * 1024
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        digest.update(fh.read(block))
+        if size > block * 2:
+            fh.seek(size // 2)
+            digest.update(fh.read(block))
+        if size > block:
+            fh.seek(max(0, size - block))
+            digest.update(fh.read(block))
+    return digest.hexdigest()
+
+
+def _full_file_hash(path: Path) -> str:
+    """Compute a full-file SHA-256 digest for byte-exact duplicate verification."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class VHealthSummary(TypedDict):
@@ -81,15 +131,98 @@ class VideoHealthChecker:
         # Results tracking
         self.healthy_videos: list[Path] = []
         self.corrupt_videos: list[Path] = []
+        self.held_videos: list[Path] = []
         self.sample_videos: list[Path] = []
         # Resolution is None when only the bitrate marked the video as low quality.
         self.low_res_videos: list[tuple[Path, Resolution | None]] = []
         self.duplicate_videos: list[tuple[Path, Path, str]] = []  # (video, duplicate_of, reason)
         self.potential_duplicates: list[tuple[Path, Path, float]] = []  # (video1, video2, similarity_score)
+        self.deleted_videos: list[Path] = []
+        self.remover: Remover | None = None
         self._active_root: Path | None = None
         # Answer for prompts: True (--yes), False (--no) or None (ask when a terminal is attached).
         self.assume: bool | None = None
         self.skip_samples = False
+
+    def _delete_mode(self) -> str:
+        mode = getattr(self.config, "delete_mode", None)
+        if not isinstance(mode, str):
+            getter = getattr(self.config, "get", None)
+            mode = getter("delete_mode", "quarantine") if callable(getter) else "quarantine"
+        return mode if isinstance(mode, str) and mode in DELETE_MODES else "quarantine"
+
+    def _get_remover(self, videos: list[Path]) -> Remover:
+        if self.remover is not None:
+            return self.remover
+        mode = self._delete_mode()
+        root = self._active_root
+        if root is None and videos:
+            root = videos[0].parent.resolve(strict=False)
+        if mode == "quarantine" and root is None:
+            mode = "permanent"
+        self.remover = Remover(mode=mode, source_root=root)
+        return self.remover
+
+    def _reason_for_video(self, video: Path) -> str:
+        if video in self.corrupt_videos:
+            return "vhealth_corrupt"
+        if video in self.sample_videos:
+            return "vhealth_sample"
+        if any(v == video for v, _, _ in self.duplicate_videos):
+            return "vhealth_duplicate"
+        if any(v == video for v, _ in self.low_res_videos):
+            return "vhealth_low_quality"
+        return "vhealth_delete"
+
+    def _detect_library_samples(self, video_files: list[Path]) -> list[Path]:
+        """Classify samples using the same evidence as unpackr (never size alone).
+
+        Groups videos by parent directory so relative-length and release rules apply
+        per folder, and flags previews shorter than ``min_video_duration_seconds``.
+        """
+        by_parent: dict[Path, list[Path]] = {}
+        sizes: dict[Path, int] = {}
+        for video in video_files:
+            try:
+                sizes[video] = video.stat().st_size
+            except OSError as e:
+                logging.warning(f"Skipping inaccessible file during pre-scan: {video} ({e})")
+                continue
+            by_parent.setdefault(video.parent, []).append(video)
+
+        found_samples: list[Path] = []
+        classify_preview = getattr(self.video_processor, "classify_preview", None)
+        for group in by_parent.values():
+            durations: dict[Path, float | None] = {}
+            for video in group:
+                durations[video] = self._get_duration(video)
+            decided = decide_release_samples(group, durations, sizes, self.config)
+            for video in group:
+                if video in decided:
+                    found_samples.append(video)
+                    continue
+                if callable(classify_preview) and classify_preview(durations.get(video)) is not None:
+                    found_samples.append(video)
+        return found_samples
+
+    def _is_single_library_sample(self, video_file: Path) -> bool:
+        """Check whether a single library video has sample evidence (never size alone)."""
+        reason = looks_like_sample(video_file, self.config)
+        duration = self._get_duration(video_file)
+        classify_preview = getattr(self.video_processor, "classify_preview", None)
+        if callable(classify_preview) and classify_preview(duration) is not None:
+            return True
+        if not reason:
+            return False
+        raw_cap = self.config.get("max_sample_duration_seconds", 300)
+        cap = float(raw_cap) if isinstance(raw_cap, (int, float)) else 300.0
+        if duration is not None:
+            return duration <= cap
+        try:
+            size_mb = video_file.stat().st_size / (1024 * 1024)
+        except OSError:
+            return False
+        return size_mb < self.sample_threshold_mb
 
     def _confirm(self, question: str) -> bool:
         """Ask a yes/no question; without a terminal (or at end of input) the answer is No."""
@@ -125,6 +258,7 @@ class VideoHealthChecker:
         """
         if path.is_file():
             self._active_root = path.parent.resolve(strict=False)
+            self.skip_samples = skip_samples
             if self._is_unsafe_path(path, self._active_root):
                 print(f"{Fore.RED}Refusing to process symlinked or out-of-root file: {path}{Style.RESET_ALL}")
                 return
@@ -136,342 +270,333 @@ class VideoHealthChecker:
             print(f"{Style.DIM}Found {len(video_files)} videos{Style.RESET_ALL}")
 
             self.skip_samples = skip_samples
-            # Quick pre-scan for samples and low-res if not skipping
-            # Default behavior: auto-delete bad files (can be overridden with delete_bad=False)
             delete_bad_now = delete_bad
             auto_clean = delete_bad  # Auto-delete only when explicitly enabled
 
             if not skip_samples or min_resolution:
-                # Count small files and samples separately
-                small_files: list[Path] = []
-                sample_name_files: list[Path] = []
-
-                for video in video_files:
-                    try:
-                        size_mb = video.stat().st_size / (1024 * 1024)
-                    except OSError as e:
-                        logging.warning(f"Skipping inaccessible file during pre-scan: {video} ({e})")
-                        continue
-                    if size_mb < self.sample_threshold_mb:  # Small file
-                        small_files.append(video)
-                        if "sample" in video.name.lower():  # Also has "sample" in name
-                            sample_name_files.append(video)
+                detected_samples: list[Path] = []
+                if not skip_samples:
+                    detected_samples = self._detect_library_samples(video_files)
 
                 # Check resolution if specified
                 if min_resolution:
-                    non_small = [v for v in video_files if v not in small_files]
-                    if non_small:
-                        print(f"{Style.DIM}Checking resolution ({len(non_small)} files)...{Style.RESET_ALL}\n")
-                        for i, video in enumerate(non_small, 1):
+                    non_sample = [v for v in video_files if v not in detected_samples]
+                    if non_sample:
+                        print(f"{Style.DIM}Checking resolution ({len(non_sample)} files)...{Style.RESET_ALL}\n")
+                        for i, video in enumerate(non_sample, 1):
                             filename = video.name[:70] + "..." if len(video.name) > 70 else video.name
                             print(
-                                f"\r  {Style.DIM}[{i}/{len(non_small)}]{Style.RESET_ALL} {filename}", end="", flush=True
+                                f"\r  {Style.DIM}[{i}/{len(non_sample)}]{Style.RESET_ALL} {filename}",
+                                end="",
+                                flush=True,
                             )
                             resolution = self._get_resolution(video)
                             if resolution and not self._meets_min_resolution(resolution, min_resolution):
                                 res_str = f"{resolution[0]}x{resolution[1]}"
                                 print(
-                                    f"\r  {Style.DIM}[{i}/{len(non_small)}]{Style.RESET_ALL} {filename[:50]}... {Fore.YELLOW}{res_str}{Style.RESET_ALL}"
+                                    f"\r  {Style.DIM}[{i}/{len(non_sample)}]{Style.RESET_ALL} "
+                                    f"{filename[:50]}... {Fore.YELLOW}{res_str}{Style.RESET_ALL}"
                                 )
                                 self.low_res_videos.append((video, resolution))
                             else:
-                                # Clear line for good files
                                 print(f"\r{' ' * 120}\r", end="", flush=True)
-                        print(f"\r{' ' * 120}\r", end="", flush=True)  # Clear final line
+                        print(f"\r{' ' * 120}\r", end="", flush=True)
 
                 # Store results
-                self.sample_videos = small_files
+                self.sample_videos = detected_samples
 
                 # Show what we found
                 total_bad = len(self.sample_videos) + len(self.low_res_videos)
                 if total_bad > 0:
                     remaining_count = len(video_files) - total_bad
                     print(f"\n{Fore.YELLOW}Pre-scan results:{Style.RESET_ALL}")
-                    if small_files:
-                        print(
-                            f"  {len(small_files)} small {Style.DIM}(<{self.sample_threshold_mb}MB){Style.RESET_ALL}",
-                            end="",
-                        )
-                        if sample_name_files:
-                            print(f" {Style.DIM}({len(sample_name_files)} samples){Style.RESET_ALL}")
-                        else:
-                            print()
+                    if self.sample_videos:
+                        print(f"  {len(self.sample_videos)} samples")
                     if self.low_res_videos:
                         print(
                             f"  {len(self.low_res_videos)} low-res {Style.DIM}(below {min_resolution}){Style.RESET_ALL}"
                         )
                     print(f"  {remaining_count} {Style.DIM}remaining{Style.RESET_ALL}\n")
 
-                    # Auto-delete if --clean flag, otherwise ask
+                    verb = removal_verb(self._delete_mode())
                     if auto_clean:
                         delete_bad_now = True
-                        print(f"{Style.DIM}Deleting and continuing health check...{Style.RESET_ALL}\n")
-                    elif self._confirm("Delete these and continue health check?"):
+                        print(f"{Style.DIM}Removing samples/low-res and continuing health check...{Style.RESET_ALL}\n")
+                    elif self._confirm(f"{verb} these and continue health check?"):
                         delete_bad_now = True
                     else:
                         print(f"{Style.DIM}Keeping all files, checking everything...{Style.RESET_ALL}\n")
 
-            # Delete bad files now if requested
+            # Remove pre-scan bad files now if requested
             if delete_bad_now:
-                bad_files = self.sample_videos + [v for v, _ in self.low_res_videos]
+                bad_files = [
+                    v
+                    for v in self.sample_videos + [vv for vv, _ in self.low_res_videos]
+                    if v.exists() and v not in self.deleted_videos
+                ]
                 if bad_files:
                     self._delete_videos(bad_files)
-                    # Clear lists so print_summary doesn't try to delete again
-                    self.sample_videos = []
-                    self.low_res_videos = []
                     print()
 
-            # Check for duplicates BEFORE health check (no point checking same file twice)
+            # Step 1: Health checks FIRST so a healthy file is never deleted as a duplicate of a broken one.
             if not skip_health:
+                pre_excluded: set[Path] = (
+                    set(self.sample_videos) | {vv for vv, _ in self.low_res_videos} if delete_bad_now else set()
+                )
+                videos_to_check = [
+                    v for v in video_files if v.exists() and v not in pre_excluded and v not in self.deleted_videos
+                ]
+
+                if videos_to_check:
+                    print(f"\n{Style.DIM}Health check ({len(videos_to_check)} files)...{Style.RESET_ALL}\n")
+
+                    problems: list[tuple[Path, str]] = []
+                    healthy_count = 0
+                    bad_count = 0
+                    checked_count = 0
+
+                    import time
+
+                    start_time = time.time()
+                    spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+                    total_checks = len(videos_to_check)
+
+                    def _make_spinner(
+                        stop_event: threading.Event,
+                        eta_label: str,
+                        current_file: str,
+                        progress_index: int,
+                    ) -> Callable[[], None]:
+                        spinner_state = [0]
+
+                        def animate_spinner(
+                            stop_event: threading.Event = stop_event,
+                            counters: Callable[[], tuple[int, int]] = lambda: (healthy_count, bad_count),
+                            spinner_state: list[int] = spinner_state,
+                            eta_label: str = eta_label,
+                            current_file: str = current_file,
+                            progress_index: int = progress_index,
+                        ) -> None:
+                            """Update spinner while video check runs."""
+                            while not stop_event.is_set():
+                                healthy, bad = counters()
+                                counts = f"{Fore.GREEN}{healthy} ok{Style.RESET_ALL}"
+                                if bad > 0:
+                                    counts += f"  {Fore.RED}{bad} bad{Style.RESET_ALL}"
+
+                                spinner = spinner_frames[spinner_state[0] % len(spinner_frames)]
+                                status_line = (
+                                    f"  {counts}  {Style.DIM}[{progress_index}/{total_checks}]{Style.RESET_ALL}"
+                                )
+                                if eta_label:
+                                    status_line += f"  {eta_label}"
+                                status_line += f"  {Fore.CYAN}{spinner}{Style.RESET_ALL} {current_file[:45]}"
+
+                                print(f"\r{' ' * 120}\r{status_line}", end="", flush=True)
+                                spinner_state[0] += 1
+                                time.sleep(0.1)
+
+                        return animate_spinner
+
+                    for i, video in enumerate(videos_to_check, 1):
+                        filename = video.name[:60] + "..." if len(video.name) > 60 else video.name
+
+                        if not video.exists():
+                            continue
+
+                        # Calculate ETA after 5 finished files: elapsed / finished * remaining (including current).
+                        eta_str = ""
+                        if checked_count >= 5:
+                            elapsed = time.time() - start_time
+                            avg_time_per_file = elapsed / checked_count
+                            eta_remaining_files = total_checks - i + 1
+                            eta_seconds = avg_time_per_file * eta_remaining_files
+
+                            if eta_seconds >= 3600:
+                                eta_str = f"{Style.DIM}~{eta_seconds / 3600:.1f}h{Style.RESET_ALL}"
+                            elif eta_seconds >= 60:
+                                eta_str = f"{Style.DIM}~{eta_seconds / 60:.0f}m{Style.RESET_ALL}"
+                            else:
+                                eta_str = f"{Style.DIM}~{eta_seconds:.0f}s{Style.RESET_ALL}"
+
+                        stop_spinner = threading.Event()
+                        spinner_target = _make_spinner(stop_spinner, eta_str, filename, i)
+
+                        animate = sys.stdout.isatty()
+                        spinner_thread = threading.Thread(target=spinner_target, daemon=True)
+                        if animate:
+                            spinner_thread.start()
+
+                        result = self._check_video_silent(video)
+                        checked_count += 1
+
+                        stop_spinner.set()
+                        if animate:
+                            spinner_thread.join(timeout=0.2)
+                        else:
+                            print(f"  [{i}/{len(videos_to_check)}] {video.name}: {result}")
+
+                        if result == "healthy":
+                            healthy_count += 1
+                        elif video in self.held_videos:
+                            # Timed-out checks are held, never deleted as corrupt.
+                            continue
+                        else:
+                            bad_count += 1
+                            problems.append((video, result))
+
+                    print(f"\r{' ' * 120}\r", end="", flush=True)
+                    print(f"{Fore.GREEN}{healthy_count} healthy{Style.RESET_ALL}", end="")
+                    if bad_count > 0:
+                        print(
+                            f"  |  {Fore.RED}{bad_count} with problems{Style.RESET_ALL} {Style.DIM}(details below){Style.RESET_ALL}\n"
+                        )
+                    else:
+                        print("\n")
+
+                    if delete_bad_now and problems:
+                        bad_to_remove = [v for v, _ in problems if v.exists() and v not in self.deleted_videos]
+                        if bad_to_remove:
+                            self._delete_videos(bad_to_remove)
+                            print()
+
+                # Step 2: Duplicate detection AFTER health checks so corrupt files are excluded.
                 remaining_files = [
                     v
                     for v in video_files
-                    if not (
-                        delete_bad_now and (v in self.sample_videos or any(vv == v for vv, _ in self.low_res_videos))
-                    )
+                    if v.exists()
+                    and v not in self.deleted_videos
+                    and v not in self.corrupt_videos
+                    and v not in self.sample_videos
+                    and v not in self.held_videos
                 ]
                 print(f"\n{Style.DIM}Checking for duplicates...{Style.RESET_ALL}")
                 self._detect_duplicates(remaining_files)
 
-                # Delete duplicates if requested
-                if delete_bad_now and self.duplicate_videos:
-                    dupes_to_delete = [v for v, _, _ in self.duplicate_videos]
-                    if dupes_to_delete:
-                        print(f"{Fore.YELLOW}Found {len(dupes_to_delete)} duplicates{Style.RESET_ALL}")
+                if self.duplicate_videos:
+                    dupes_to_delete = [
+                        v for v, _, _ in self.duplicate_videos if v.exists() and v not in self.deleted_videos
+                    ]
+                    if delete_bad_now and dupes_to_delete:
+                        print(f"{Fore.YELLOW}Found {len(dupes_to_delete)} exact duplicate(s){Style.RESET_ALL}")
                         self._delete_videos(dupes_to_delete)
-                        # Clear list so print_summary doesn't try to delete again
-                        self.duplicate_videos = []
-                else:
-                    print(f"{Fore.GREEN}No duplicates found{Style.RESET_ALL}")
-
-            # Now do health checks on remaining videos (if not skipping)
-            if not skip_health:
-                videos_to_check = [
-                    v
-                    for v in video_files
-                    if v.exists()
-                    and not (
-                        delete_bad_now and (v in self.sample_videos or any(vv == v for vv, _ in self.low_res_videos))
-                    )
-                    and v not in [vv for vv, _, _ in self.duplicate_videos]
-                ]
-
-                if not videos_to_check:
-                    return
-
-                print(f"\n{Style.DIM}Health check ({len(videos_to_check)} files)...{Style.RESET_ALL}\n")
-
-                # Track problems for display
-                problems: list[tuple[Path, str]] = []
-                healthy_count = 0
-                bad_count = 0
-
-                # Track timing for ETA
-                import time
-
-                start_time = time.time()
-
-                # Modern spinner frames
-                spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-
-                for i, video in enumerate(videos_to_check, 1):
-                    filename = video.name[:60] + "..." if len(video.name) > 60 else video.name
-
-                    # Skip if file no longer exists
-                    if not video.exists():
-                        continue
-
-                    # Calculate ETA (after first 5 files to get stable average)
-                    eta_str = ""
-                    if i > 5:
-                        elapsed = time.time() - start_time
-                        avg_time_per_file = elapsed / i
-                        eta_remaining_files = len(videos_to_check) - i
-                        eta_seconds = avg_time_per_file * eta_remaining_files
-
-                        if eta_seconds >= 3600:
-                            eta_str = f"{Style.DIM}~{eta_seconds / 3600:.1f}h{Style.RESET_ALL}"
-                        elif eta_seconds >= 60:
-                            eta_str = f"{Style.DIM}~{eta_seconds / 60:.0f}m{Style.RESET_ALL}"
-                        else:
-                            eta_str = f"{Style.DIM}~{eta_seconds:.0f}s{Style.RESET_ALL}"
-
-                    # Check the video with animated spinner
-                    stop_spinner = threading.Event()
-                    spinner_idx = [0]  # Use list to allow modification in thread
-
-                    def animate_spinner(
-                        stop_event: threading.Event = stop_spinner,
-                        counters: Callable[[], tuple[int, int]] = lambda: (healthy_count, bad_count),
-                        spinner_state: list[int] = spinner_idx,
-                        eta_label: str = eta_str,
-                        current_file: str = filename,
-                        progress_index: int = i,
-                    ) -> None:
-                        """Update spinner while video check runs."""
-                        while not stop_event.is_set():
-                            healthy, bad = counters()
-                            counts = f"{Fore.GREEN}{healthy} ok{Style.RESET_ALL}"
-                            if bad > 0:
-                                counts += f"  {Fore.RED}{bad} bad{Style.RESET_ALL}"
-
-                            spinner = spinner_frames[spinner_state[0] % len(spinner_frames)]
-                            status_line = (
-                                f"  {counts}  {Style.DIM}[{progress_index}/{len(videos_to_check)}]{Style.RESET_ALL}"
-                            )
-                            if eta_label:
-                                status_line += f"  {eta_label}"
-                            status_line += f"  {Fore.CYAN}{spinner}{Style.RESET_ALL} {current_file[:45]}"
-
-                            # Clear line first, then print status
-                            print(f"\r{' ' * 120}\r{status_line}", end="", flush=True)
-                            spinner_state[0] += 1
-                            time.sleep(0.1)  # Update 10 times per second
-
-                    # Animate only on a terminal; piped output gets one line per file
-                    animate = sys.stdout.isatty()
-                    spinner_thread = threading.Thread(target=animate_spinner, daemon=True)
-                    if animate:
-                        spinner_thread.start()
-
-                    # Check the video
-                    result = self._check_video_silent(video)
-
-                    # Stop spinner
-                    stop_spinner.set()
-                    if animate:
-                        spinner_thread.join(timeout=0.2)
                     else:
-                        print(f"  [{i}/{len(videos_to_check)}] {video.name}: {result}")
-
-                    # Update counts after check
-                    if result == "healthy":
-                        healthy_count += 1
-                    else:
-                        # Problem found - just count it, show at end
-                        bad_count += 1
-                        problems.append((video, result))
-
-                # Clear line and show final summary
-                print(f"\r{' ' * 120}\r", end="", flush=True)
-                print(f"{Fore.GREEN}{healthy_count} healthy{Style.RESET_ALL}", end="")
-                if bad_count > 0:
-                    print(
-                        f"  |  {Fore.RED}{bad_count} with problems{Style.RESET_ALL} {Style.DIM}(details below){Style.RESET_ALL}\n"
-                    )
+                        print(f"{Fore.YELLOW}Found {len(self.duplicate_videos)} exact duplicate(s){Style.RESET_ALL}")
                 else:
-                    print("\n")
-
-                # Delete corrupt files if requested
-                if delete_bad_now and problems:
-                    corrupt_files = [v for v, _ in problems]
-                    self._delete_videos(corrupt_files)
-                    # Clear list so print_summary doesn't try to delete again
-                    self.corrupt_videos = []
-                    print()
+                    print(f"{Fore.GREEN}No exact duplicates found{Style.RESET_ALL}")
         else:
             print(f"{Fore.RED}Path not found: {path}{Style.RESET_ALL}")
 
     def _detect_duplicates(self, video_files: list[Path]) -> None:
         """
-        Detect duplicate videos using multiple strategies (rock solid):
-        1. Exact size + partial hash match (fast, high confidence)
-        2. Similar size + duration + hash (thorough, catches re-encodes)
-        3. Filename patterns (copy, duplicate, etc.)
-        4. Similar names + similar size (potential duplicates)
+        Detect duplicate videos safely:
+        1. Exact byte-for-byte content equality (same size + full SHA-256) -> ``duplicate_videos`` (eligible for removal).
+        2. Similar size + same duration + matching head bytes -> ``potential_duplicates`` (report only, never deleted).
+        3. Filename copy/duplicate patterns -> ``potential_duplicates`` (report only, never deleted).
 
-        When duplicates found, keeps files starting with 'fav' prefix.
+        Among byte-identical files, prefers healthy copies, then ``fav`` prefix,
+        then names without a copy marker (keeping originals over ``(1)`` / ``copy``).
         """
-        import hashlib
+        corrupt_set = set(self.corrupt_videos)
+        healthy_set = set(self.healthy_videos)
+        sample_set = set(self.sample_videos)
 
         def is_favorite(path: Path) -> bool:
-            """Check if file is marked as favorite (starts with 'fav')."""
             return path.name.lower().startswith("fav")
 
-        def pick_keeper(file1: Path, file2: Path) -> tuple[Path, Path]:
-            """Pick which file to keep. Returns (duplicate, keeper)."""
-            # Prefer files starting with 'fav'
-            fav1 = is_favorite(file1)
-            fav2 = is_favorite(file2)
+        def keeper_rank(path: Path) -> tuple[int, int, int, int, str]:
+            """Higher tuple is preferred as keeper between two byte-identical files."""
+            is_healthy = 1 if (path in healthy_set or path not in corrupt_set) else 0
+            fav = 1 if is_favorite(path) else 0
+            clean_name = 0 if _has_copy_marker(path) else 1
+            return (is_healthy, fav, clean_name, -len(path.name), path.name.lower())
 
-            if fav1 and not fav2:
-                return (file2, file1)  # Keep file1 (fav)
-            elif fav2 and not fav1:
-                return (file1, file2)  # Keep file2 (fav)
-            else:
-                # Neither or both are fav - keep first one found
-                return (file2, file1)
+        def pick_keeper(existing_keeper: Path, candidate: Path) -> tuple[Path, Path]:
+            """Return (duplicate_to_remove, keeper_to_retain)."""
+            # Prefer healthy, fav, clean (non-copy) name, then shorter/earlier name.
+            rank_existing = keeper_rank(existing_keeper)
+            rank_candidate = keeper_rank(candidate)
+            if rank_candidate[:4] > rank_existing[:4]:
+                return (existing_keeper, candidate)
+            return (candidate, existing_keeper)
 
-        # Filter to only existing, healthy videos
-        valid_videos = [
-            v for v in video_files if v.exists() and v not in self.corrupt_videos and v not in self.sample_videos
-        ]
+        # Filter to existing, non-corrupt, non-sample videos
+        valid_videos = [v for v in video_files if v.exists() and v not in corrupt_set and v not in sample_set]
 
-        # Strategy 1: Group by exact size, then hash to confirm (FAST)
+        # Strategy 1 (ONLY deletion-eligible strategy): exact size + full SHA-256 match.
         size_groups: dict[int, list[Path]] = {}
         for video in valid_videos:
             try:
                 size = video.stat().st_size
-                if size not in size_groups:
-                    size_groups[size] = []
-                size_groups[size].append(video)
+                if size <= 0:
+                    continue
+                size_groups.setdefault(size, []).append(video)
             except OSError:
                 continue
 
-        # Check size groups for duplicates using hash
-        for _size, videos in size_groups.items():
-            if len(videos) > 1:
-                # Multiple files with same size - hash first 1MB to confirm
-                hashes: dict[str, Path] = {}
-                for video in videos:
+        confirmed_dupes: set[Path] = set()
+        for size, videos in size_groups.items():
+            if len(videos) < 2:
+                continue
+            sample_buckets: dict[str, list[Path]] = {}
+            for video in videos:
+                try:
+                    sample_buckets.setdefault(_fast_sample_hash(video, size), []).append(video)
+                except OSError:
+                    continue
+            for bucket in sample_buckets.values():
+                if len(bucket) < 2:
+                    continue
+                full_hashes: dict[str, Path] = {}
+                for video in bucket:
                     try:
-                        with open(video, "rb") as f:
-                            # Hash first 1MB (fast, usually enough)
-                            chunk = f.read(1024 * 1024)
-                            file_hash = hashlib.md5(chunk, usedforsecurity=False).hexdigest()
-
-                            if file_hash in hashes:
-                                # Confirmed duplicate (size + hash match)
-                                dupe, keeper = pick_keeper(video, hashes[file_hash])
-                                hashes[file_hash] = keeper  # Update to keep the preferred one
-                                self.duplicate_videos.append((dupe, keeper, "Exact match (size + hash)"))
-                            else:
-                                hashes[file_hash] = video
+                        full_digest = _full_file_hash(video)
                     except OSError:
                         continue
+                    if full_digest in full_hashes:
+                        dupe, keeper = pick_keeper(full_hashes[full_digest], video)
+                        full_hashes[full_digest] = keeper
+                        confirmed_dupes.add(dupe)
+                        self.duplicate_videos.append((dupe, keeper, "Exact match (size + full SHA-256)"))
+                    else:
+                        full_hashes[full_digest] = video
 
-        # Strategy 2: Duration + size similarity (catches re-encodes with different sizes)
-        # Only check videos in similar size ranges to optimize performance
+        # Track unordered pairs already recorded as potential duplicates
+        potential_pairs: set[frozenset[Path]] = {frozenset((a, b)) for a, b, _ in self.potential_duplicates}
+
+        def record_potential(a: Path, b: Path, score: float) -> None:
+            pair = frozenset((a, b))
+            if a == b or pair in potential_pairs:
+                return
+            potential_pairs.add(pair)
+            self.potential_duplicates.append((a, b, score))
+
+        # Strategy 2 (report-only): similar size + same duration + matching first 1 MiB.
         print(f"{Style.DIM}Checking durations for similar-sized videos...{Style.RESET_ALL}", flush=True)
-
-        # Group videos by size buckets (within 10% of each other)
         size_buckets: dict[int, list[Path]] = {}
         for video in valid_videos:
-            if video in [v for v, _, _ in self.duplicate_videos]:
-                continue  # Skip already confirmed duplicates
-
+            if video in confirmed_dupes:
+                continue
             try:
                 size = video.stat().st_size
-                # Find bucket (10% tolerance)
+                if size <= 0:
+                    continue
                 bucket_found = False
                 for bucket_size in list(size_buckets.keys()):
                     if abs(size - bucket_size) / max(size, bucket_size) <= 0.10:
                         size_buckets[bucket_size].append(video)
                         bucket_found = True
                         break
-
                 if not bucket_found:
                     size_buckets[size] = [video]
             except OSError:
                 continue
 
-        # Only check duration for buckets with multiple videos
         duration_candidates: list[Path] = []
         for bucket_videos in size_buckets.values():
             if len(bucket_videos) > 1:
                 duration_candidates.extend(bucket_videos)
 
-        # Fetch durations for candidates
         duration_map: dict[Path, float] = {}
         total_to_check = len(duration_candidates)
         if total_to_check > 0:
@@ -482,96 +607,54 @@ class VideoHealthChecker:
                     duration_map[video] = duration
             print(f"\r{' ' * 20}\r", end="", flush=True)
 
-        # Check for videos with same duration (within 1 second) and similar size
         duration_groups: dict[int, list[Path]] = {}
         for video, duration in duration_map.items():
-            duration_key = round(duration)  # Round to nearest second
-            if duration_key not in duration_groups:
-                duration_groups[duration_key] = []
-            duration_groups[duration_key].append(video)
+            duration_groups.setdefault(round(duration), []).append(video)
 
-        # For each duration group, check size and hash
         for _duration, videos in duration_groups.items():
-            if len(videos) > 1:
-                # Hash and compare
-                duration_hashes: dict[str, Path] = {}
-                for video in videos:
-                    try:
-                        with open(video, "rb") as f:
-                            chunk = f.read(1024 * 1024)
-                            file_hash = hashlib.md5(chunk, usedforsecurity=False).hexdigest()
+            if len(videos) < 2:
+                continue
+            duration_hashes: dict[str, Path] = {}
+            for video in videos:
+                try:
+                    with open(video, "rb") as f:
+                        chunk = f.read(1024 * 1024)
+                    head_hash = hashlib.sha256(chunk).hexdigest()
+                    if head_hash in duration_hashes:
+                        record_potential(duration_hashes[head_hash], video, 0.90)
+                    else:
+                        duration_hashes[head_hash] = video
+                except OSError:
+                    continue
 
-                            if file_hash in duration_hashes:
-                                # Different sizes but same duration + hash = likely re-encode or duplicate
-                                dupe, keeper = pick_keeper(video, duration_hashes[file_hash])
-                                duration_hashes[file_hash] = keeper
-                                self.duplicate_videos.append((dupe, keeper, "Same duration + hash"))
-                            else:
-                                duration_hashes[file_hash] = video
-                    except OSError:
-                        continue
-
-        # Strategy 3: Filename patterns indicating copies
-        # Only flag as duplicate if pattern is at END of filename (before extension)
-        # This avoids false positives like "weekend 1", "weekend 2" which are series, not dupes
-        copy_patterns = [" copy", " duplicate", "(1)", "(2)", "(3)", " - copy", "-copy"]
+        # Strategy 3 & 4 (report-only): filename copy/duplicate markers -> potential_duplicates only.
         for video in valid_videos:
-            name_stem = video.stem  # Filename without extension
+            if video in confirmed_dupes:
+                continue
+            name_stem = video.stem
             name_lower = name_stem.lower()
-
-            # Check if pattern is at the very end of the filename
-            matched_pattern = None
-            for pattern in copy_patterns:
-                if name_lower.endswith(pattern):
-                    matched_pattern = pattern
-                    break
-
+            matched_pattern = next((p for p in _COPY_MARKER_SUFFIXES if name_lower.endswith(p)), None)
             if matched_pattern:
-                # Remove the pattern to find original name
                 original_stem = name_stem[: len(name_stem) - len(matched_pattern)].strip()
-                original_name = original_stem + video.suffix
-
-                # Look for original file
-                potential_original = video.parent / original_name
+                potential_original = video.parent / (original_stem + video.suffix)
                 if potential_original.exists() and potential_original != video:
-                    dupe, keeper = pick_keeper(video, potential_original)
-                    self.duplicate_videos.append((dupe, keeper, f"Filename pattern ('{matched_pattern.strip()}')"))
+                    record_potential(potential_original, video, 0.80)
+                    continue
 
-        # Deduplicate the confirmed duplicates list (a file might be caught by multiple strategies)
-        seen_dupes: set[tuple[str, str]] = set()
+            if _COPY_MARKER_RE.search(name_stem):
+                cleaned_stem = re.sub(r"\s{2,}", " ", _COPY_MARKER_RE.sub("", name_stem)).strip()
+                original_path = video.parent / (cleaned_stem + video.suffix)
+                if original_path.exists() and original_path != video:
+                    record_potential(original_path, video, 0.75)
+
+        # Deduplicate confirmed exact duplicates by path
+        seen_dupes: set[Path] = set()
         unique_duplicates: list[tuple[Path, Path, str]] = []
-        for video, original, reason in self.duplicate_videos:
-            key = (str(video), str(original))
-            if key not in seen_dupes:
-                seen_dupes.add(key)
-                unique_duplicates.append((video, original, reason))
+        for dupe, keeper, reason in self.duplicate_videos:
+            if dupe not in seen_dupes and dupe != keeper:
+                seen_dupes.add(dupe)
+                unique_duplicates.append((dupe, keeper, reason))
         self.duplicate_videos = unique_duplicates
-
-        # Strategy 4: Only flag files with "copy" or "duplicate" in filename
-        # This is much more conservative - only obvious duplicates
-        duplicate_patterns = ["(copy)", "- copy", " copy", "(duplicate)", " duplicate", "- duplicate"]
-
-        for video in valid_videos:
-            if video in [v for v, _, _ in self.duplicate_videos]:
-                continue  # Skip confirmed duplicates
-
-            filename_lower = video.name.lower()
-
-            # Check if filename contains duplicate markers
-            for pattern in duplicate_patterns:
-                if pattern in filename_lower:
-                    # Find the original (file without the duplicate marker)
-                    # Try to find a matching file without the pattern
-                    original_name = video.name
-                    for p in duplicate_patterns:
-                        original_name = original_name.replace(p, "").replace("  ", " ")
-
-                    original_path = video.parent / original_name
-
-                    if original_path.exists() and original_path != video:
-                        dupe, keeper = pick_keeper(video, original_path)
-                        self.duplicate_videos.append((dupe, keeper, "Duplicate filename pattern"))
-                    break
 
     def _iter_directory_entries(self, directory: Path) -> list[Path]:
         """Return directory entries or raise OSError for unreadable directories."""
@@ -621,6 +704,8 @@ class VideoHealthChecker:
                 return
 
             for entry in entries:
+                if is_internal(Path(entry.name)):
+                    continue
                 if self._is_unsafe_path(entry, root):
                     logging.warning(f"Skipping symlinked, junctioned, or out-of-root path in vhealth scan: {entry}")
                     continue
@@ -678,12 +763,12 @@ class VideoHealthChecker:
         Returns:
             'healthy', 'sample', 'corrupt', 'low_quality:<reason>' status string
         """
-        # Check if it's a sample file (the pre-scan may already have listed it)
-        if not self.skip_samples and self.video_processor.is_sample_file(video_file):
+        # Check if it's a sample file using evidence (never size alone)
+        if not self.skip_samples and self._is_single_library_sample(video_file):
             if video_file not in self.sample_videos:
                 self.sample_videos.append(video_file)
-            size_mb = video_file.stat().st_size / (1024 * 1024)
-            return f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL} ({size_mb:.1f}MB)"
+            size_text = format_bytes(video_file.stat().st_size)
+            return f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL} ({size_text})"
 
         # Check video health with quality detection
         result = self.video_processor.check_video_health(video_file, check_quality=True)
@@ -691,6 +776,10 @@ class VideoHealthChecker:
 
         if not is_healthy:
             verdict: VideoVerdict | None = getattr(self.video_processor, "last_verdict", None)
+            if verdict is not None and verdict.category == "held":
+                if video_file not in self.held_videos:
+                    self.held_videos.append(video_file)
+                return f"{Fore.YELLOW}HELD{Style.RESET_ALL} ({verdict.reason_code})"
             if verdict is not None and verdict.category == "preview":
                 if video_file not in self.sample_videos:
                     self.sample_videos.append(video_file)
@@ -728,12 +817,12 @@ class VideoHealthChecker:
             min_resolution: Minimum resolution requirement
             skip_health: Skip health check (only check samples/resolution)
         """
-        # Check if it's a sample file
-        if not self.skip_samples and self.video_processor.is_sample_file(video_file):
+        # Check if it's a sample file using evidence (never size alone)
+        if not self.skip_samples and self._is_single_library_sample(video_file):
             if video_file not in self.sample_videos:
                 self.sample_videos.append(video_file)
-            size_mb = video_file.stat().st_size / (1024 * 1024)
-            print(f"  {Fore.YELLOW}SAMPLE{Style.RESET_ALL} ({size_mb:.1f}MB)")
+            size_text = format_bytes(video_file.stat().st_size)
+            print(f"  {Fore.YELLOW}SAMPLE{Style.RESET_ALL} ({size_text})")
             return
 
         # Check video health (unless skipping)
@@ -744,6 +833,11 @@ class VideoHealthChecker:
 
             if not is_healthy:
                 verdict: VideoVerdict | None = getattr(self.video_processor, "last_verdict", None)
+                if verdict is not None and verdict.category == "held":
+                    if video_file not in self.held_videos:
+                        self.held_videos.append(video_file)
+                    print(f"  {Fore.YELLOW}HELD{Style.RESET_ALL} ({verdict.reason_code})")
+                    return
                 if verdict is not None and verdict.category == "preview":
                     if video_file not in self.sample_videos:
                         self.sample_videos.append(video_file)
@@ -857,6 +951,7 @@ class VideoHealthChecker:
             + len(self.sample_videos)
             + len(self.low_res_videos)
             + len(self.duplicate_videos)
+            + len(self.held_videos)
         )
 
         print(f"  {Fore.GREEN}Healthy{Style.RESET_ALL}         {len(self.healthy_videos)}")
@@ -864,18 +959,21 @@ class VideoHealthChecker:
         print(f"  {Fore.YELLOW}Samples{Style.RESET_ALL}         {len(self.sample_videos)}")
         print(f"  {Fore.YELLOW}Low quality{Style.RESET_ALL}      {len(self.low_res_videos)}")
         print(f"  {Fore.YELLOW}Duplicates{Style.RESET_ALL}       {len(self.duplicate_videos)}")
+        if self.held_videos:
+            print(f"  {Fore.YELLOW}Held (retry){Style.RESET_ALL}     {len(self.held_videos)}")
         if self.potential_duplicates:
             print(f"  {Style.DIM}Potential dupes{Style.RESET_ALL}  {len(self.potential_duplicates)}")
+        if self.deleted_videos:
+            print(f"  {Fore.CYAN}Removed{Style.RESET_ALL}          {len(self.deleted_videos)}")
         print(f"  {Style.DIM}Total{Style.RESET_ALL}           {total}\n")
 
-        # Show details for problem videos
+        # Show details for problem videos still on disk
         if self.corrupt_videos:
             existing_corrupt = [v for v in self.corrupt_videos if v.exists()]
             if existing_corrupt:
                 print(f"{Fore.RED}Corrupt{Style.RESET_ALL}")
                 for video in existing_corrupt:
-                    size_mb = video.stat().st_size / (1024 * 1024)
-                    print(f"  {video.name} {Style.DIM}({size_mb:.1f}MB){Style.RESET_ALL}")
+                    print(f"  {video.name} {Style.DIM}({format_bytes(video.stat().st_size)}){Style.RESET_ALL}")
                 print()
 
         if self.sample_videos:
@@ -883,8 +981,7 @@ class VideoHealthChecker:
             if existing_samples:
                 print(f"{Fore.YELLOW}Samples{Style.RESET_ALL}")
                 for video in existing_samples:
-                    size_mb = video.stat().st_size / (1024 * 1024)
-                    print(f"  {video.name} {Style.DIM}({size_mb:.1f}MB){Style.RESET_ALL}")
+                    print(f"  {video.name} {Style.DIM}({format_bytes(video.stat().st_size)}){Style.RESET_ALL}")
                 print()
 
         if self.low_res_videos:
@@ -892,12 +989,12 @@ class VideoHealthChecker:
             if existing_low_res:
                 print(f"{Fore.YELLOW}Low quality{Style.RESET_ALL}")
                 for video, resolution in existing_low_res:
-                    size_mb = video.stat().st_size / (1024 * 1024)
+                    size_text = format_bytes(video.stat().st_size)
                     if resolution:
                         width, height = resolution
-                        print(f"  {video.name} {Style.DIM}({width}x{height}, {size_mb:.1f}MB){Style.RESET_ALL}")
+                        print(f"  {video.name} {Style.DIM}({width}x{height}, {size_text}){Style.RESET_ALL}")
                     else:
-                        print(f"  {video.name} {Style.DIM}({size_mb:.1f}MB){Style.RESET_ALL}")
+                        print(f"  {video.name} {Style.DIM}({size_text}){Style.RESET_ALL}")
                 print()
 
         if self.duplicate_videos:
@@ -905,54 +1002,76 @@ class VideoHealthChecker:
             if existing_dupes:
                 print(f"{Fore.YELLOW}Duplicates{Style.RESET_ALL}")
                 for video, original, reason in existing_dupes:
-                    size_mb = video.stat().st_size / (1024 * 1024)
+                    size_text = format_bytes(video.stat().st_size)
                     print(f"  {video.name} {Style.DIM}-> {original.name}{Style.RESET_ALL}")
-                    print(f"    {Style.DIM}{reason} ({size_mb:.1f}MB){Style.RESET_ALL}")
+                    print(f"    {Style.DIM}{reason} ({size_text}){Style.RESET_ALL}")
                 print()
 
         if self.potential_duplicates:
-            print(f"{Style.DIM}Potential duplicates{Style.RESET_ALL}")
+            print(f"{Style.DIM}Potential duplicates (kept; review manually){Style.RESET_ALL}")
             for video1, video2, similarity in self.potential_duplicates:
-                size1_mb = video1.stat().st_size / (1024 * 1024)
-                size2_mb = video2.stat().st_size / (1024 * 1024)
-                print(f"  {video1.name} {Style.DIM}({size1_mb:.1f}MB){Style.RESET_ALL}")
-                print(f"  {video2.name} {Style.DIM}({size2_mb:.1f}MB){Style.RESET_ALL}")
+                s1 = format_bytes(video1.stat().st_size) if video1.exists() else "?"
+                s2 = format_bytes(video2.stat().st_size) if video2.exists() else "?"
+                print(f"  {video1.name} {Style.DIM}({s1}){Style.RESET_ALL}")
+                print(f"  {video2.name} {Style.DIM}({s2}){Style.RESET_ALL}")
                 print(f"    {Style.DIM}Similarity: {similarity:.0%}{Style.RESET_ALL}")
             print()
 
-        # Offer to delete bad videos (including duplicates)
-        bad_videos = (
+        # Offer to remove remaining bad videos (never re-deleting already-removed files)
+        deleted_set = set(self.deleted_videos)
+        candidates = (
             self.corrupt_videos
             + self.sample_videos
             + [v for v, _ in self.low_res_videos]
             + [v for v, _, _ in self.duplicate_videos]
         )
+        bad_videos: list[Path] = []
+        seen_bad: set[Path] = set()
+        for video in candidates:
+            if video not in seen_bad and video not in deleted_set and video.exists():
+                seen_bad.add(video)
+                bad_videos.append(video)
 
         if bad_videos:
             if auto_delete:
                 self._delete_videos(bad_videos)
             else:
                 self._prompt_delete(bad_videos)
-        else:
+        elif not (
+            self.corrupt_videos
+            or self.sample_videos
+            or self.low_res_videos
+            or self.duplicate_videos
+            or self.deleted_videos
+            or self.held_videos
+        ):
             print(f"{Fore.GREEN}All videos healthy{Style.RESET_ALL}")
 
-    def _prompt_delete(self, videos: list[Path]) -> None:
-        """Prompt user to delete bad videos."""
-        total_size_mb = sum(v.stat().st_size for v in videos) / (1024 * 1024)
+        if self.remover is not None and self.remover.quarantined_files > 0 and self.remover.source_root is not None:
+            print(
+                f'{Style.DIM}Undo: unpackr restore {self.remover.run_id} --source "{self.remover.source_root}"{Style.RESET_ALL}'
+            )
 
-        if self._confirm(f"Delete {len(videos)} videos? {Style.DIM}({total_size_mb:.1f}MB){Style.RESET_ALL}"):
+    def _prompt_delete(self, videos: list[Path]) -> None:
+        """Prompt user to remove bad videos."""
+        total_bytes = sum(v.stat().st_size for v in videos if v.exists())
+        verb = removal_verb(self._delete_mode())
+        if self._confirm(f"{verb} {len(videos)} videos? {Style.DIM}({format_bytes(total_bytes)}){Style.RESET_ALL}"):
             self._delete_videos(videos)
         else:
             print(f"{Style.DIM}Skipped{Style.RESET_ALL}")
 
     def _delete_videos(self, videos: list[Path]) -> None:
-        """Delete specified videos."""
+        """Remove specified videos via Unpackr's Remover (quarantine by default)."""
         deleted_count = 0
         failed_count = 0
-        total_freed_mb = 0.0
+        total_bytes = 0
         root = self._active_root
+        remover = self._get_remover(videos)
+        past = removal_past(remover.mode)
+        verb = removal_verb(remover.mode)
 
-        print(f"\n{Style.DIM}Deleting {len(videos)} files...{Style.RESET_ALL}\n")
+        print(f"\n{Style.DIM}{verb}: {len(videos)} files ({remover.mode})...{Style.RESET_ALL}\n")
 
         for i, video in enumerate(videos, 1):
             filename = video.name[:55] + "..." if len(video.name) > 55 else video.name
@@ -960,37 +1079,38 @@ class VideoHealthChecker:
                 if self._is_unsafe_path(video, root):
                     raise RuntimeError(f"Refusing to delete symlinked or out-of-root file: {video}")
 
-                size_mb = video.stat().st_size / (1024 * 1024)
+                size_bytes = video.stat().st_size
 
-                # Show current file being deleted with running count
-                status_line = f"  {Style.DIM}[{i}/{len(videos)}]{Style.RESET_ALL} {filename}  {Fore.GREEN}{deleted_count} deleted{Style.RESET_ALL}"
+                status_line = f"  {Style.DIM}[{i}/{len(videos)}]{Style.RESET_ALL} {filename}  {Fore.GREEN}{deleted_count} {past}{Style.RESET_ALL}"
                 if failed_count > 0:
                     status_line += f"  {Fore.RED}{failed_count} failed{Style.RESET_ALL}"
                 print(f"\r{status_line}", end="", flush=True)
 
-                video.unlink()
+                remover.remove(video, self._reason_for_video(video))
                 deleted_count += 1
-                total_freed_mb += size_mb
+                total_bytes += size_bytes
+                if video not in self.deleted_videos:
+                    self.deleted_videos.append(video)
 
-                # Update running count after successful delete
-                status_line = f"  {Style.DIM}[{i}/{len(videos)}]{Style.RESET_ALL} {filename}  {Fore.GREEN}{deleted_count} deleted{Style.RESET_ALL}"
+                status_line = f"  {Style.DIM}[{i}/{len(videos)}]{Style.RESET_ALL} {filename}  {Fore.GREEN}{deleted_count} {past}{Style.RESET_ALL}"
                 if failed_count > 0:
                     status_line += f"  {Fore.RED}{failed_count} failed{Style.RESET_ALL}"
                 print(f"\r{status_line}", end="", flush=True)
             except Exception as e:
                 failed_count += 1
                 logging.warning(f"Skipping unsafe or undeletable video in vhealth: {video} ({e})")
-                # Show failure and keep it visible
                 print(f"\r{' ' * 120}\r", end="", flush=True)
                 print(
                     f"  {Style.DIM}[{i}/{len(videos)}]{Style.RESET_ALL} {filename[:50]}... {Fore.RED}failed{Style.RESET_ALL}"
                 )
 
-        # Clear line and show final summary
         print(f"\r{' ' * 120}\r", end="", flush=True)
-        print(
-            f"{Fore.GREEN}{deleted_count} deleted{Style.RESET_ALL} {Style.DIM}({total_freed_mb:.1f}MB freed){Style.RESET_ALL}"
+        size_label = (
+            f"{format_bytes(total_bytes)} moved to quarantine"
+            if remover.mode == "quarantine"
+            else f"{format_bytes(total_bytes)} freed"
         )
+        print(f"{Fore.GREEN}{deleted_count} {past}{Style.RESET_ALL} {Style.DIM}({size_label}){Style.RESET_ALL}")
 
         if failed_count > 0:
             print(f"{Fore.YELLOW}{failed_count} failed{Style.RESET_ALL}")
@@ -1079,6 +1199,8 @@ def _json_summary(checker: VideoHealthChecker | None, args: argparse.Namespace, 
             "low_quality": len(checker.low_res_videos),
             "duplicates": len(checker.duplicate_videos),
             "potential_duplicates": len(checker.potential_duplicates),
+            "held": len(checker.held_videos),
+            "deleted": len(checker.deleted_videos),
         }
         summary["corrupt"] = [str(video) for video in checker.corrupt_videos]
         summary["samples"] = [str(video) for video in checker.sample_videos]
@@ -1134,15 +1256,19 @@ def _run(args: argparse.Namespace) -> VideoHealthChecker:
         )
 
     # Show mode and countdown
+    delete_mode_getter = getattr(checker, "_delete_mode", None)
+    raw_mode = delete_mode_getter() if callable(delete_mode_getter) else "quarantine"
+    delete_mode = raw_mode if isinstance(raw_mode, str) else "quarantine"
     if auto_delete:
-        print(f"{Fore.YELLOW}WARNING:{Style.RESET_ALL} vhealth will automatically delete:")
-        print(f"  {Fore.RED}•{Style.RESET_ALL} Sample videos (files < {checker.sample_threshold_mb}MB)")
-        print(f"  {Fore.RED}•{Style.RESET_ALL} Duplicate videos (exact copies)")
+        verb_low = removal_verb(delete_mode).lower()
+        print(f"{Fore.YELLOW}WARNING:{Style.RESET_ALL} vhealth will automatically {verb_low} ({delete_mode}):")
+        print(f"  {Fore.RED}•{Style.RESET_ALL} Sample and preview videos")
+        print(f"  {Fore.RED}•{Style.RESET_ALL} Duplicate videos (byte-exact copies)")
         print(f"  {Fore.RED}•{Style.RESET_ALL} Corrupt videos (failed health checks)")
         if args.min_resolution:
             print(f"  {Fore.RED}•{Style.RESET_ALL} Low-resolution videos (below {args.min_resolution})")
     else:
-        print(f"{Fore.CYAN}Read-only scan mode:{Style.RESET_ALL} no files will be deleted unless you confirm prompts.")
+        print(f"{Fore.CYAN}Read-only scan mode:{Style.RESET_ALL} no files will be removed unless you confirm prompts.")
     print(f"\n{Style.DIM}Scanning: {path}{Style.RESET_ALL}")
     print(f"{Style.DIM}Press Ctrl+C to cancel{Style.RESET_ALL}\n")
 
@@ -1154,6 +1280,8 @@ def _run(args: argparse.Namespace) -> VideoHealthChecker:
             print(f"\r{Style.DIM}Starting delete-enabled scan in {i}...{Style.RESET_ALL}", end="", flush=True)
             time.sleep(1)
         print(f"\r{' ' * 45}\r", end="", flush=True)  # Clear countdown line
+    elif auto_delete:
+        print(f"{Style.DIM}Starting delete-enabled scan ({delete_mode})...{Style.RESET_ALL}")
     else:
         print(f"{Style.DIM}Starting read-only scan...{Style.RESET_ALL}")
 

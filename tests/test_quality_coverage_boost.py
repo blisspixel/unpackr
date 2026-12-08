@@ -12,9 +12,9 @@ from unpackr.utils.system_check import SystemCheck
 def test_dry_run_plan_format_size_boundaries():
     plan = DryRunPlan()
     assert plan.format_size(10) == "10 B"
-    assert plan.format_size(1024) == "1.0 KB"
-    assert plan.format_size(1024 * 1024) == "1.0 MB"
-    assert plan.format_size(1024 * 1024 * 1024) == "1.00 GB"
+    assert plan.format_size(1024) == "1.0 KiB"
+    assert plan.format_size(1024 * 1024) == "1.0 MiB"
+    assert plan.format_size(1024 * 1024 * 1024) == "1.00 GiB"
 
 
 def test_dry_run_plan_summary_prints_sections(capsys, tmp_path):

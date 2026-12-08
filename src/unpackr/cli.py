@@ -66,6 +66,7 @@ from unpackr.utils.defensive import InputValidator, StateValidator, ValidationEr
 from unpackr.utils.dry_run_summary import DryRunPlan
 from unpackr.utils.platform_support import example_destination_path, example_source_path
 from unpackr.utils.presentation import (
+    format_bytes,
     opening_banner,
     paint,
     receipt_lines,
@@ -828,7 +829,7 @@ class UnpackrApp:
 
     def _prepare_removal(self, source_dir: Path) -> None:
         """Set up reversible removal for a live run and purge expired quarantine."""
-        self.run_id = new_run_id()
+        self.run_id = new_run_id(source_root=source_dir)
         self.remover = None
         if getattr(self, "dry_run", False):
             return
@@ -848,7 +849,9 @@ class UnpackrApp:
             try:
                 runs, freed = purge_quarantine(source_dir, retention)
                 if runs:
-                    logging.info(f"Purged {runs} quarantined run(s) older than {retention} days ({freed / 1e6:.1f}MB)")
+                    logging.info(
+                        f"Purged {runs} quarantined run(s) older than {retention} days ({format_bytes(freed)})"
+                    )
             except OSError as e:
                 logging.warning(f"Could not purge old quarantine: {e}")
 
@@ -2216,6 +2219,8 @@ class UnpackrApp:
             "quarantine_path": str(remover.quarantine_dir) if remover.mode == "quarantine" else None,
             "quarantined_files": remover.quarantined_files,
             "quarantined_bytes": remover.quarantined_bytes,
+            "removed_files": remover.removed_files,
+            "removed_bytes": remover.removed_bytes,
             "trashed_files": remover.trashed_files,
             "retention_days": retention if isinstance(retention, int) else 14,
             "restore_command": f'unpackr restore {remover.run_id} --source "{source}"',
@@ -2288,10 +2293,14 @@ class UnpackrApp:
             retention = getattr(getattr(self, "config", None), "quarantine_retention_days", 14)
             if not isinstance(retention, int):
                 retention = 14
-            freed = int(getattr(remover, "removed_bytes", 0) or 0)
+            if mode == "quarantine":
+                freed = int(getattr(remover, "quarantined_bytes", 0) or 0)
+            else:
+                freed = int(getattr(remover, "removed_bytes", 0) or 0)
             folders_cleaned = self.stats["folders_deleted"] + self.stats["empty_folders_deleted"]
             source_text = shorten_path(source_root)
-            restore = f"unpackr restore latest --source {source_text}"
+            quoted_source = f'"{source_text}"' if " " in source_text else source_text
+            restore = f"unpackr restore latest --source {quoted_source}"
             width = min(60, terminal_width())
             for label, text, role in receipt_lines(
                 folders=folders_cleaned,
@@ -2314,7 +2323,7 @@ class UnpackrApp:
             if removal["mode"] == "quarantine":
                 print(
                     f"\n  {Style.DIM}QUARANTINE{Style.RESET_ALL} {removal['quarantined_files']} files, "
-                    f"{removal['quarantined_bytes'] / (1024 * 1024):.1f} MB held"
+                    f"{format_bytes(int(removal['quarantined_bytes']))} held"
                     + (f" for {removal['retention_days']} days" if removal["retention_days"] else "")
                     + f"  |  undo: {removal['restore_command']}"
                 )

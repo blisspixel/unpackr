@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 from unpackr.core.remover import list_runs, restore_run
-from unpackr.utils.presentation import argument_parser_kwargs
+from unpackr.utils.presentation import argument_parser_kwargs, format_bytes
 
 SUBCOMMANDS = ("runs", "restore")
 
@@ -58,7 +58,7 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
 
 
 def _human_mb(size: int) -> str:
-    return f"{size / (1024 * 1024):.1f} MB"
+    return format_bytes(size)
 
 
 def run_subcommand(argv: list[str]) -> int:
