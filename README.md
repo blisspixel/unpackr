@@ -1,178 +1,108 @@
-License: Apache 2.0 + Commons Clause (see [`LICENSE`](LICENSE))
-
-Personal/research/sharing use free.
-
-Commercial/enterprise products require separate license from Nick Seal.
-
 # Unpackr
 
-**Version 1.8.0** · December 2026
+[![CI](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml/badge.svg)](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml)
+[![Release](https://img.shields.io/badge/release-v1.8.0-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.8.0)
+[![Python](https://img.shields.io/badge/python-3.11%E2%80%933.15-3776ab)](docs/BUILD.md)
+[![OS](https://img.shields.io/badge/os-Windows%20%7C%20Linux%20%7C%20macOS-4c566a)](docs/PLATFORMS.md)
+[![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20Commons%20Clause-lightgrey)](LICENSE)
 
-Unpackr turns a messy downloads folder (Usenet, torrents, whatever landed there) into a clean one. It repairs and unpacks archives, checks every video, moves the good ones to your library, keeps the music, photos and documents it finds, and **deletes everything else**. Deleting the junk is the point. It runs on **Windows, Linux, and macOS**.
+> **License:** Apache 2.0 + Commons Clause ([`LICENSE`](LICENSE)) — personal, research, and sharing use is free; commercial or enterprise products require a separate license from Nick Seal.
 
-Point it at a downloads folder, not at folders you curate by hand, and run it yourself when you are ready to clean. Marker files (`.part`, `.!qB`), archives that cannot be unpacked, and damaged videos are junk. A video still being written under its final name is kept (`video_still_writing`) until a later run. Unpackr is meant to be run by hand, not on a schedule.
+**Unpackr** turns a messy downloads folder (Usenet, torrents, or mixed archives) into a clean media library on **Windows, Linux, and macOS**. It repairs and unpacks archives, validates every video, moves healthy files to your destination, preserves music/photos/documents, and **removes the junk into a 14-day reversible quarantine**.
 
-![Unpackr live dashboard mock](docs/assets/unpackr-dashboard.png)
+Point it at a downloads folder — not hand-curated folders — and run it by hand when you are ready to clean. Unfinished download markers (`.part`, `.!qB`), unextractable archives, and damaged videos are removed as junk, while a final-name video still being written is kept (`video_still_writing`) for a later run.
 
-*Example dashboard mid-run: progress, stats, current folder action, and status line. Paths and counts are illustrative.*
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/assets/unpackr-dashboard.png"><img src="docs/assets/unpackr-dashboard.png" alt="Unpackr live progress dashboard" width="100%"></a>
+      <br><sub><b>Live Dashboard</b> — real-time progress, speed, and active target</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/assets/unpackr-summary.png"><img src="docs/assets/unpackr-summary.png" alt="Unpackr run receipt and quarantine undo" width="100%"></a>
+      <br><sub><b>Run Receipt &amp; Undo</b> — 14-day quarantine and re-download list</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/assets/unpackr-doctor.png"><img src="docs/assets/unpackr-doctor.png" alt="unpackr-doctor system diagnostic" width="100%"></a>
+      <br><sub><b>Preflight Check</b> — <code>unpackr-doctor</code> verifies tools, config, and disk</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/assets/unpackr-vhealth.png"><img src="docs/assets/unpackr-vhealth.png" alt="vhealth video library health check" width="100%"></a>
+      <br><sub><b>Video Audit</b> — <code>vhealth</code> flags corrupt files, samples, and exact dupes</sub>
+    </td>
+  </tr>
+</table>
+
+*Illustrative terminal screenshots rendered from [`docs/assets/readme-mock.html`](docs/assets/readme-mock.html).*
 
 ## What It Does
 
-- **Keeps** videos that play (moved to the destination, renamed sensibly), music, photo and document collections, anything it does not recognise, and a final-name video that is still being written.
-- **Repairs and unpacks** RAR, 7z and zip sets, using PAR2 to fix damaged or obfuscated (renamed) volumes.
-- **Deletes** samples, previews, trailers, damaged or truncated videos, unfinished download markers such as `.part` and `.!qB`, archive volumes after a clean extraction, `.par2`/`.nfo`/`.sfv` and tracker spam, bait executables, and the folders left empty.
-- **Undo is one command away**: removals go to a quarantine folder for 14 days by default (`unpackr restore latest --source "~/Downloads"`). Use `--dry-run` to see the plan first.
-
-## Requirements
-
-- **OS:** Windows, Linux, or macOS
-- Python `3.11+` (tested on `3.11` through `3.15`)
-- Required: [7-Zip](https://www.7-zip.org/) 22.0+ (`7zz` or `7z` on PATH; the old `p7zip` 16.02 is too old)
-- Recommended: [par2cmdline](https://github.com/Parchive/par2cmdline), [ffmpeg](https://ffmpeg.org/)
-
-Minimum supported versions:
-- `7z` / `7zz`: `22.0+` (required)
-- `par2`: `0.8.1+` (recommended)
-- `ffmpeg`: `4.4+` (recommended)
-
-Package-manager examples:
-
-```bash
-# Debian / Ubuntu
-sudo apt install 7zip par2 ffmpeg   # Debian 12+, Ubuntu 24.04+
-
-# Fedora
-sudo dnf install 7zip par2cmdline ffmpeg
-
-# Arch / Manjaro / Omarchy
-sudo pacman -S 7zip par2cmdline ffmpeg
-
-# macOS (Homebrew)
-brew install sevenzip par2 ffmpeg   # provides 7zz
-```
-
-Windows: install [7-Zip](https://www.7-zip.org/), then put `par2` and `ffmpeg` on `PATH` (or set absolute paths in config `tool_paths`).
-
-No root access: the official static `7zz` from [7-zip.org](https://www.7-zip.org/download.html) runs from any folder; set `"tool_paths": {"7z": ["/path/to/7zz"]}` in your config.
-
-Archives: RAR (single, `.partNN.rar`, `.rar` + `.rNN`), 7z (single and `.7z.NNN`) and ZIP (single and spanned `.zNN` + `.zip`) are extracted.
-
-Logs go to a per-user folder (`~/.local/state/unpackr/logs` on Linux, `~/Library/Logs/unpackr/logs` on macOS, `%LOCALAPPDATA%\unpackr\logs` on Windows) unless `log_folder` is an absolute path. A missing destination folder is created on a live run when its parent exists.
-
-## Install
-
-Arch, Debian, Ubuntu, and other systems mark Python as externally managed (PEP 668), so install Unpackr into its own environment:
-
-```bash
-# Install a pinned release tag (or download a verified wheel from GitHub Releases)
-uv tool install git+https://github.com/blisspixel/unpackr@v1.8.0
-# or, from a checkout: uv tool install .
-# pipx install git+https://github.com/blisspixel/unpackr@v1.8.0
-unpackr --help
-unpackr-doctor
-unpackr update --check   # on-demand check against GitHub Releases (no automatic phone-home)
-```
-
-Run `unpackr-doctor` before live processing and resolve blocking issues first.
-
-From a virtualenv, `python -m pip install .` still installs the same console scripts. Contributor tooling belongs in a virtualenv too:
-
-```bash
-python -m venv .venv
-. .venv/bin/activate
-python -m pip install -e ".[dev]"
-pre-commit install
-pre-commit run --all-files
-```
-
-Current engineering baseline:
-- full regression suite required to pass
-- `80%` minimum coverage enforced in CI
-- strict type checking (`mypy --strict` and Pyright strict) on `src/unpackr`
-- enforced local + CI gate via `ruff`, `mypy`, `pyright`, `bandit`, `pytest`, coverage, and `pre-commit`
+- **Keeps what matters:** moves verified videos to your library with clean names, preserves music, photos, documents, unknown collections, and any final-name video still being written (`video_still_writing`).
+- **Repairs & unpacks:** handles single and multi-volume RAR, 7z, and ZIP sets, using PAR2 to repair damaged or obfuscated volumes before extraction.
+- **Cleans the mess:** removes samples, previews, trailers, corrupt/truncated videos, unfinished download markers, extracted archive volumes, `.par2`/`.nfo`/`.sfv` spam, bait executables, and empty folders.
+- **Undo in one command:** removals go to `<source>/.unpackr-quarantine/<run_id>/` for 14 days by default (`unpackr restore latest --source "~/Downloads"`).
 
 ## Quick Start
 
+**Prerequisites:** Python `3.11+` and [7-Zip](https://www.7-zip.org/) `22.0+` (`7zz`/`7z`, required); `par2` and `ffmpeg` recommended. See [Platform Setup](docs/PLATFORMS.md) for Windows, Debian/Ubuntu, Fedora, Arch, macOS, and no-root recipes.
+
 ```bash
-# Preview only (no file changes)
+# 1. Install into an isolated environment (PEP 668 safe)
+uv tool install git+https://github.com/blisspixel/unpackr@v1.8.0
+# or: pipx install git+https://github.com/blisspixel/unpackr@v1.8.0
+
+# 2. Verify environment and tools before live runs
+unpackr-doctor
+
+# 3. Preview planned actions without changing files
 unpackr --source "~/Downloads" --destination "~/Videos" --dry-run
 
-# Show plan and exit
-unpackr --source "~/Downloads" --destination "~/Videos" --show-plan
-
-# Live run
+# 4. Run live (Windows drive paths work the same way: "G:\Downloads" "G:\Videos")
 unpackr --source "~/Downloads" --destination "~/Videos"
-
-# Resume after an interrupted live run
-unpackr --source "~/Downloads" --destination "~/Videos" --resume
 ```
 
-On Windows, drive-letter paths work the same way:
-
-```powershell
-unpackr --source "G:\Downloads" --destination "G:\Videos" --dry-run
-```
-
-The option is spelled `--destination`. The common misspelling `--destinantion` is accepted for compatibility, but scripts should use the canonical spelling.
-
-Positional paths are also supported:
-
-```bash
-unpackr "~/Downloads" "~/Videos"
-```
-
-Source and destination must be provided together. Incomplete or conflicting path arguments fail with a usage error instead of falling into interactive mode.
-
-If the installed launcher is unavailable, run `./unpackr.sh` from the repository checkout. It puts `src` on `PYTHONPATH`. On Windows, run `unpackr.bat`. Then reinstall with `uv tool install --reinstall .`.
+Common follow-ups: `--show-plan` (folder plan only), `--resume` (continue an interrupted run), `unpackr runs --source DIR` / `unpackr restore latest --source DIR` (quarantine undo), and `unpackr update --check` (on-demand release check; no background phone-home). For source checkouts, virtualenvs, and contributor setup, see [Build & Install](docs/BUILD.md).
 
 ## Safety
 
-Unpackr deletes files; that is its job. The safeguards are there so it never deletes the *good* file:
+Unpackr deletes junk by design; its safeguards ensure it never deletes the good file:
 
-- Removals are reversible by default: they go to `<source>/.unpackr-quarantine/<run_id>/` for 14 days. Undo a run with `unpackr restore latest --source "~/Downloads"`, list runs with `unpackr runs --source "~/Downloads"`, or set `delete_mode` to `trash` or `permanent`.
-- A good archive set's volumes are removed only after it extracted cleanly (7-Zip checks every file's CRC). On a manual run, a set that cannot be unpacked (missing volume PAR2 could not rebuild, cut short, unreadable, password-protected) is junk: removed and listed for re-download. Problems with your machine rather than the download (disk full, timeout, 7-Zip missing) keep the set and list it under NEEDS ATTENTION.
-- Damaged downloads are removed like any other junk and listed under DAMAGED, RE-DOWNLOAD.
-- Releases with executables or shortcuts are treated as bait: nothing from them is moved.
-- `Ctrl+C` finishes the current step and stops.
+- **Reversible by default:** removals move to a 14-day quarantine folder (`delete_mode` also supports `trash` or `permanent`).
+- **Fail-closed on machine errors:** archive volumes are removed only after CRC-verified extraction; disk-full, timeout, or missing-tool failures keep the set under `NEEDS ATTENTION` (exit code `3`).
+- **Damaged vs. bait:** unextractable or corrupt downloads are removed and listed under `DAMAGED, RE-DOWNLOAD`; releases containing executables or shortcuts are treated as bait and nothing from them is moved.
+- **Clean interruption:** `Ctrl+C` finishes the active step and stops safely so you can continue later with `--resume`.
 
-Policy details and limits: [docs/SAFETY.md](docs/SAFETY.md)
+Full safety contract, limits, and preservation rules: [Safety](docs/SAFETY.md) · [Preservation](docs/PRESERVATION.md)
 
-## Legal And Compliance Notice
+## Included Tools
 
-Only use Unpackr on files you are allowed to handle.
-
-You are responsible for following the laws, licenses, and rules that apply to your setup (including copyright, privacy, and retention requirements).
-
-Unpackr moves files and removes files (to its quarantine by default, or permanently when configured). You are responsible for backups and for reviewing planned actions before live use.
-
-This project is a technical tool, not legal advice, and is provided "as is." The license terms are summarized at the top of this README, in [`LICENSE`](LICENSE), and in the package metadata.
-
-## Tooling And Exit Codes
-
-- `unpackr`: processing pipeline (`unpackr runs`, `unpackr restore`, and `unpackr update [--check]` subcommands)
-- `unpackr-doctor`: environment and dependency checks (`--version`, `--no-color`, `--json`, `-c`/`--config`, `-s`/`--source`)
-- `vhealth`: post-run video health checks (Windows / Linux / macOS; prefers `ffmpeg`). Runs health validation before byte-exact duplicate matching, removes files through Unpackr's `delete_mode` (quarantine by default), and reports similar/copy-named files without deleting them. Without a terminal it answers delete prompts with No; use `--yes` or `--no` to decide up front, `--json` for a machine summary, `--no-color` for plain output
-- Quality gate: `ruff`, `mypy`, `pyright`, `bandit`, `pytest`, `coverage`, `pre-commit`
-
-Exit semantics:
-- `unpackr-doctor`: `0` ready, `1` blocked
-- `unpackr`: non-zero on validation/setup/processing failures (`3` when finished with items needing attention); `--json` emits a run summary with one item per file decision, and `--report FILE` writes them as JSON Lines
-- `vhealth`: non-zero on invalid input/runtime errors (`vhealth --version` for package version)
-
-Contracts: [Exit Codes](docs/EXIT_CODES.md) · [Doctor JSON](docs/DOCTOR_JSON.md) · [Preservation](docs/PRESERVATION.md) · [Benchmarks](docs/BENCHMARKS.md)
+| Command | Purpose | Machine Output / Docs |
+|---------|---------|-----------------------|
+| `unpackr` | Repair, unpack, validate, move, clean, `runs`, `restore`, `update` | `--json`, `--report FILE` · [Exit Codes](docs/EXIT_CODES.md) |
+| `unpackr-doctor` | 10-step runtime, external tool, config, filesystem, and disk check | `--json` (`0` ready / `1` blocked) · [Doctor JSON](docs/DOCTOR_JSON.md) |
+| `vhealth` | Post-run corruption, resolution, sample, and SHA-256 duplicate audit | `--json`, `--yes`/`--no` · [Platform Notes](docs/PLATFORMS.md#vhealth-notes) |
 
 ## Documentation
 
-Detailed documentation is in [`docs/`](docs/README.md).
+Full documentation lives in [`docs/`](docs/README.md):
 
-- [Docs Index](docs/README.md)
-- [Roadmap](ROADMAP.md)
-- [Platforms (Windows / Linux / macOS)](docs/PLATFORMS.md)
-- [Configuration](docs/CONFIGURATION.md)
-- [Safety](docs/SAFETY.md)
-- [CLI Presentation](docs/CLI_PRESENTATION.md)
-- [Troubleshooting](docs/TROUBLESHOOTING.md)
-- [Technical Notes](docs/TECHNICAL.md)
-- [Quality Gates](docs/QUALITY.md)
-- [Build And Install](docs/BUILD.md)
-- [Changelog](docs/CHANGELOG.md)
+| Guide | Covers |
+|-------|--------|
+| [Platforms](docs/PLATFORMS.md) | Windows / Linux / macOS tool installs, static `7zz`, launchers, NAS & SELinux/AppArmor |
+| [Configuration](docs/CONFIGURATION.md) | Bundled `config.json` options, `tool_paths`, `delete_mode`, `output_layout`, thresholds |
+| [Safety](docs/SAFETY.md) | Quarantine, restore, fail-closed limits, symlink/traversal defenses, security rules |
+| [Preservation](docs/PRESERVATION.md) | Content preservation heuristics, `video_still_writing`, and `--resume` durability |
+| [Exit Codes](docs/EXIT_CODES.md) | Exit status table (`0`/`1`/`2`/`3`), `--json` schema, `--report` JSONL, reason codes |
+| [Doctor JSON](docs/DOCTOR_JSON.md) | `unpackr-doctor --json` schema and CI preflight usage |
+| [CLI Presentation](docs/CLI_PRESENTATION.md) | Dashboard rendering, colour roles, `NO_COLOR`, and non-TTY/CI fallback |
+| [Build & Install](docs/BUILD.md) | `uv`/`pipx`/venv installs, verified GitHub Releases, source launchers |
+| [Quality Gates](docs/QUALITY.md) | Local & CI gates (`ruff`, `mypy --strict`, `pyright`, `bandit`, `pytest`, coverage) |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Common failures, blocked runs, and recovery steps |
+| [Benchmarks](docs/BENCHMARKS.md) · [Technical](docs/TECHNICAL.md) | Micro-benchmark harness, architecture, and maintainer notes |
+| [Roadmap](ROADMAP.md) · [Changelog](docs/CHANGELOG.md) | Release history and upcoming priorities |
+
+## Legal And Compliance Notice
+
+Only use Unpackr on files you are permitted to handle, and follow all laws, licenses, and retention policies that apply to your environment. Unpackr moves and removes files (to quarantine by default, or permanently when configured); maintain backups and preview with `--dry-run` before live runs. This software is a technical tool, not legal advice, and is provided "as is" under [`LICENSE`](LICENSE).

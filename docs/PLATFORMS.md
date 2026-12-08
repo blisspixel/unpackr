@@ -9,9 +9,17 @@ Cross-platform policy helpers:
 
 ## Install External Tools
 
+Minimum supported versions:
+
+- `7z` / `7zz`: `22.0+` (required; legacy `p7zip` 16.02 is too old)
+- `par2`: `0.8.1+` (recommended)
+- `ffmpeg`: `4.4+` (recommended)
+
+Supported archive formats: RAR (single, `.partNN.rar`, `.rar` + `.rNN`), 7z (single and `.7z.NNN`), and ZIP (single and spanned `.zNN` + `.zip`).
+
 ### Windows
 
-- Required: [7-Zip](https://www.7-zip.org/) (`7z` on PATH or absolute path in config)
+- Required: [7-Zip](https://www.7-zip.org/) (`7z` on `PATH` or absolute path in config `tool_paths`)
 - Recommended: [par2cmdline](https://github.com/Parchive/par2cmdline), [ffmpeg](https://ffmpeg.org/)
 
 ### Debian / Ubuntu
@@ -27,17 +35,41 @@ sudo apt install 7zip par2 ffmpeg   # Debian 12+, Ubuntu 24.04+ (older releases:
 sudo dnf install 7zip par2cmdline ffmpeg
 ```
 
+### Arch / Manjaro / Omarchy
+
+```bash
+sudo pacman -S 7zip par2cmdline ffmpeg
+```
+
 ### macOS (Homebrew)
 
 ```bash
 brew install sevenzip par2 ffmpeg   # provides 7zz; Homebrew's p7zip (16.02) is below the 22.0 minimum
 ```
 
+### Without Root Access
+
+The official static `7zz` binary from [7-zip.org](https://www.7-zip.org/download.html) runs from any directory. Point your config at it:
+
+```json
+"tool_paths": {"7z": ["/path/to/7zz"]}
+```
+
+### Default Log And Destination Paths
+
+Logs are written to a per-user directory unless `log_folder` in config is an absolute path:
+
+- Linux: `~/.local/state/unpackr/logs`
+- macOS: `~/Library/Logs/unpackr/logs`
+- Windows: `%LOCALAPPDATA%\unpackr\logs`
+
+A missing destination folder is created automatically on a live run when its parent directory exists.
+
 Then install Unpackr:
 
 ```bash
-uv tool install git+https://github.com/blisspixel/unpackr
-# pipx install git+https://github.com/blisspixel/unpackr
+uv tool install git+https://github.com/blisspixel/unpackr@v1.8.0
+# pipx install git+https://github.com/blisspixel/unpackr@v1.8.0
 unpackr-doctor
 ```
 
@@ -60,7 +92,9 @@ vhealth ~/Videos --delete-bad    # destructive; countdown applies
 ```
 
 - Works on Windows, Linux, and macOS.
-- **ffmpeg** is recommended for corruption/resolution checks; sample-size and duplicate-name heuristics still run without it.
+- **ffmpeg** is recommended for corruption/resolution checks; sample-size and exact-duplicate hashing still run without it.
+- Runs health validation before byte-exact SHA-256 duplicate matching, removes flagged files through Unpackr's `delete_mode` (quarantine by default), and reports similar/copy-named files without deleting them.
+- Without an interactive terminal, delete prompts default to `No`; pass `--yes` or `--no` to decide up front, `--json` for a machine summary, or `--no-color` for plain output.
 - Symlinks/junctions are skipped during scans (fail closed).
 - `~/...` home expansion is supported on all platforms.
 

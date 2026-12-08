@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Unpackr mock</title>
+<title>Unpackr Showcase Mocks</title>
 <style>
   :root {
     --bg: #0c0f14;
@@ -14,43 +14,74 @@
     --green: #3dd68c;
     --cyan: #5ec8f0;
     --yellow: #f0c14a;
+    --red: #f2777a;
     --blue: #7aa2f7;
     --white: #eef3f8;
   }
   * { box-sizing: border-box; }
-  body {
+  html, body {
     margin: 0;
-    min-height: 100vh;
+    padding: 0;
+    background: #0a0d12;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  .grid {
     display: grid;
-    place-items: center;
+    grid-template-columns: repeat(2, 920px);
+    gap: 24px;
+    padding: 24px;
+    justify-content: center;
+  }
+  body.single .grid {
+    display: block;
+    padding: 0;
+  }
+  body.single .stage {
+    display: none;
+  }
+  body.single .stage.active {
+    display: flex;
+  }
+  .stage {
+    width: 920px;
+    height: 510px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 22px 24px;
     background:
-      radial-gradient(1200px 600px at 20% 0%, #1b2740 0%, transparent 55%),
-      radial-gradient(900px 500px at 90% 100%, #142018 0%, transparent 50%),
+      radial-gradient(900px 460px at 18% 0%, #1b2740 0%, transparent 56%),
+      radial-gradient(760px 420px at 88% 100%, #142018 0%, transparent 52%),
       #0a0d12;
-    font-family: "Segoe UI", system-ui, sans-serif;
-    padding: 48px 32px;
   }
   .window {
-    width: 980px;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
     border-radius: 14px;
     overflow: hidden;
     border: 1px solid var(--border);
     box-shadow:
-      0 30px 80px rgba(0,0,0,0.55),
-      0 0 0 1px rgba(255,255,255,0.03) inset;
+      0 24px 64px rgba(0, 0, 0, 0.55),
+      0 0 0 1px rgba(255, 255, 255, 0.03) inset;
     background: var(--panel);
   }
   .titlebar {
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 12px 16px;
+    padding: 11px 16px;
     background: linear-gradient(180deg, #222b3a, var(--titlebar));
     border-bottom: 1px solid var(--border);
+    flex: 0 0 auto;
   }
   .dots { display: flex; gap: 7px; }
   .dots span {
-    width: 11px; height: 11px; border-radius: 50%;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
     display: inline-block;
   }
   .dots .r { background: #ff5f57; }
@@ -65,54 +96,63 @@
     margin-left: auto;
     font-size: 11px;
     color: #8fa0b3;
-    background: rgba(255,255,255,0.04);
-    border: 1px solid rgba(255,255,255,0.06);
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
     border-radius: 999px;
     padding: 3px 10px;
   }
   .terminal {
+    flex: 1 1 auto;
     background: var(--bg);
     color: var(--text);
-    font-family: Consolas, "Courier New", monospace;
-    font-size: 14px;
-    line-height: 1.35;
-    padding: 22px 26px 26px;
-    min-height: 0;
+    font-family: Consolas, "Cascadia Mono", "SFMono-Regular", "Courier New", monospace;
+    font-size: 14.5px;
+    line-height: 1.44;
+    padding: 22px 26px;
     white-space: pre;
+    overflow: hidden;
   }
-  .cmd { color: var(--dim); }
+  .terminal.compact {
+    font-size: 13.4px;
+    line-height: 1.40;
+    padding: 18px 24px;
+  }
+  .cmd { color: var(--white); }
   .prompt { color: var(--cyan); }
-  .path { color: var(--white); }
+  .path { color: var(--text); }
   .flag { color: var(--yellow); }
   .ascii { color: #6f7f91; }
   .bar-bracket { color: #5a6675; }
   .bar-fill { color: var(--green); }
   .pct { color: var(--white); font-weight: 600; }
   .dim { color: var(--dim); }
-  .stat-label { color: var(--dim); }
-  .stat-ok { color: var(--green); }
-  .stat-info { color: var(--blue); }
-  .stat-warn { color: var(--yellow); }
-  .stat-neutral { color: var(--text); }
-  .target { color: var(--dim); }
-  .comment { color: var(--dim); }
-  .spinner { color: var(--cyan); }
+  .ok { color: var(--green); }
+  .info { color: var(--blue); }
+  .cyan { color: var(--cyan); }
+  .warn { color: var(--yellow); }
+  .err { color: var(--red); }
+  .neutral { color: var(--text); }
+  .bold { font-weight: 600; }
   .verb { color: #9fd3ff; }
   .caption {
-    margin-top: 18px;
+    margin-top: 14px;
     text-align: center;
     color: #8b98a8;
-    font-size: 13px;
+    font-size: 12.5px;
+    letter-spacing: 0.01em;
   }
 </style>
 </head>
 <body>
-  <div>
+<div class="grid">
+
+  <!-- 1. Live Dashboard -->
+  <section class="stage" id="scene-dashboard">
     <div class="window">
       <div class="titlebar">
         <div class="dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
-        <div class="title">unpackr — PowerShell</div>
-        <div class="badge">mock example</div>
+        <div class="title">unpackr — PowerShell (Windows)</div>
+        <div class="badge">live dashboard</div>
       </div>
       <div class="terminal"><span class="prompt">PS G:\Media&gt;</span> <span class="cmd">unpackr</span> <span class="flag">--source</span> <span class="path">"G:\Downloads"</span> <span class="flag">--destination</span> <span class="path">"G:\Videos"</span>
 
@@ -123,14 +163,108 @@
   \__,_|_| |_| .__/ \__,_|\___|_|\_\_|
              |_|</span>
 
-  <span class="spinner">-</span> <span class="verb">validating</span>  <span class="pct">192/354</span>  <span class="pct">54%</span>
+  <span class="cyan">-</span> <span class="verb">validating</span>  <span class="pct">192/354</span>  <span class="pct"> 54%</span>
   <span class="bar-bracket">[</span><span class="bar-fill">####################</span><span class="dim">----------------</span><span class="bar-bracket">]</span>
-  <span class="stat-label">found</span> <span class="stat-neutral">1284</span>  <span class="stat-label">moved</span> <span class="stat-ok">190</span>  <span class="stat-label">extracted</span> <span class="stat-info">61</span>  <span class="stat-label">repaired</span> <span class="stat-ok">9</span>  <span class="stat-label">cleaned</span> <span class="stat-neutral">40</span>
-  <span class="stat-label">speed:</span> <span class="stat-neutral">14.2</span> <span class="stat-label">folders/min | eta:</span> <span class="stat-neutral">0:11:24</span>
-  <span class="comment">quietly doing the boring part so you don't have to</span>
-  <span class="target">[Show.S02E07.1080p] Validate 3/8: Show.S02E07.mkv</span></div>
+  <span class="dim">found</span> <span class="neutral">1284</span>  <span class="dim">moved</span> <span class="ok">190</span>  <span class="dim">extracted</span> <span class="info">61</span>  <span class="dim">repaired</span> <span class="ok">9</span>  <span class="dim">cleaned</span> <span class="neutral">40</span>
+  <span class="dim">speed:</span> <span class="neutral">14.2</span> <span class="dim">folders/min | eta:</span> <span class="neutral">0:11:24</span>
+  <span class="dim">quietly doing the boring part so you don't have to</span>
+  <span class="dim">[Show.S02E07.1080p] Validate 3/8: Show.S02E07.mkv</span></div>
     </div>
-    <div class="caption">Example live dashboard while Unpackr validates, extracts, and cleans a downloads folder</div>
-  </div>
+  </section>
+
+  <!-- 2. Run Receipt & Quarantine Undo -->
+  <section class="stage" id="scene-summary">
+    <div class="window">
+      <div class="titlebar">
+        <div class="dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+        <div class="title">unpackr — zsh (macOS / Linux)</div>
+        <div class="badge">receipt &amp; undo</div>
+      </div>
+      <div class="terminal compact"><span class="prompt">$</span> <span class="cmd">unpackr</span> <span class="flag">--source</span> <span class="path">"~/Downloads"</span> <span class="flag">--destination</span> <span class="path">"~/Videos"</span>
+
+  <span class="dim">Cleaned </span><span class="ok">40 folders, 18.42 GiB moved to quarantine (freed after 14 days)</span>
+          <span class="ok">in ~/Downloads</span>
+  <span class="dim">Kept    </span><span class="ok">190 videos moved to ~/Videos, 2 need a re-download</span>
+  <span class="dim">Undo    </span><span class="info">unpackr restore 20261208T180512Z-a4c9 --source ~/Downloads  (14 days)</span>
+
+  <span class="warn bold">DAMAGED, RE-DOWNLOAD (2)</span>
+    <span class="neutral">Movie.2026.1080p/movie.part04.rar: missing archive volume (removed)</span>
+    <span class="neutral">Show.S02E09.1080p/Show.S02E09.mkv: video truncated during validation</span>
+
+  <span class="dim">Tip: Run 'vhealth ~/Videos' to check for duplicates, samples, and corruption</span>
+
+<span class="prompt">$</span> <span class="cmd">unpackr runs</span> <span class="flag">--source</span> <span class="path">"~/Downloads"</span>
+  <span class="cyan">20261208T180512Z-a4c9</span>  <span class="neutral">18.42 GiB</span>  <span class="dim">142 quarantined · 190 moved · 14d left</span></div>
+    </div>
+  </section>
+
+  <!-- 3. Environment Preflight (unpackr-doctor) -->
+  <section class="stage" id="scene-doctor">
+    <div class="window">
+      <div class="titlebar">
+        <div class="dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+        <div class="title">unpackr-doctor — bash (Linux)</div>
+        <div class="badge">preflight check</div>
+      </div>
+      <div class="terminal compact"><span class="prompt">$</span> <span class="cmd">unpackr-doctor</span>
+<span class="cyan bold">Unpackr Doctor - System Diagnostic</span>
+<span class="dim">Checks runtime, tools, config, and safety prerequisites</span>
+
+<span class="dim">[1/10]</span> Python version...       <span class="ok">ok</span> Python 3.13.2
+<span class="dim">[2/10]</span> Python dependencies...  <span class="ok">ok</span> All packages installed
+<span class="dim">[3/10]</span> Configuration file...   <span class="ok">ok</span> Valid configuration
+<span class="dim">[4/10]</span> External tools...
+  7-Zip:       <span class="ok">ok</span> /usr/bin/7zz <span class="dim">(24.09)</span>
+  par2cmdline: <span class="ok">ok</span> /usr/bin/par2 <span class="dim">(1.1.0)</span>
+  ffmpeg:      <span class="ok">ok</span> /usr/bin/ffmpeg <span class="dim">(7.1)</span>
+<span class="dim">[5/10]</span> Write permissions...    <span class="ok">ok</span> Can write to current directory
+<span class="dim">[6/10]</span> Filesystem quirks...    <span class="ok">ok</span> case_sensitive=True, symlinks=True, non_ascii=True
+<span class="dim">[7/10]</span> Disk space...           <span class="ok">ok</span> 412 GiB available
+<span class="dim">[8/10]</span> Core modules...         <span class="ok">ok</span> All core modules found
+<span class="dim">[9/10]</span> Log directory...        <span class="ok">ok</span> Ready <span class="dim">(~/.local/state/unpackr/logs)</span>
+<span class="dim">[10/10]</span> Process conflicts...   <span class="ok">ok</span> No conflicts <span class="dim">(Linux)</span>
+
+<span class="ok bold">Status: READY</span>  <span class="dim">|</span>  <span class="ok">Passed: 12</span>  <span class="dim">|</span>  Warnings: 0  <span class="dim">|</span>  Issues: 0</div>
+    </div>
+  </section>
+
+  <!-- 4. Video Health Audit (vhealth) -->
+  <section class="stage" id="scene-vhealth">
+    <div class="window">
+      <div class="titlebar">
+        <div class="dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+        <div class="title">vhealth — zsh (macOS)</div>
+        <div class="badge">library audit</div>
+      </div>
+      <div class="terminal compact"><span class="prompt">$</span> <span class="cmd">vhealth</span> <span class="path">~/Videos</span> <span class="flag">--min-resolution</span> <span class="path">720p</span>
+
+<span class="cyan bold">vhealth</span> <span class="dim">v1.8.0 · Check videos for corruption, duplicates, samples · macOS</span>
+
+<span class="cyan">Summary</span>
+  <span class="ok">Healthy</span>          186      <span class="err">Corrupt</span>          1      <span class="warn">Samples</span>          2
+  <span class="warn">Duplicates</span>       1        <span class="dim">Potential dupes</span>  1      <span class="dim">Total</span>            190
+
+<span class="err">Corrupt</span>
+  Documentary.2026.1080p.mkv <span class="dim">(1.42 GiB)</span>
+<span class="warn">Samples</span>
+  Show.S02E03.sample.mkv <span class="dim">(38.4 MiB)</span>   Show.S02E04.preview.mp4 <span class="dim">(22.1 MiB)</span>
+<span class="warn">Duplicates</span>
+  Movie.2026.1080p (1).mkv <span class="dim">-&gt; Movie.2026.1080p.mkv (SHA-256 match, 3.81 GiB)</span>
+<span class="dim">Potential duplicates (kept; review manually)</span>
+  Concert.2026.1080p.mkv <span class="dim">(4.12 GiB) ~</span> Concert.2026.Remux.mkv <span class="dim">(8.94 GiB)</span>
+
+<span class="neutral">Move to quarantine 4 videos?</span> <span class="dim">(5.29 GiB) [y/N]:</span></div>
+    </div>
+  </section>
+
+</div>
+<script>
+  const scene = new URLSearchParams(window.location.search).get("scene");
+  if (scene) {
+    document.body.classList.add("single");
+    const el = document.getElementById("scene-" + scene);
+    if (el) el.classList.add("active");
+  }
+</script>
 </body>
 </html>
