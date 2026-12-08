@@ -17,9 +17,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar, cast
-
-T = TypeVar("T")
+from typing import Any, cast
 
 # Files untouched for longer than this skip the process scan. A download that
 # is still writing has a fresh modification time.
@@ -128,7 +126,7 @@ def _scan_open_files(path: Path, *, budget: float = WRITER_SCAN_SECONDS) -> bool
     inspected = False
     try:
         processes = psutil.process_iter(["pid"])
-    except (psutil.Error, OSError):
+    except psutil.Error, OSError:
         return None
     deadline = time.monotonic() + budget
     for proc in processes:
@@ -136,7 +134,7 @@ def _scan_open_files(path: Path, *, budget: float = WRITER_SCAN_SECONDS) -> bool
             return None
         try:
             opened = proc.open_files()
-        except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+        except psutil.AccessDenied, psutil.NoSuchProcess, OSError:
             continue
         inspected = True
         for item in opened:
@@ -156,7 +154,7 @@ def _changed(path: Path, earlier: FileStamp) -> FileStamp | None:
     return None
 
 
-def observe(
+def observe[T](
     path: Path,
     *,
     probe: Callable[[], T] | None = None,

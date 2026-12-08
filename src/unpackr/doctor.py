@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from contextlib import redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar, Literal, TypeAlias, TypedDict, cast
+from typing import ClassVar, Literal, TypedDict, cast
 
 from colorama import Fore, Style, init
 
@@ -38,7 +38,7 @@ from unpackr.version import MIN_PYTHON, __version__
 
 init(autoreset=True)
 
-Version: TypeAlias = tuple[int, ...]
+type Version = tuple[int, ...]
 
 
 def _mark(kind: str, text: str) -> str:
@@ -243,7 +243,7 @@ class UnpackrDoctor:
                 test_cmd = [resolved] if tool_name != "ffmpeg" else [resolved, "-version"]
                 subprocess.run(test_cmd, capture_output=True, timeout=2)
                 return True, resolved
-            except (OSError, ValueError, subprocess.TimeoutExpired):  # missing, not executable, malformed, or hung
+            except OSError, ValueError, subprocess.TimeoutExpired:  # missing, not executable, malformed, or hung
                 continue
 
         return False, None
@@ -289,7 +289,7 @@ class UnpackrDoctor:
                 text=True,
                 timeout=3,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError, subprocess.TimeoutExpired:
             return None
 
         combined = f"{result.stdout}\n{result.stderr}"
@@ -336,7 +336,7 @@ class UnpackrDoctor:
                 configured = cast(dict[str, object], config).get("tool_paths", {})
                 if isinstance(configured, dict):
                     tool_paths = cast(dict[str, object], configured)
-        except (OSError, json.JSONDecodeError, AttributeError, TypeError):
+        except OSError, json.JSONDecodeError, AttributeError, TypeError:
             pass
 
         # Check 7-Zip
@@ -516,7 +516,7 @@ class UnpackrDoctor:
                 and "\x00" not in configured_log_folder
             ):
                 log_folder = configured_log_folder.strip()
-        except (OSError, json.JSONDecodeError, AttributeError, TypeError):
+        except OSError, json.JSONDecodeError, AttributeError, TypeError:
             pass
 
         from unpackr.core.logger import resolve_log_dir

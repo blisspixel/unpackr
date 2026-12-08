@@ -86,17 +86,32 @@ def new_run_id(now: datetime | None = None, source_root: Path | None = None) -> 
 
 def _tree_size(path: Path) -> tuple[int, int]:
     """(files, bytes) under path, without following links."""
-    if path.is_symlink() or path.is_file():
-        try:
-            return 1, path.lstat().st_size
-        except OSError:
-            return 1, 0
+    try:
+        st = path.lstat()
+    except OSError:
+        return 1, 0
+    if path.is_symlink() or path.is_junction() or not os.path.isdir(path):
+        return 1, st.st_size
     files = total = 0
-    for root, _dirs, names in os.walk(path):
-        for name in names:
-            files += 1
-            with contextlib.suppress(OSError):
-                total += os.lstat(os.path.join(root, name)).st_size
+    stack: list[str] = [os.fspath(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink() or entry.is_junction():
+                            files += 1
+                            total += entry.stat(follow_symlinks=False).st_size
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            files += 1
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        files += 1
+        except OSError:
+            continue
     return files, total
 
 
@@ -216,7 +231,7 @@ class RunJournal:
             if is_linklike(path):
                 return entries
             text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        except OSError, UnicodeDecodeError:
             return entries
         for line in text.splitlines():
             line = line.strip()
@@ -224,7 +239,7 @@ class RunJournal:
                 continue
             try:
                 entry = json.loads(line)
-            except (json.JSONDecodeError, RecursionError, ValueError):
+            except json.JSONDecodeError, RecursionError, ValueError:
                 entry = None
             if isinstance(entry, dict):
                 entries.append(cast(dict[str, Any], entry))
@@ -241,7 +256,7 @@ class RunJournal:
                 continue
             try:
                 entry = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            except OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError:
                 logging.warning(f"Skipping unreadable recovery sidecar {path}")
                 continue
             if isinstance(entry, dict):
@@ -592,7 +607,7 @@ def _path_stays_within(path: Path, root_resolved: Path) -> bool:
     try:
         resolved = path.resolve(strict=False)
         resolved.relative_to(root_resolved)
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return False
     cur = path
     while True:
@@ -772,7 +787,7 @@ def _sidecar_entries(pending_dir: Path) -> list[dict[str, Any]]:
             continue
         try:
             entry = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        except OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError:
             logging.warning(f"Skipping unreadable recovery sidecar {path}")
             continue
         if isinstance(entry, dict):

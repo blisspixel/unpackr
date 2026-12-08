@@ -22,7 +22,7 @@ from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from types import FrameType
-from typing import Any, NoReturn, TypeAlias, TypedDict, cast
+from typing import Any, NoReturn, TypedDict, cast
 
 from colorama import Fore, Style, init
 
@@ -183,11 +183,11 @@ class ContentFolderEntry(TypedDict):
 
 # comments.json: either a flat list of comments (old format) or a dict with
 # "rarities" and per-rarity "comments" (new format). Values come from JSON.
-CommentsData: TypeAlias = list[str] | dict[str, Any]
+type CommentsData = list[str] | dict[str, Any]
 # A comment ready to show: (text, rarity, colour, effect).
-CommentDisplay: TypeAlias = tuple[str, str | None, str, str]
+type CommentDisplay = tuple[str, str | None, str, str]
 # What the progress display accepts: a CommentDisplay, or a plain string (old flat format).
-ShownComment: TypeAlias = CommentDisplay | str
+type ShownComment = CommentDisplay | str
 
 
 class WorkPlan:
@@ -512,7 +512,7 @@ class UnpackrApp:
                 if entry.is_file():
                     has_files_in_root = True
                     break
-            except (PermissionError, OSError):
+            except PermissionError, OSError:
                 continue
         if has_files_in_root:
             folders.append(source_dir)
@@ -524,13 +524,13 @@ class UnpackrApp:
             try:
                 if entry.is_dir() and not is_linklike(entry):
                     subfolders.append(entry)
-            except (PermissionError, OSError):
+            except PermissionError, OSError:
                 continue
 
         def _safe_mtime(path_obj: Path) -> float:
             try:
                 return path_obj.stat().st_mtime
-            except (PermissionError, OSError):
+            except PermissionError, OSError:
                 # Push unreadable folders to the end without failing pre-scan.
                 return float("inf")
 
@@ -555,7 +555,7 @@ class UnpackrApp:
             for file in folder_entries:
                 try:
                     is_regular_file = file.is_file()
-                except (PermissionError, OSError):
+                except PermissionError, OSError:
                     continue
 
                 # Only duplicate-download suffixes such as "video.mp4.1" are renamed. Anything else
@@ -620,10 +620,10 @@ class UnpackrApp:
                                     yield from scan_recursive(entry.path, depth + 1, limit)
                                 elif entry.is_file(follow_symlinks=False):
                                     yield entry
-                            except (PermissionError, OSError):
+                            except PermissionError, OSError:
                                 # Skip files/folders we can't access
                                 continue
-                except (PermissionError, OSError):
+                except PermissionError, OSError:
                     # Skip folders we can't access
                     pass
 
@@ -703,7 +703,7 @@ class UnpackrApp:
         for item in root_entries:
             try:
                 is_regular_file = item.is_file() and not is_linklike(item)
-            except (PermissionError, OSError):
+            except PermissionError, OSError:
                 continue
             if is_regular_file and item.suffix.lower() in video_extensions:
                 plan.add_loose_video(item)
@@ -1165,7 +1165,7 @@ class UnpackrApp:
                 dirs[:] = [d for d in dirs if not d.startswith(".unpackr-")]
                 files.extend(Path(current) / n for n in names)
             return files
-        except (OSError, TypeError):
+        except OSError, TypeError:
             return []
 
     def _screen_release(self, folder: Path) -> bool:
@@ -2475,7 +2475,7 @@ def _is_interactive() -> bool:
     """True when a person can see the terminal and press Ctrl+C."""
     try:
         return sys.stdin.isatty() and sys.stdout.isatty()
-    except (AttributeError, ValueError):
+    except AttributeError, ValueError:
         return False
 
 

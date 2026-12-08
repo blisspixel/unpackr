@@ -1,8 +1,8 @@
 # Unpackr
 
 [![CI](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml/badge.svg)](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml)
-[![Release](https://img.shields.io/badge/release-v1.8.0-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.8.0)
-[![Python](https://img.shields.io/badge/python-3.11%E2%80%933.15-3776ab)](docs/BUILD.md)
+[![Release](https://img.shields.io/badge/release-v1.9.0-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.9.0)
+[![Python](https://img.shields.io/badge/python-3.14%E2%80%933.15-3776ab)](docs/BUILD.md)
 [![OS](https://img.shields.io/badge/os-Windows%20%7C%20Linux%20%7C%20macOS-4c566a)](docs/PLATFORMS.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20Commons%20Clause-lightgrey)](LICENSE)
 
@@ -46,12 +46,12 @@ Point it at a downloads folder — not hand-curated folders — and run it by ha
 
 ## Quick Start
 
-**Prerequisites:** Python `3.11+` and [7-Zip](https://www.7-zip.org/) `22.0+` (`7zz`/`7z`, required); `par2` and `ffmpeg` recommended. See [Platform Setup](docs/PLATFORMS.md) for Windows, Debian/Ubuntu, Fedora, Arch, macOS, and no-root recipes.
+**Prerequisites:** Python `3.14+` and [7-Zip](https://www.7-zip.org/) `22.0+` (`7zz`/`7z`, required); `par2` and `ffmpeg` recommended. See [Platform Setup](docs/PLATFORMS.md) for Windows, Debian/Ubuntu, Fedora, Arch, macOS, and no-root recipes.
 
 ```bash
-# 1. Install into an isolated environment (PEP 668 safe)
-uv tool install git+https://github.com/blisspixel/unpackr@v1.8.0
-# or: pipx install git+https://github.com/blisspixel/unpackr@v1.8.0
+# 1. Install into an isolated environment (uv auto-fetches Python 3.14+ on any OS)
+uv tool install git+https://github.com/blisspixel/unpackr@v1.9.0
+# or: pipx install git+https://github.com/blisspixel/unpackr@v1.9.0
 
 # 2. Verify environment and tools before live runs
 unpackr-doctor

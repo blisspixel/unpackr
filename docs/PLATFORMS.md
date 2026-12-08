@@ -68,8 +68,8 @@ A missing destination folder is created automatically on a live run when its par
 Then install Unpackr:
 
 ```bash
-uv tool install git+https://github.com/blisspixel/unpackr@v1.8.0
-# pipx install git+https://github.com/blisspixel/unpackr@v1.8.0
+uv tool install git+https://github.com/blisspixel/unpackr@v1.9.0
+# pipx install git+https://github.com/blisspixel/unpackr@v1.9.0
 unpackr-doctor
 ```
 
@@ -204,5 +204,5 @@ See [BENCHMARKS.md](BENCHMARKS.md).
 ## CI Expectations
 
 - Windows: full regression suite + coverage gate, plus a required real-tool job (`7zip`/`par2`/`ffmpeg`). A skip because one of those tools is missing fails the job.
-- Linux: full regression suite + coverage gate on 3.11 + real-tool checks (`7zip`/`par2`/`ffmpeg`)
+- Linux: full regression suite + coverage gate on 3.14 + real-tool checks (`7zip`/`par2`/`ffmpeg`)
 - macOS: expanded platform/safety/doctor/archive suite + optional real-tool checks

@@ -13,6 +13,7 @@ file. It never deletes or moves anything itself.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from collections.abc import Iterable
@@ -70,21 +71,33 @@ class RunReport:
     # ------------------------------------------------------------------ setup
 
     def begin(self, source_dir: Path) -> None:
-        """Take an inventory of every regular file under the source."""
+        """Take an inventory of every regular file under the source.
+
+        Uses ``os.scandir`` to prune internal directories (such as
+        ``.unpackr-quarantine``) before descending and reuse OS directory-entry
+        metadata without redundant ``stat`` calls.
+        """
         self.root = source_dir
         self._inventory.clear()
-        try:
-            candidates = list(source_dir.rglob("*"))
-        except OSError:
-            candidates = []
-        for path in candidates:
+        stack: list[tuple[str, str]] = [(os.fspath(source_dir), "")]
+        while stack:
+            current_dir, rel_prefix = stack.pop()
             try:
-                if path.is_symlink() or not path.is_file():
-                    continue
-                rel = self._rel(path)
-                if self._internal(rel):
-                    continue
-                self._inventory[rel] = path.stat().st_size
+                with os.scandir(current_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith(INTERNAL_PREFIXES):
+                            continue
+                        try:
+                            if entry.is_symlink() or entry.is_junction():
+                                continue
+                            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append((entry.path, rel))
+                            elif entry.is_file(follow_symlinks=False):
+                                self._inventory[rel] = entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
             except OSError:
                 continue
 

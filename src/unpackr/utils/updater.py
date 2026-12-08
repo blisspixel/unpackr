@@ -298,11 +298,9 @@ def verify_sha256(file_path: Path, expected_hex: str) -> bool:
         normalized = normalized[7:]
     if not _SHA256_RE.match(normalized):
         return False
-    digest = hashlib.sha256()
     with file_path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            digest.update(chunk)
-    return hmac.compare_digest(digest.hexdigest().lower(), normalized)
+        actual = hashlib.file_digest(fh, "sha256").hexdigest().lower()
+    return hmac.compare_digest(actual, normalized)
 
 
 def detect_install_method(
@@ -321,7 +319,7 @@ def detect_install_method(
                 dir_info = cast("dict[str, Any]", direct).get("dir_info")
                 if isinstance(dir_info, dict) and cast("dict[str, Any]", dir_info).get("editable") is True:
                     return "source"
-    except (importlib.metadata.PackageNotFoundError, json.JSONDecodeError, OSError):
+    except importlib.metadata.PackageNotFoundError, json.JSONDecodeError, OSError:
         pass
 
     # 2. Check whether running directly from a git source checkout.
@@ -362,7 +360,7 @@ def _prompt_confirm(question: str, *, assume_yes: bool) -> bool:
         return True
     try:
         is_tty = sys.stdin.isatty()
-    except (AttributeError, ValueError):
+    except AttributeError, ValueError:
         is_tty = False
     if not is_tty:
         return False
@@ -488,7 +486,7 @@ def run_update(
         else:
             try:
                 non_tty = not sys.stdin.isatty()
-            except (AttributeError, ValueError):
+            except AttributeError, ValueError:
                 non_tty = True
             if confirm is None and not assume_yes and non_tty:
                 write("Update cancelled (no interactive terminal; pass --yes to install without prompting).")

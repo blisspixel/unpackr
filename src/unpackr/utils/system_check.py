@@ -11,7 +11,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, ClassVar, TypedDict, cast
 
 from colorama import Fore, Style
 
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from unpackr.core.config import ConfigSource
 
 
-Version: TypeAlias = tuple[int, ...]
+type Version = tuple[int, ...]
 
 
 class ToolInfo(TypedDict):
@@ -118,7 +118,7 @@ class SystemCheck:
                 # If we get here, it worked - store the working path
                 self._working_paths[tool_key] = resolved_path
                 return True
-            except (OSError, subprocess.TimeoutExpired):
+            except OSError, subprocess.TimeoutExpired:
                 # OSError covers a missing file and one that exists but cannot be executed.
                 continue
 
@@ -189,7 +189,7 @@ class SystemCheck:
             )
             combined = f"{result.stdout}\n{result.stderr}"
             return self._extract_version_tuple(combined)
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError, subprocess.TimeoutExpired:
             return None
 
     def _evaluate_tool_version(self, tool_key: str) -> tuple[bool, str]:
@@ -358,7 +358,7 @@ class SystemCheck:
             try:
                 name = (proc.info.get("name") or "").lower()
                 cmdline: list[str] = proc.info.get("cmdline") or []
-            except (psutil.Error, OSError):
+            except psutil.Error, OSError:
                 continue
             if name not in self.HELPER_NAMES:
                 continue
@@ -372,7 +372,7 @@ class SystemCheck:
                     Path(candidate_str).resolve(strict=False).relative_to(source_resolved)
                     found.append(proc)
                     break
-                except (OSError, ValueError):
+                except OSError, ValueError:
                     continue
         return found
 
