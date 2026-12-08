@@ -10,7 +10,7 @@ import struct
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, TypeAlias, cast, overload
+from typing import Any, Literal, cast, overload
 
 from unpackr.core.config import ConfigSource
 from unpackr.core.safety_invariants import ValidationCache, ValidationDecision, ValidationResult
@@ -18,10 +18,10 @@ from unpackr.utils.error_messages import log_error
 from unpackr.utils.safety import ProcessTracker, SafetyLimits, SubprocessSafety
 from unpackr.utils.system_check import SystemCheck
 
-Resolution: TypeAlias = tuple[int, int] | None
+type Resolution = tuple[int, int] | None
 # (is_healthy, is_low_quality, quality_reason, resolution)
-QualityResult: TypeAlias = tuple[bool, bool, str | None, Resolution]
-HealthResult: TypeAlias = bool | QualityResult
+type QualityResult = tuple[bool, bool, str | None, Resolution]
+type HealthResult = bool | QualityResult
 
 # ffmpeg stderr phrases that mean the file is damaged or incomplete.
 CORRUPTION_INDICATORS = (
@@ -80,7 +80,7 @@ def parse_ffmpeg_duration(stderr: str) -> float | None:
             duration_str = line.split("Duration:")[1].split(",")[0].strip()
             h, m, sec = duration_str.split(":")
             return int(h) * 3600 + int(m) * 60 + float(sec)
-        except (ValueError, IndexError):
+        except ValueError, IndexError:
             continue
     return None
 
@@ -211,7 +211,7 @@ class VideoProcessor:
         value = _config_value(self.config, "min_video_duration_seconds", 10)
         try:
             return max(0.0, float(value))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return 10.0
 
     def _ffmpeg_cmd(self) -> list[str]:
@@ -565,5 +565,5 @@ class VideoProcessor:
         try:
             size_mb = video_file.stat().st_size / (1024 * 1024)
             return size_mb < min_size_mb
-        except (OSError, FileNotFoundError):
+        except OSError, FileNotFoundError:
             return False

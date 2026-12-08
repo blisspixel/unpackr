@@ -112,7 +112,7 @@ def compare_reports(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
         try:
             b_val = float(b_raw)  # type: ignore[arg-type]
             a_val = float(a_raw)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             deltas[key] = {
                 "before": b_raw,
                 "after": a_raw,

@@ -71,7 +71,7 @@ class OperationOutcome:
         return data
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "OperationOutcome":
+    def from_dict(cls, data: Mapping[str, Any]) -> OperationOutcome:
         """Create from dictionary."""
         values = dict(data)
         values["timestamp"] = datetime.fromisoformat(values["timestamp"])
@@ -98,7 +98,7 @@ class EnvironmentProfile:
         return data
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "EnvironmentProfile":
+    def from_dict(cls, data: Mapping[str, Any]) -> EnvironmentProfile:
         values = dict(data)
         values["disk_type"] = DiskType[values["disk_type"]]
         values["last_updated"] = datetime.fromisoformat(values["last_updated"])

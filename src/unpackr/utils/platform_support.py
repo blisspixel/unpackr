@@ -16,7 +16,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 
 def is_windows() -> bool:
@@ -301,7 +301,7 @@ def detect_running_helpers(labels: Iterable[str] | None = None) -> list[str]:
                 if any(name.lower() in output for name in names):
                     running.append(label)
             return running
-    except (OSError, subprocess.TimeoutExpired, FileNotFoundError):
+    except OSError, subprocess.TimeoutExpired, FileNotFoundError:
         return []
 
 
@@ -343,7 +343,7 @@ def force_delete_directory(folder: Path) -> bool:
     Last-resort directory delete that stays platform-appropriate.
 
     Windows uses an encoded PowerShell Remove-Item that refuses reparse points.
-    POSIX retries with shutil.rmtree(onerror=...) without following symlinks at the root.
+    POSIX retries with shutil.rmtree(onexc=...) without following symlinks at the root.
     """
     folder = Path(folder)
     if not folder.exists():
@@ -420,11 +420,7 @@ def _force_delete_posix(folder: Path) -> bool:
             pass
 
     try:
-        remover: Any = shutil.rmtree
-        if sys.version_info >= (3, 12):
-            remover(folder, onexc=_onexc)
-        else:
-            remover(folder, onerror=_onexc)
+        shutil.rmtree(folder, onexc=_onexc)
     except OSError as exc:
         logging.error(f"POSIX force delete failed for {folder}: {exc}")
         return False

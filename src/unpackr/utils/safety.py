@@ -354,7 +354,7 @@ class SubprocessSafety:
                     process.kill()
                     try:
                         stdout, stderr = process.communicate(timeout=5)
-                    except (subprocess.TimeoutExpired, OSError):
+                    except subprocess.TimeoutExpired, OSError:
                         stdout, stderr = "", "Process killed after timeout"
                     else:
                         if "timeout" not in stderr.lower():

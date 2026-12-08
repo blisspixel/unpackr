@@ -164,7 +164,7 @@ def render_layout(template: str, video: Path, release_name: str | None, deobfusc
             template = DEFAULT_LAYOUT
     try:
         rendered = template.format_map(fields)
-    except (KeyError, ValueError, IndexError):
+    except KeyError, ValueError, IndexError:
         return None
     parts = [p for p in re.split(r"[\\/]+", rendered) if p not in ("", ".", "..")]
     if not parts:

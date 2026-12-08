@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from functools import wraps
 from pathlib import Path
-from typing import Any, ParamSpec, TypeVar, cast
+from typing import Any, cast
 
 
 class ValidationError(Exception):
@@ -174,7 +174,7 @@ class InputValidator:
         if not isinstance(value, int) or isinstance(value, bool):
             try:
                 value = int(value)
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 raise ValidationError(f"Cannot convert to integer: {value}") from None
 
         validated_value = int(value)
@@ -258,7 +258,7 @@ class StateValidator:
                 f.read(1)
 
             return True
-        except (PermissionError, OSError):
+        except PermissionError, OSError:
             return False
 
     @staticmethod
@@ -285,7 +285,7 @@ class StateValidator:
             test_file.unlink()
 
             return True
-        except (PermissionError, OSError):
+        except PermissionError, OSError:
             return False
 
     @staticmethod
@@ -508,11 +508,7 @@ class ErrorRecovery:
             return default
 
 
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
-
-
-def defensive_wrapper(func: Callable[_P, _R]) -> Callable[_P, _R | bool | None]:
+def defensive_wrapper[**P, R](func: Callable[P, R]) -> Callable[P, R | bool | None]:
     """
     Decorator to wrap functions with defensive error handling.
 
@@ -524,7 +520,7 @@ def defensive_wrapper(func: Callable[_P, _R]) -> Callable[_P, _R | bool | None]:
     """
 
     @wraps(func)
-    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R | bool | None:
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R | bool | None:
         try:
             # Log function entry
             logging.debug(f"[DEFENSIVE] Entering {func.__name__}")

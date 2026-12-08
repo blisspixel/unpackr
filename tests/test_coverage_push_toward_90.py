@@ -131,7 +131,7 @@ def test_build_powershell_delete_command_uses_encoded_command(handler, tmp_path)
 def test_is_linklike_path_returns_true_on_stat_errors(handler, tmp_path):
     path = tmp_path / "blocked"
     path.write_text("x", encoding="utf-8")
-    with patch.object(Path, "is_symlink", side_effect=PermissionError("denied")):
+    with patch.object(Path, "lstat", side_effect=PermissionError("denied")):
         assert handler._is_linklike_path(path) is True
 
 

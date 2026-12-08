@@ -127,7 +127,7 @@ class StructuredEvent:
         return json.dumps(self.to_dict())
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "StructuredEvent":
+    def from_dict(cls, data: Mapping[str, Any]) -> StructuredEvent:
         """Create from dictionary."""
         values = dict(data)
         values["event_type"] = EventType[values["event_type"]]
@@ -339,7 +339,7 @@ class EventBuilder:
         # Calculate extraction speed if file exists and duration > 0
         try:
             extraction_speed = (path.stat().st_size / (1024 * 1024)) / duration if duration > 0 else 0
-        except (FileNotFoundError, OSError):
+        except FileNotFoundError, OSError:
             extraction_speed = 0
 
         return self.emitter.emit(
@@ -545,7 +545,7 @@ class EventAnalyzer:
                             continue
 
                         self.events.append(event)
-                    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    except json.JSONDecodeError, KeyError, TypeError, ValueError:
                         continue  # Skip malformed lines
 
             logger.info(f"Loaded {len(self.events)} events")

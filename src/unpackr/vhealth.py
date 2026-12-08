@@ -17,7 +17,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import NotRequired, TypeAlias, TypedDict
+from typing import NotRequired, TypedDict
 
 from colorama import Fore, Style, init
 
@@ -47,7 +47,7 @@ from unpackr.version import __version__
 
 init(autoreset=True)
 
-Resolution: TypeAlias = tuple[int, int]
+type Resolution = tuple[int, int]
 
 
 class VHealthCounts(TypedDict):
@@ -98,11 +98,8 @@ def _fast_sample_hash(path: Path, size: int) -> str:
 
 def _full_file_hash(path: Path) -> str:
     """Compute a full-file SHA-256 digest for byte-exact duplicate verification."""
-    digest = hashlib.sha256()
     with open(path, "rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -136,7 +133,7 @@ class VHealthSummary(TypedDict):
 def _stdin_is_tty() -> bool:
     try:
         return sys.stdin.isatty()
-    except (AttributeError, ValueError):
+    except AttributeError, ValueError:
         return False
 
 
@@ -326,7 +323,8 @@ class VideoHealthChecker:
 
                 # Check resolution if specified
                 if min_resolution:
-                    non_sample = [v for v in video_files if v not in detected_samples]
+                    detected_sample_set = set(detected_samples)
+                    non_sample = [v for v in video_files if v not in detected_sample_set]
                     if non_sample:
                         print(f"{Style.DIM}Checking resolution ({len(non_sample)} files)...{Style.RESET_ALL}\n")
                         for i, video in enumerate(non_sample, 1):
@@ -378,10 +376,11 @@ class VideoHealthChecker:
 
             # Remove pre-scan bad files now if requested
             if delete_bad_now:
+                deleted_set = set(self.deleted_videos)
                 bad_files = [
                     v
                     for v in self.sample_videos + [vv for vv, _ in self.low_res_videos]
-                    if v.exists() and v not in self.deleted_videos
+                    if v.exists() and v not in deleted_set
                 ]
                 if bad_files:
                     self._delete_videos(bad_files)
@@ -392,8 +391,9 @@ class VideoHealthChecker:
                 pre_excluded: set[Path] = (
                     set(self.sample_videos) | {vv for vv, _ in self.low_res_videos} if delete_bad_now else set()
                 )
+                deleted_set = set(self.deleted_videos)
                 videos_to_check = [
-                    v for v in video_files if v.exists() and v not in pre_excluded and v not in self.deleted_videos
+                    v for v in video_files if v.exists() and v not in pre_excluded and v not in deleted_set
                 ]
 
                 if videos_to_check:
@@ -511,15 +511,13 @@ class VideoHealthChecker:
                             print()
 
                 # Step 2: Duplicate detection AFTER health checks so corrupt files are excluded.
-                remaining_files = [
-                    v
-                    for v in video_files
-                    if v.exists()
-                    and v not in self.deleted_videos
-                    and v not in self.corrupt_videos
-                    and v not in self.sample_videos
-                    and v not in self.held_videos
-                ]
+                excluded_from_dupes = (
+                    set(self.deleted_videos)
+                    | set(self.corrupt_videos)
+                    | set(self.sample_videos)
+                    | set(self.held_videos)
+                )
+                remaining_files = [v for v in video_files if v not in excluded_from_dupes and v.exists()]
                 print(f"\n{Style.DIM}Checking for duplicates...{Style.RESET_ALL}")
                 self._detect_duplicates(remaining_files)
 
@@ -530,9 +528,8 @@ class VideoHealthChecker:
                     self.low_res_videos = [(v, r) for v, r in self.low_res_videos if v not in dupe_paths]
 
                 if self.duplicate_videos:
-                    dupes_to_delete = [
-                        v for v, _, _ in self.duplicate_videos if v.exists() and v not in self.deleted_videos
-                    ]
+                    deleted_set = set(self.deleted_videos)
+                    dupes_to_delete = [v for v, _, _ in self.duplicate_videos if v not in deleted_set and v.exists()]
                     if delete_bad_now and dupes_to_delete:
                         print(f"{Fore.YELLOW}Found {len(dupes_to_delete)} exact duplicate(s){Style.RESET_ALL}")
                         self._delete_videos(dupes_to_delete)
@@ -745,7 +742,7 @@ class VideoHealthChecker:
             resolved_root = root.resolve(strict=False)
             resolved_path.relative_to(resolved_root)
             return False
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             return True
 
     def _find_videos(self, directory: Path) -> list[Path]:
@@ -960,7 +957,7 @@ class VideoHealthChecker:
                             duration_str = line.split("Duration:")[1].split(",")[0].strip()
                             h, m, s = duration_str.split(":")
                             return int(h) * 3600 + int(m) * 60 + float(s)
-                        except (ValueError, IndexError):
+                        except ValueError, IndexError:
                             pass
             return None
         except Exception:

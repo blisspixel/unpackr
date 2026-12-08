@@ -25,10 +25,8 @@ DELETE_VERBS = {
 
 
 def argument_parser_kwargs() -> dict[str, Any]:
-    """argparse colours its own errors from 3.14. Unpackr paints its own output, so that stays off."""
-    if sys.version_info >= (3, 14):
-        return {"color": False}
-    return {}
+    """argparse colours its own errors on Python 3.14+. Unpackr paints its own output, so that stays off."""
+    return {"color": False}
 
 
 def terminal_width(default: int = 80) -> int:
@@ -48,7 +46,7 @@ def color_enabled() -> bool:
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
         "✓".encode(encoding)
-    except (UnicodeEncodeError, LookupError):
+    except UnicodeEncodeError, LookupError:
         return False
     return True
 
@@ -60,7 +58,7 @@ def ascii_marks() -> bool:
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
         "✓⚠✗".encode(encoding)
-    except (UnicodeEncodeError, LookupError):
+    except UnicodeEncodeError, LookupError:
         return True
     return False
 

@@ -383,7 +383,7 @@ class FileHandler:
                 try:
                     if file.is_file() and file.suffix.lower() not in video_extensions:
                         return True
-                except (OSError, PermissionError):
+                except OSError, PermissionError:
                     logging.warning(f"Skipping unreadable file while scanning {folder}: {file}")
             return False
         except (OSError, PermissionError) as e:
@@ -412,7 +412,7 @@ class FileHandler:
                         or file.suffix.lower() == ".rar"
                     ):
                         return True
-                except (OSError, PermissionError):
+                except OSError, PermissionError:
                     logging.warning(f"Skipping unreadable file while scanning {folder}: {file}")
             return False
         except (OSError, PermissionError) as e:
@@ -455,7 +455,7 @@ class FileHandler:
                 return False
             try:
                 entries = list(current.iterdir())
-            except (OSError, PermissionError):
+            except OSError, PermissionError:
                 return False
             for entry in entries:
                 if self._is_linklike_path(entry):
@@ -464,7 +464,7 @@ class FileHandler:
                     continue
                 try:
                     is_dir = entry.is_dir()
-                except (OSError, PermissionError):
+                except OSError, PermissionError:
                     continue
                 if is_dir:
                     if walk(entry):
@@ -753,20 +753,18 @@ class FileHandler:
         return build_powershell_delete_command(folder)
 
     def _is_linklike_path(self, path: Path) -> bool:
-        """Return True for symlinks, junctions, and other reparse points."""
+        """Return True for symlinks, junctions, and other reparse points (single lstat)."""
         try:
-            if path.is_symlink():
-                return True
-        except (OSError, PermissionError):
+            st = path.lstat()
+        except OSError:
             return True
 
-        try:
-            file_attributes = getattr(path.lstat(), "st_file_attributes", 0)
-        except (OSError, PermissionError):
+        mode = getattr(st, "st_mode", 0)
+        if isinstance(mode, int) and stat.S_ISLNK(mode):
             return True
-
         reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        return bool(reparse_flag and file_attributes & reparse_flag)
+        attrs = getattr(st, "st_file_attributes", 0)
+        return bool(reparse_flag and isinstance(attrs, int) and attrs & reparse_flag)
 
     def _tree_contains_linklike_entries(self, folder: Path) -> bool:
         """Return True if the folder or any descendant is symlink-like."""
@@ -775,7 +773,7 @@ class FileHandler:
 
         try:
             entries = list(folder.iterdir())
-        except (OSError, PermissionError):
+        except OSError, PermissionError:
             return True
 
         for entry in entries:
@@ -784,7 +782,7 @@ class FileHandler:
             try:
                 if entry.is_dir() and self._tree_contains_linklike_entries(entry):
                     return True
-            except (OSError, PermissionError):
+            except OSError, PermissionError:
                 return True
 
         return False
@@ -837,7 +835,7 @@ class FileHandler:
                     for file in proc.open_files():
                         try:
                             Path(file.path).resolve(strict=False).relative_to(folder_resolved)
-                        except (OSError, ValueError):
+                        except OSError, ValueError:
                             continue
 
                         if proc.pid not in killed_pids:
@@ -845,7 +843,7 @@ class FileHandler:
                             proc.kill()
                             killed_pids.add(proc.pid)
                         break
-                except (psutil.AccessDenied, psutil.NoSuchProcess):
+                except psutil.AccessDenied, psutil.NoSuchProcess:
                     continue
 
             if killed_pids:
@@ -1102,7 +1100,7 @@ class FileHandler:
                         if file_path in (f.path for f in proc.open_files()):
                             is_locked = True
                             break
-                    except (psutil.AccessDenied, psutil.NoSuchProcess):
+                    except psutil.AccessDenied, psutil.NoSuchProcess:
                         continue
 
             if not is_locked:
@@ -1132,5 +1130,5 @@ class FileHandler:
                 if process_key in allowed_normalized and file_name in process.cmdline():
                     process.terminate()
                     logging.info(f"Terminated process {process_name} (PID: {process_pid}) using file {file_name}")
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            except psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess:
                 pass

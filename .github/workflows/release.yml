@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach artifacts for (for example v1.8.0)"
+        description: "Existing release tag to build and attach artifacts for (for example v1.9.0)"
         required: true
         type: string
 
@@ -50,7 +50,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.14"
 
       - name: Verify tag matches package version
         env:

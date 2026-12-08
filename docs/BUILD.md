@@ -3,7 +3,7 @@
 ## Supported Runtime
 
 - Windows, Linux, macOS
-- Python `3.11+`
+- Python `3.14+`
 - External tools: `7z`/`7zz` (required), `par2` and `ffmpeg` (recommended)
 
 ## Recommended Install
@@ -11,10 +11,10 @@
 On externally managed Pythons (Arch, Debian, Ubuntu, and PEP 668), install into an isolated environment:
 
 ```bash
-# Pinned release tag (recommended)
-uv tool install git+https://github.com/blisspixel/unpackr@v1.8.0
+# Pinned release tag (recommended; uv auto-fetches Python 3.14+ if your OS ships older Python)
+uv tool install git+https://github.com/blisspixel/unpackr@v1.9.0
 # or, from a checkout: uv tool install .
-# pipx install git+https://github.com/blisspixel/unpackr@v1.8.0
+# pipx install git+https://github.com/blisspixel/unpackr@v1.9.0
 unpackr --help
 unpackr-doctor
 ```
@@ -43,7 +43,7 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-Use the same Python `3.11+` interpreter for installation and command execution. On Windows, `py -3.15 -m pip install .` inside a virtualenv is an explicit alternative when `python` resolves to an older interpreter.
+Use the same Python `3.14+` interpreter for installation and command execution. On Windows, `py -3.15 -m pip install .` inside a virtualenv is an explicit alternative when `python` resolves to an older interpreter.
 
 ## OS Notes
 

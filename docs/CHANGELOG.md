@@ -4,6 +4,20 @@ Release dates are included where recorded.
 
 ## Unreleased
 
+## v1.9.0 (2026-12-08)
+
+Python 3.14+ modernization, filesystem/hashing hot-path optimizations, and streamlined CI.
+
+**Upgrade notes**
+- Minimum supported Python is now `3.14+` (`3.14` and `3.15`, the actively bugfix-maintained releases). Users on older OS system Pythons (such as Ubuntu 24.04 or Debian 12/13) can install with `uv tool install`, which automatically fetches Python 3.14+.
+
+**Performance and stdlib modernization**
+- Rewrote `RunReport.begin`, `tree_contains_linklike`, `delete_tree_safely`, and `_tree_size` to use iterative `os.scandir` traversal with `DirEntry` metadata caching; `RunReport.begin` now prunes `.unpackr-*` internal folders (including `.unpackr-quarantine`) before descending.
+- Reduced `is_linklike` and `FileHandler._is_linklike_path` from two syscalls (`is_symlink` + `lstat`) to a single `lstat` call.
+- Switched full-file SHA-256 hashing in `vhealth` and `unpackr update` to C-accelerated `hashlib.file_digest`, and replaced O(N^2) list membership filters in `vhealth` with O(1) set lookups.
+- Adopted Python 3.14 syntax and stdlib features across `src/unpackr` (PEP 695 `type` aliases and generic functions, PEP 649 deferred annotations, PEP 758 unparenthesized `except`, unconditional `shutil.rmtree(..., onexc=...)`, and unconditional `argparse(..., color=False)`).
+- Reduced CI matrix from 16 jobs to 7 jobs (`3.14` and `3.15` across Windows, Linux, macOS, plus `windows-real-tools`).
+
 ## v1.8.0 (2026-12-08)
 
 Reliability, safety, and operator-polish release covering video/archive integrity, `vhealth` safety, resume durability, security hardening, and verified on-demand updates.

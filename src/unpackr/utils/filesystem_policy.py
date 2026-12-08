@@ -11,13 +11,15 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import tempfile
 import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-NormalizationForm = Literal["NFC", "NFD", "NFKC", "NFKD"]
+type NormalizationForm = Literal["NFC", "NFD", "NFKC", "NFKD"]
+_REPARSE_FLAG: int = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 
 # Matches both absolute (C:\foo, C:/foo) and drive-relative (C:foo) Windows paths.
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -66,7 +68,7 @@ def is_absolute_member_path(member: str) -> bool:
         return True
     try:
         return Path(normalized).is_absolute() or Path(member).is_absolute()
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return True
 
 
@@ -120,29 +122,15 @@ def find_case_collisions(names: list[str]) -> list[tuple[str, str]]:
     return collisions
 
 
-def is_linklike(path: Path) -> bool:
-    """Return True for symlinks and other reparse-point-like entries.
-
-    A path that does not exist (``FileNotFoundError`` on ``lstat``) is not
-    linklike; a dangling symlink still exists to ``lstat`` and is caught by
-    ``is_symlink()`` above.
-    """
+def _direntry_is_linklike(entry: os.DirEntry[str]) -> bool:
+    """Return True when a DirEntry is a symlink, junction, or reparse point (fail-closed)."""
     try:
-        if path.is_symlink():
+        if entry.is_symlink() or entry.is_junction():
             return True
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-
-    try:
-        import stat as stat_mod
-
-        st = path.lstat()
-        file_attributes = getattr(st, "st_file_attributes", 0)
-        reparse_flag = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        if reparse_flag and file_attributes & reparse_flag:
-            return True
+        if _REPARSE_FLAG:
+            st = entry.stat(follow_symlinks=False)
+            if getattr(st, "st_file_attributes", 0) & _REPARSE_FLAG:
+                return True
     except FileNotFoundError:
         return False
     except OSError:
@@ -150,37 +138,55 @@ def is_linklike(path: Path) -> bool:
     return False
 
 
+def is_linklike(path: Path) -> bool:
+    """Return True for symlinks and other reparse-point-like entries.
+
+    Uses a single ``lstat`` call so hot-path checks avoid redundant syscalls.
+    A path that does not exist (``FileNotFoundError`` on ``lstat``) is not
+    linklike; a dangling symlink still exists to ``lstat`` and is caught via
+    ``S_ISLNK``.
+    """
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+    mode = getattr(st, "st_mode", 0)
+    if isinstance(mode, int) and stat.S_ISLNK(mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(_REPARSE_FLAG and isinstance(attrs, int) and attrs & _REPARSE_FLAG)
+
+
 def tree_contains_linklike(root: Path, *, max_entries: int = 10_000) -> bool:
     """
     Walk a tree without following links and report whether any linklike entry exists.
 
-    Bounded by max_entries to keep preflight cheap on huge folders.
+    Uses ``os.scandir`` to reuse directory-entry metadata without redundant ``lstat``
+    calls. Bounded by ``max_entries`` to keep preflight cheap on huge folders.
     """
     root = Path(root)
     if is_linklike(root):
         return True
 
     seen = 0
+    stack: list[str] = [os.fspath(root)]
     try:
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            current = Path(dirpath)
-            # Prune linklike directories so we never descend into foreign trees.
-            keep: list[str] = []
-            for name in dirnames:
-                seen += 1
-                if seen > max_entries:
-                    return True
-                child = current / name
-                if is_linklike(child):
-                    return True
-                keep.append(name)
-            dirnames[:] = keep
-            for name in filenames:
-                seen += 1
-                if seen > max_entries:
-                    return True
-                if is_linklike(current / name):
-                    return True
+        while stack:
+            current = stack.pop()
+            with os.scandir(current) as it:
+                for entry in it:
+                    seen += 1
+                    if seen > max_entries:
+                        return True
+                    if _direntry_is_linklike(entry):
+                        return True
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+    except FileNotFoundError:
+        return False
     except OSError as exc:
         logging.warning(f"Could not fully inspect tree for linklike entries at {root}: {exc}")
         return True
@@ -241,27 +247,31 @@ def probe_filesystem(path: Path | None = None) -> FilesystemProbe:
     )
 
 
-def delete_tree_safely(root: Path) -> None:
-    """Recursively delete ``root`` without ever traversing symlinks or NTFS junctions.
+def _delete_dir_scandir(dir_path: str) -> None:
+    with os.scandir(dir_path) as it:
+        entries = list(it)
+    for entry in entries:
+        if _direntry_is_linklike(entry):
+            raise OSError(f"Refusing to traverse symlink or junction: {entry.path}")
+        if entry.is_dir(follow_symlinks=False):
+            _delete_dir_scandir(entry.path)
+        else:
+            os.unlink(entry.path)
+    os.rmdir(dir_path)
 
-    Safe across Python 3.11+ on Windows (where ``shutil.rmtree`` does not detect
-    directory junctions) as well as POSIX.
-    """
+
+def delete_tree_safely(root: Path) -> None:
+    """Recursively delete ``root`` without ever traversing symlinks or NTFS junctions."""
     if is_linklike(root):
         raise OSError(f"Refusing to delete symlink or junction: {root}")
-    if not os.path.lexists(root):
+    try:
+        st = root.lstat()
+    except FileNotFoundError:
         return
-    if not root.is_dir():
+    if not stat.S_ISDIR(st.st_mode):
         root.unlink()
         return
-    for entry in list(root.iterdir()):
-        if is_linklike(entry):
-            raise OSError(f"Refusing to traverse symlink or junction: {entry}")
-        if entry.is_dir():
-            delete_tree_safely(entry)
-        else:
-            entry.unlink()
-    root.rmdir()
+    _delete_dir_scandir(os.fspath(root))
 
 
 def containment_violation(member: str, target_folder: Path) -> str | None:

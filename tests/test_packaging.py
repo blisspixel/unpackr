@@ -31,12 +31,13 @@ def test_wheel_exposes_only_the_unpackr_package(tmp_path):
     assert not any(name.endswith("/comments.json") or name == "comments.json" for name in names)
     forbidden = ("core/", "utils/", "doctor.py", "vhealth.py", "unpackr.py", "version.py")
     assert not any(name.startswith(forbidden) for name in names)
-    assert "Version: 1.8.0" in metadata
-    assert "Requires-Python: >=3.11" in metadata
+    assert "Version: 1.9.0" in metadata
+    assert "Requires-Python: >=3.14" in metadata
     assert "https://github.com/blisspixel/unpackr" in metadata
     assert "Apache 2.0 with Commons Clause" in metadata
+    assert "Programming Language :: Python :: 3.14" in metadata
     assert "Programming Language :: Python :: 3.15" in metadata
-    assert "Programming Language :: Python :: 3.11" in metadata
+    assert "Programming Language :: Python :: 3.11" not in metadata
     assert "Operating System :: POSIX :: Linux" in metadata
     assert "Operating System :: MacOS" in metadata
     assert "setuptools>=68" in metadata
@@ -53,6 +54,7 @@ def test_uv_tool_install_exposes_commands(tmp_path):
     env = os.environ.copy()
     env["UV_TOOL_DIR"] = str(tool_dir)
     env["UV_TOOL_BIN_DIR"] = str(bin_dir)
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv-cache")
     env["TMPDIR"] = str(tmp_path)
     subprocess.check_call([uv, "tool", "install", "--force", str(ROOT)], env=env)
     for command in ("unpackr", "unpackr-doctor", "vhealth"):
