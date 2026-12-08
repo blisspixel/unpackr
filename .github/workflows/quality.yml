@@ -147,6 +147,7 @@ jobs:
           tests/test_wave2_integrity.py
           tests/test_wave3_resume_and_cleanup.py
           tests/test_wave4_vhealth_and_summary.py
+          tests/test_wave5_updater.py
 
   windows-real-tools:
     runs-on: windows-latest

@@ -77,6 +77,7 @@ Live runs add `removal`: `mode`, `run_id`, `journal`, `quarantine_path`, `quaran
 |---------|------|
 | `unpackr runs --source DIR [--json]` | `0` |
 | `unpackr restore RUN_ID\|latest --source DIR [--path GLOB] [--dry-run] [--json]` | `0` when the run has a journal or recovery sidecars (skipped items are listed), `1` when that run is missing or no runs exist |
+| `unpackr update [--check] [--yes] [--json]` | `0` when up to date, check succeeded, cancelled, or verified update installed; `1` on network, verification, or install error |
 
 ### Per-file items
 

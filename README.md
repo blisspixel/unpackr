@@ -64,11 +64,13 @@ Logs go to a per-user folder (`~/.local/state/unpackr/logs` on Linux, `~/Library
 Arch, Debian, Ubuntu, and other systems mark Python as externally managed (PEP 668), so install Unpackr into its own environment:
 
 ```bash
-uv tool install git+https://github.com/blisspixel/unpackr
+# Install a pinned release tag (or download a verified wheel from GitHub Releases)
+uv tool install git+https://github.com/blisspixel/unpackr@v1.8.0
 # or, from a checkout: uv tool install .
-# pipx install git+https://github.com/blisspixel/unpackr
+# pipx install git+https://github.com/blisspixel/unpackr@v1.8.0
 unpackr --help
 unpackr-doctor
+unpackr update --check   # on-demand check against GitHub Releases (no automatic phone-home)
 ```
 
 Run `unpackr-doctor` before live processing and resolve blocking issues first.

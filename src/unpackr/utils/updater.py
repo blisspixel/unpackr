@@ -1,0 +1,471 @@
+"""On-demand release check and verified update for Unpackr.
+
+Runs ONLY when the user invokes ``unpackr update`` or ``unpackr update --check``.
+Never checks automatically, never sends telemetry, and never writes a log file.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import importlib.metadata
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+from unpackr.version import __version__
+
+REPO = "blisspixel/unpackr"
+LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+_TRUSTED_HOSTS = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-.+].*)?$")
+_HTTP_TIMEOUT_SECONDS = 20
+_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB hard ceiling for wheel download
+
+
+class UpdateError(RuntimeError):
+    """Raised when checking, downloading, verifying, or installing an update fails."""
+
+
+@dataclass(frozen=True)
+class ReleaseAsset:
+    name: str
+    download_url: str
+    digest: str | None = None  # Optional GitHub API "sha256:<hex>" digest
+
+
+@dataclass(frozen=True)
+class ReleaseInfo:
+    tag: str
+    version: str
+    html_url: str
+    assets: tuple[ReleaseAsset, ...]
+
+    def find_wheel(self) -> ReleaseAsset | None:
+        for asset in self.assets:
+            if asset.name.endswith(".whl") and asset.name.startswith("unpackr-"):
+                return asset
+        return None
+
+    def find_checksum_asset(self, wheel_name: str) -> ReleaseAsset | None:
+        exact_sidecar = f"{wheel_name}.sha256"
+        for asset in self.assets:
+            if asset.name == exact_sidecar:
+                return asset
+        for asset in self.assets:
+            if asset.name in ("SHA256SUMS.txt", "SHA256SUMS", "checksums.txt"):
+                return asset
+        return None
+
+
+def parse_version(text: str) -> tuple[int, int, int] | None:
+    """Parse ``1.8.0`` or ``v1.8.0`` into a comparable 3-tuple."""
+    match = _SEMVER_RE.match(text.strip())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def is_newer_version(latest: str, current: str = __version__) -> bool:
+    """Return True when ``latest`` is strictly newer than ``current``."""
+    latest_v = parse_version(latest)
+    current_v = parse_version(current)
+    if latest_v is None or current_v is None:
+        return latest.lstrip("v") != current.lstrip("v")
+    return latest_v > current_v
+
+
+def _validate_https_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise UpdateError(f"Refusing non-HTTPS URL: {url}")
+    host = (parsed.hostname or "").lower()
+    if host not in _TRUSTED_HOSTS:
+        raise UpdateError(f"Refusing untrusted host: {host or url}")
+    return url
+
+
+class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow HTTP redirects only to trusted HTTPS GitHub hosts."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        _validate_https_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _https_get_bytes(
+    url: str, *, accept: str = "application/octet-stream", max_bytes: int = _MAX_DOWNLOAD_BYTES
+) -> bytes:
+    """Fetch bytes over HTTPS from a trusted GitHub host (no file:// or plain HTTP handlers)."""
+    _validate_https_url(url)
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(), _TrustedRedirectHandler())
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": accept,
+            "User-Agent": f"unpackr/{__version__}",
+        },
+    )
+    try:
+        with opener.open(request, timeout=_HTTP_TIMEOUT_SECONDS) as response:
+            final_url = response.geturl()
+            if isinstance(final_url, str):
+                _validate_https_url(final_url)
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise UpdateError(f"Download exceeded {max_bytes} byte safety limit")
+                chunks.append(chunk)
+            return b"".join(chunks)
+    except urllib.error.HTTPError as exc:
+        raise UpdateError(f"GitHub request failed (HTTP {exc.code})") from exc
+    except urllib.error.URLError as exc:
+        raise UpdateError(f"Could not reach GitHub: {exc.reason}") from exc
+    except OSError as exc:
+        raise UpdateError(f"Network error while contacting GitHub: {exc}") from exc
+
+
+def fetch_latest_release(
+    *,
+    fetcher: Callable[[str, str], bytes] | None = None,
+) -> ReleaseInfo:
+    """Query the GitHub Releases API once for the latest published Unpackr release."""
+    if fetcher is None:
+        raw = _https_get_bytes(LATEST_RELEASE_URL, accept="application/vnd.github+json", max_bytes=2 * 1024 * 1024)
+    else:
+        raw = fetcher(LATEST_RELEASE_URL, "application/vnd.github+json")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UpdateError(f"Invalid release metadata from GitHub: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise UpdateError("Unexpected release metadata format from GitHub")
+    data = cast("dict[str, Any]", payload)
+
+    tag = str(data.get("tag_name") or "").strip()
+    html_url = str(data.get("html_url") or f"https://github.com/{REPO}/releases").strip()
+    if not tag:
+        raise UpdateError("GitHub latest release response did not include a tag_name")
+
+    raw_assets: object = data.get("assets")
+    assets: list[ReleaseAsset] = []
+    if isinstance(raw_assets, list):
+        for item in cast("list[object]", raw_assets):
+            if not isinstance(item, dict):
+                continue
+            entry = cast("dict[str, object]", item)
+            name = str(entry.get("name") or "").strip()
+            dl_url = str(entry.get("browser_download_url") or "").strip()
+            digest_val = entry.get("digest")
+            digest = str(digest_val).strip() if isinstance(digest_val, str) and digest_val.strip() else None
+            if name and dl_url:
+                assets.append(ReleaseAsset(name=name, download_url=dl_url, digest=digest))
+
+    return ReleaseInfo(
+        tag=tag,
+        version=tag.lstrip("v"),
+        html_url=html_url,
+        assets=tuple(assets),
+    )
+
+
+def parse_sha256_for_file(checksum_text: str, filename: str) -> str | None:
+    """Extract the expected lowercase 64-hex SHA-256 digest for ``filename``."""
+    target = Path(filename).name
+    for raw_line in checksum_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        digest = parts[0].lower()
+        if not _SHA256_RE.match(digest):
+            continue
+        if len(parts) == 1:
+            # Bare single-digest sidecar (<file>.sha256)
+            return digest
+        listed_name = Path(parts[-1].lstrip("*")).name
+        if listed_name == target:
+            return digest
+    return None
+
+
+def verify_sha256(file_path: Path, expected_hex: str) -> bool:
+    """Verify ``file_path`` against a 64-character lowercase SHA-256 hex digest."""
+    normalized = expected_hex.strip().lower()
+    if normalized.startswith("sha256:"):
+        normalized = normalized[7:]
+    if not _SHA256_RE.match(normalized):
+        return False
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return hmac.compare_digest(digest.hexdigest().lower(), normalized)
+
+
+def detect_install_method(
+    *,
+    prefix: Path | None = None,
+    module_file: Path | None = None,
+) -> str:
+    """Detect how Unpackr is installed: ``source``, ``uv``, ``pipx``, or ``pip``."""
+    # 1. Check PEP 610 direct_url.json for editable installs.
+    try:
+        dist = importlib.metadata.distribution("unpackr")
+        direct_raw = dist.read_text("direct_url.json")
+        if direct_raw:
+            direct = json.loads(direct_raw)
+            if isinstance(direct, dict):
+                dir_info = cast("dict[str, Any]", direct).get("dir_info")
+                if isinstance(dir_info, dict) and cast("dict[str, Any]", dir_info).get("editable") is True:
+                    return "source"
+    except (importlib.metadata.PackageNotFoundError, json.JSONDecodeError, OSError):
+        pass
+
+    # 2. Check whether running directly from a git source checkout.
+    src_path = (module_file or Path(__file__)).resolve()
+    for parent in src_path.parents:
+        if (parent / ".git").exists() and (parent / "pyproject.toml").is_file():
+            return "source"
+
+    # 3. Check isolated tool environments (uv tool / pipx).
+    env_prefix = (prefix or Path(sys.prefix)).resolve()
+    parts_lower = [p.lower() for p in env_prefix.parts]
+    for idx, part in enumerate(parts_lower):
+        if part == "uv" and idx + 1 < len(parts_lower) and parts_lower[idx + 1] == "tools":
+            return "uv"
+        if part == "pipx" and idx + 1 < len(parts_lower) and parts_lower[idx + 1] == "venvs":
+            return "pipx"
+
+    return "pip"
+
+
+def install_command_for(method: str, wheel_path: Path) -> list[str]:
+    """Return the package-manager command to install a verified local wheel."""
+    if method == "uv":
+        uv_bin = shutil.which("uv")
+        if not uv_bin:
+            raise UpdateError("uv was not found on PATH; reinstall manually with uv tool install")
+        return [uv_bin, "tool", "install", "--force", str(wheel_path)]
+    if method == "pipx":
+        pipx_bin = shutil.which("pipx")
+        if not pipx_bin:
+            raise UpdateError("pipx was not found on PATH; reinstall manually with pipx install --force")
+        return [pipx_bin, "install", "--force", str(wheel_path)]
+    return [sys.executable, "-m", "pip", "install", "--upgrade", str(wheel_path)]
+
+
+def _prompt_confirm(question: str, *, assume_yes: bool) -> bool:
+    if assume_yes:
+        return True
+    try:
+        is_tty = sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        is_tty = False
+    if not is_tty:
+        return False
+    try:
+        answer = input(f"{question} [y/N]: ").strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes")
+
+
+def run_update(
+    *,
+    check_only: bool = False,
+    assume_yes: bool = False,
+    json_output: bool = False,
+    current_version: str = __version__,
+    fetcher: Callable[[str, str], bytes] | None = None,
+    confirm: Callable[[str], bool] | None = None,
+    install_method: str | None = None,
+    installer: Callable[[list[str]], int] | None = None,
+    write: Callable[[str], None] = print,
+) -> int:
+    """Execute ``unpackr update [--check] [--yes] [--json]``."""
+    try:
+        release = fetch_latest_release(fetcher=fetcher)
+    except UpdateError as exc:
+        if json_output:
+            write(json.dumps({"current_version": current_version, "status": "error", "error": str(exc)}, indent=2))
+        else:
+            write(f"Update check failed: {exc}")
+        return 1
+
+    update_available = is_newer_version(release.version, current_version)
+    method = install_method or detect_install_method()
+
+    payload: dict[str, Any] = {
+        "current_version": current_version,
+        "latest_version": release.version,
+        "latest_tag": release.tag,
+        "release_notes_url": release.html_url,
+        "update_available": update_available,
+        "install_method": method,
+        "status": "update_available" if update_available else "up_to_date",
+    }
+
+    if not update_available:
+        if json_output:
+            write(json.dumps(payload, indent=2))
+        else:
+            write(f"Unpackr {current_version} is already up to date (latest: {release.tag}).")
+            write(f"Release notes: {release.html_url}")
+        return 0
+
+    if check_only:
+        if json_output:
+            write(json.dumps(payload, indent=2))
+        else:
+            write(f"Update available: {current_version} -> {release.tag}")
+            write(f"Release notes: {release.html_url}")
+            if method == "source":
+                write("Source checkout detected. Update with: git pull && python -m pip install -e .")
+            else:
+                write("Run `unpackr update` to download, verify, and install it.")
+        return 0
+
+    if method == "source":
+        payload["status"] = "source_checkout"
+        if json_output:
+            write(json.dumps(payload, indent=2))
+        else:
+            write(f"Update available: {current_version} -> {release.tag}")
+            write(f"Release notes: {release.html_url}")
+            write(
+                "Unpackr is running from a source checkout, so `unpackr update` will not overwrite another environment."
+            )
+            write("Update your checkout instead: git pull && python -m pip install -e .")
+        return 0
+
+    wheel = release.find_wheel()
+    if wheel is None:
+        msg = f"Release {release.tag} does not publish an installable wheel asset."
+        if json_output:
+            payload["status"] = "error"
+            payload["error"] = msg
+            write(json.dumps(payload, indent=2))
+        else:
+            write(f"Update available: {current_version} -> {release.tag}")
+            write(f"Release notes: {release.html_url}")
+            write(f"Cannot install automatically: {msg}")
+        return 1
+
+    checksum_asset = release.find_checksum_asset(wheel.name)
+    if checksum_asset is None and not wheel.digest:
+        msg = f"Release {release.tag} has no SHA-256 checksum asset or digest for {wheel.name}; refusing unverified install."
+        if json_output:
+            payload["status"] = "verification_failed"
+            payload["error"] = msg
+            write(json.dumps(payload, indent=2))
+        else:
+            write(f"Update aborted: {msg}")
+        return 1
+
+    if not json_output:
+        write(f"Update available: {current_version} -> {release.tag}")
+        write(f"Release notes: {release.html_url}")
+
+    confirmed = (
+        confirm(f"Download, verify, and install {wheel.name} via {method}?")
+        if confirm is not None
+        else _prompt_confirm(f"Download, verify, and install {wheel.name} via {method}?", assume_yes=assume_yes)
+    )
+    if not confirmed:
+        payload["status"] = "cancelled"
+        if json_output:
+            write(json.dumps(payload, indent=2))
+        else:
+            write("Update cancelled; current installation unchanged.")
+        return 0
+
+    def _download(url: str) -> bytes:
+        if fetcher is not None:
+            return fetcher(url, "application/octet-stream")
+        return _https_get_bytes(url, accept="application/octet-stream")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="unpackr-update-") as tmp:
+            tmp_dir = Path(tmp)
+            wheel_path = tmp_dir / Path(wheel.name).name
+            wheel_path.write_bytes(_download(wheel.download_url))
+
+            verified_sources = 0
+            if checksum_asset is not None:
+                checksum_text = _download(checksum_asset.download_url).decode("utf-8", errors="replace")
+                expected_hex = parse_sha256_for_file(checksum_text, wheel.name)
+                if not expected_hex:
+                    raise UpdateError(
+                        f"Checksum file {checksum_asset.name} has no valid SHA-256 entry for {wheel.name}"
+                    )
+                if not verify_sha256(wheel_path, expected_hex):
+                    raise UpdateError(f"SHA-256 verification failed for {wheel.name} against {checksum_asset.name}")
+                verified_sources += 1
+
+            if wheel.digest:
+                if not verify_sha256(wheel_path, wheel.digest):
+                    raise UpdateError(f"GitHub release digest verification failed for {wheel.name}")
+                verified_sources += 1
+
+            if verified_sources == 0:
+                raise UpdateError(f"No checksum available to verify {wheel.name}")
+
+            cmd = install_command_for(method, wheel_path)
+            if installer is not None:
+                rc = installer(cmd)
+            else:
+                proc = subprocess.run(cmd, check=False)
+                rc = proc.returncode
+            if rc != 0:
+                raise UpdateError(f"Installer exited with code {rc}; current installation unchanged.")
+    except UpdateError as exc:
+        if json_output:
+            payload["status"] = "error"
+            payload["error"] = str(exc)
+            write(json.dumps(payload, indent=2))
+        else:
+            write(f"Update failed: {exc}")
+        return 1
+
+    payload["status"] = "updated"
+    payload["artifact"] = wheel.name
+    if json_output:
+        write(json.dumps(payload, indent=2))
+    else:
+        write(f"Verified and installed Unpackr {release.tag} ({wheel.name}) via {method}.")
+    return 0

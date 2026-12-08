@@ -1,5 +1,5 @@
 """
-Subcommands: ``unpackr runs`` and ``unpackr restore`` (previous runs).
+Subcommands: ``unpackr runs``, ``unpackr restore``, and ``unpackr update``.
 
 They are dispatched before the main argument parser so the main command keeps
 its positional ``source destination`` form.
@@ -14,8 +14,9 @@ from pathlib import Path
 
 from unpackr.core.remover import list_runs, restore_run
 from unpackr.utils.presentation import argument_parser_kwargs, format_bytes
+from unpackr.utils.updater import run_update
 
-SUBCOMMANDS = ("runs", "restore")
+SUBCOMMANDS = ("runs", "restore", "update")
 
 
 def _source(value: str) -> Path:
@@ -53,6 +54,19 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     restore.add_argument("--path", help="Only restore paths matching this glob (for example '*Movie*')")
     restore.add_argument("--dry-run", action="store_true", help="Show what would be restored without moving files")
     restore.add_argument("--json", action="store_true", help="Print JSON")
+
+    update = sub.add_parser(
+        "update",
+        **argument_parser_kwargs(),
+        help="Check for or install the latest checksummed release from GitHub",
+        description=(
+            "Contact GitHub releases on demand to check for a newer version of Unpackr, "
+            "or download, verify SHA-256 checksums, and install it."
+        ),
+    )
+    update.add_argument("--check", action="store_true", help="Check only; print current vs latest and exit")
+    update.add_argument("--yes", "-y", action="store_true", help="Confirm installation without prompting")
+    update.add_argument("--json", action="store_true", help="Print JSON")
 
     return parser
 
@@ -96,6 +110,14 @@ def run_subcommand(argv: list[str]) -> int:
             )
             write(f"{i.run_id}  {counts}" + (f"  ({held})" if held else ""))
         return 0
+
+    if args.command == "update":
+        return run_update(
+            check_only=bool(args.check),
+            assume_yes=bool(args.yes),
+            json_output=bool(args.json),
+            write=write,
+        )
 
     run_id = args.run_id
     if run_id == "latest":

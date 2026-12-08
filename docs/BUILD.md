@@ -11,11 +11,19 @@
 On externally managed Pythons (Arch, Debian, Ubuntu, and PEP 668), install into an isolated environment:
 
 ```bash
-uv tool install git+https://github.com/blisspixel/unpackr
+# Pinned release tag (recommended)
+uv tool install git+https://github.com/blisspixel/unpackr@v1.8.0
 # or, from a checkout: uv tool install .
-# pipx install git+https://github.com/blisspixel/unpackr
+# pipx install git+https://github.com/blisspixel/unpackr@v1.8.0
 unpackr --help
 unpackr-doctor
+```
+
+Each tagged GitHub Release publishes a wheel, sdist, `SHA256SUMS.txt` (plus per-artifact `.sha256` sidecars), and GitHub build provenance attestations. To check for or install the latest verified release on demand (no background checks or telemetry):
+
+```bash
+unpackr update --check
+unpackr update
 ```
 
 This provides console entry points:
