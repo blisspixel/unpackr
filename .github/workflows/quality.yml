@@ -144,6 +144,7 @@ jobs:
           tests/test_journal_durability.py
           tests/test_presentation_contract.py
           tests/test_policy_matrix.py
+          tests/test_wave2_integrity.py
 
   windows-real-tools:
     runs-on: windows-latest
@@ -248,7 +249,7 @@ jobs:
           }
 
       - name: Real-tool pytest
-        run: python -m pytest -q --junitxml=windows-real-tools.xml tests/test_par2_and_parity.py tests/test_video_archive_safety.py tests/test_naming_layout.py tests/test_quarantine_restore.py tests/test_external_tools_optional.py tests/test_policy_matrix.py tests/test_write_activity.py tests/test_journal_durability.py
+        run: python -m pytest -q --junitxml=windows-real-tools.xml tests/test_par2_and_parity.py tests/test_video_archive_safety.py tests/test_naming_layout.py tests/test_quarantine_restore.py tests/test_external_tools_optional.py tests/test_policy_matrix.py tests/test_write_activity.py tests/test_journal_durability.py tests/test_wave2_integrity.py
 
       - name: Fail if a required test was skipped
         run: python scripts/assert_junit_executed.py windows-real-tools.xml

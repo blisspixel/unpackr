@@ -5,6 +5,8 @@ Handles RAR extraction and PAR2 repair operations.
 
 import logging
 import re
+import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -12,7 +14,7 @@ from pathlib import Path
 
 from unpackr.core.config import ConfigSource
 from unpackr.core.junk_rules import dangerous_extensions
-from unpackr.core.remover import Remover
+from unpackr.core.remover import Remover, is_internal
 from unpackr.core.safety_invariants import InvariantEnforcer
 from unpackr.utils.defensive import StateValidator
 from unpackr.utils.error_messages import log_error
@@ -189,18 +191,142 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
     return sorted(sets, key=lambda s: s.name.lower())
 
 
-def classify_extract_failure(stdout: str, stderr: str, code: int, timeout: int) -> tuple[str, str, str]:
-    """Map a failed 7z extraction to (status, reason_code, detail)."""
-    text = f"{stdout}\n{stderr}".lower()
-    if "timeout" in text:
+_SEVENZIP_PATH_ECHO_PREFIXES = (
+    "extracting archive:",
+    "processing archive:",
+    "path =",
+    "scanning ",
+    "type =",
+    "physical size =",
+    "headers size =",
+    "method =",
+    "solid =",
+    "blocks =",
+    "volumes =",
+    "multivolume =",
+    "volume index =",
+    "sub items errors:",
+    "archives with errors:",
+    "errors:",
+)
+_SEVENZIP_DIAGNOSTIC_PREFIXES = (
+    "error:",
+    "warning:",
+    "crc failed",
+    "data error",
+    "headers error",
+    "wrong password",
+    "can not open",
+    "cannot open",
+    "cannot find",
+    "missing volume",
+    "unexpected end of archive",
+    "unavailable data",
+    "is not archive",
+    "there is not enough space",
+    "no space left on device",
+)
+_SEVENZIP_ENTRY_RE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+(?P<attr>[A-Za-z.]{5})\s+(?P<rest>.*)$")
+_LOOKS_LIKE_DRIVE_PATH = re.compile(r"^[a-zA-Z]:[\\/]")
+
+
+def _looks_like_path_segment(segment: str) -> bool:
+    s = segment.strip()
+    if not s:
+        return True
+    if "/" in s or "\\" in s or _LOOKS_LIKE_DRIVE_PATH.match(s):
+        return True
+    lower = s.lower()
+    return " " not in lower and lower.endswith(
+        (".rar", ".7z", ".zip", ".par2", ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".mpg", ".mpeg")
+    )
+
+
+def _extract_7z_diagnostics(stdout: str, stderr: str) -> list[str]:
+    """Return lowercased 7-Zip diagnostic phrases with archive/member paths stripped."""
+    candidate_lines: list[str] = []
+    for raw in stderr.splitlines():
+        stripped = raw.strip()
+        if stripped:
+            candidate_lines.append(stripped)
+    for raw in stdout.splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        low = stripped.lower()
+        if low.startswith(_SEVENZIP_PATH_ECHO_PREFIXES) or low.startswith("- "):
+            continue
+        if low.startswith(_SEVENZIP_DIAGNOSTIC_PREFIXES):
+            candidate_lines.append(stripped)
+
+    diagnostics: list[str] = []
+    for line in candidate_lines:
+        low = line.lower()
+        if low.startswith(_SEVENZIP_PATH_ECHO_PREFIXES) or low.startswith("- "):
+            continue
+        if low.startswith("error:"):
+            line = line[6:].strip()
+        elif low.startswith("warning:"):
+            line = line[8:].strip()
+        if not line:
+            continue
+
+        parts = [p.strip() for p in line.split(" : ") if p.strip()]
+        if not parts:
+            continue
+        first = parts[0]
+        if not _looks_like_path_segment(first):
+            diagnostics.append(first.lower())
+            # For OS-level open errors ("Can not open output file : No space left on device : /path"),
+            # also include a non-path OS error segment so machine failures stay distinct.
+            first_low = first.lower()
+            if (
+                len(parts) >= 2
+                and ("output file" in first_low or "open" in first_low)
+                and not _looks_like_path_segment(parts[1])
+            ):
+                diagnostics.append(parts[1].lower())
+    return diagnostics
+
+
+def classify_extract_failure(
+    stdout: str, stderr: str, code: int, timeout: int, *, success: bool = False
+) -> tuple[str, str, str]:
+    """Map a failed 7z extraction to (status, reason_code, detail).
+
+    Timeout is decided strictly from the subprocess result (``not success and code == -1``),
+    never from words in the archive or member path. Keyword matching runs only on 7-Zip
+    diagnostic phrases with paths stripped; ambiguous failures stay held.
+    """
+    if not success and code == -1:
         return "held", "archive_timeout", f"Operation timed out after {timeout}s"
-    if "password" in text or "wrong password" in text:
+    if code == 8:
+        return "held", "archive_extract_failed", "7-Zip ran out of memory (exit 8)"
+    if code == 255:
+        return "held", "archive_extract_failed", "7-Zip was stopped by user (exit 255)"
+
+    diagnostics = _extract_7z_diagnostics(stdout, stderr)
+    joined = "\n".join(diagnostics)
+
+    if any(k in joined for k in ("no space left on device", "not enough space", "disk full")):
+        return "held", "disk_space_low", "Disk full during extraction"
+    if any(k in joined for k in ("wrong password", "encrypted archive", "enter password")):
         return "held", "archive_password", "Archive is password-protected"
-    if any(k in text for k in ("missing volume", "unexpected end of archive", "unavailable data", "is not archive")):
+    if any(
+        k in joined
+        for k in (
+            "missing volume",
+            "unexpected end of archive",
+            "unavailable data",
+            "is not archive",
+            "can not open the file as archive",
+            "cannot open the file as archive",
+        )
+    ):
         return "held", "archive_incomplete", "Archive is incomplete (a volume is missing or cut short)"
-    if any(k in text for k in ("crc failed", "data error", "corrupt", "broken", "headers error")):
+    if any(k in joined for k in ("crc failed", "data error", "headers error")):
         return "failed", "archive_corrupt", "Archive data is damaged (CRC or data error)"
-    if "cannot find" in text or "can not open" in text:
+    if any(k in joined for k in ("cannot find", "can not open file", "cannot open file", "the system cannot find")):
         return "held", "archive_unreadable", "Archive file not accessible"
     return "held", "archive_extract_failed", f"7z returned error code {code}"
 
@@ -260,8 +386,11 @@ def par2_set_heads(par2_files: list[Path]) -> list[Path]:
 def classify_par2_result(stdout: str, stderr: str, code: int, success: bool) -> tuple[str, str, str]:
     """Map one ``par2 r`` run to (status, reason_code, detail)."""
     text = f"{stdout}\n{stderr}".lower()
-    if "timeout" in text and not success:
-        return "error", "par2_tool_error", "par2 timed out"
+    if not success and (code == -1 or "timeout" in text):
+        if "timeout" in text or (code == -1 and not text.strip()):
+            return "error", "par2_timeout", "par2 timed out"
+        if code == -1:
+            return "error", "par2_tool_error", f"par2 failed to run: {stderr.strip()[:120]}"
     if code in _PAR2_DAMAGE_CODES or any(k in text for k in _PAR2_FAILURE_TEXT):
         return "damaged", "par2_damaged", f"damaged and PAR2 cannot repair it (par2 exit {code})"
     if not success or code != 0:
@@ -305,6 +434,7 @@ class ArchiveProcessor:
         self.last_outcomes: list[ArchiveOutcome] = []
         self.last_par2 = Par2Outcome("none", "", "")
         self._last_path_check: str = "archive_unsafe_paths"
+        self._last_unpacked_bytes: int | None = None
         # Remover (quarantine, trash or permanent delete); nothing is removed without one.
         self.remover: Remover | None = None
 
@@ -312,6 +442,7 @@ class ArchiveProcessor:
         # A method (not an inline assignment) so the type checker does not pin
         # the attribute to this literal across the _validate_archive_paths call.
         self._last_path_check = "archive_unsafe_paths"
+        self._last_unpacked_bytes = None
 
     @staticmethod
     def describe_missing(missing: list[str], limit: int = 3) -> str:
@@ -465,11 +596,14 @@ class ArchiveProcessor:
                 file_size_bytes = 0
             file_size_mb = file_size_bytes / (1024 * 1024)
 
-            # Check disk space before extraction (archives typically expand 1.5-3x)
-            required_space_mb = int(file_size_mb * 3)
+            # Check disk space before extraction: prefer unpacked size from 7-Zip listing
+            # (+10% + 100 MiB margin); fall back to 3x archive size when listing gave no sizes.
+            listed_bytes = self._last_unpacked_bytes
+            if listed_bytes is not None and listed_bytes > 0:
+                required_space_mb = int((listed_bytes / (1024 * 1024)) * 1.1) + 100
+            else:
+                required_space_mb = int(file_size_mb * 3)
             if not StateValidator.check_disk_space(folder, required_mb=required_space_mb):
-                import shutil
-
                 available = shutil.disk_usage(folder).free / (1024 * 1024)
                 log_error(
                     what_failed=f"Cannot extract {archive_file.name}",
@@ -483,24 +617,34 @@ class ArchiveProcessor:
             if extraction_timeout > SafetyLimits.RAR_EXTRACTION_TIMEOUT:
                 logging.info(f"Using extended timeout {extraction_timeout}s for large archive ({file_size_mb:.1f}MB)")
 
-            success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
-                sevenzip_cmd + ["x", str(archive_file), f"-o{folder}", "-aoa", "-p-", "-y"],
-                timeout=extraction_timeout,
-                cwd=folder,
-                operation=f"Archive extraction: {archive_file.name}",
-                use_temp_files=True,
-                process_tracker=self.process_tracker,
-            )
-            elapsed = time.time() - start_time
-
-            if success:
-                speed_mbps = file_size_mb / elapsed if elapsed > 0 else 0
-                logging.info(
-                    f"Extracted {archive_file.name} ({file_size_mb:.1f}MB in {elapsed:.1f}s, {speed_mbps:.1f}MB/s)"
+            # Extract into a sibling staging directory inside folder so partial output
+            # from a failed extraction is never validated, moved, or left clobbering files.
+            stage_dir = Path(tempfile.mkdtemp(prefix=".unpackr-x-", dir=folder))
+            try:
+                success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
+                    sevenzip_cmd + ["x", str(archive_file), f"-o{stage_dir}", "-aoa", "-p-", "-y"],
+                    timeout=extraction_timeout,
+                    cwd=folder,
+                    operation=f"Archive extraction: {archive_file.name}",
+                    use_temp_files=True,
+                    process_tracker=self.process_tracker,
                 )
-                return outcome("extracted", "archive_extracted", f"{file_size_mb:.1f}MB in {elapsed:.1f}s")
+                elapsed = time.time() - start_time
 
-            status, reason_code, reason = classify_extract_failure(stdout or "", stderr or "", code, extraction_timeout)
+                if success:
+                    self._promote_staged_tree(stage_dir, folder)
+                    speed_mbps = file_size_mb / elapsed if elapsed > 0 else 0
+                    logging.info(
+                        f"Extracted {archive_file.name} ({file_size_mb:.1f}MB in {elapsed:.1f}s, {speed_mbps:.1f}MB/s)"
+                    )
+                    return outcome("extracted", "archive_extracted", f"{file_size_mb:.1f}MB in {elapsed:.1f}s")
+            finally:
+                if stage_dir.exists():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+
+            status, reason_code, reason = classify_extract_failure(
+                stdout or "", stderr or "", code, extraction_timeout, success=success
+            )
             log_error(
                 what_failed=f"Failed to extract {archive_file.name}",
                 reason=reason,
@@ -518,6 +662,30 @@ class ArchiveProcessor:
                 location=archive_file.parent,
             )
             return outcome("held", "archive_extract_error", str(e)[:200])
+
+    @staticmethod
+    def _promote_staged_tree(stage_dir: Path, target_folder: Path) -> None:
+        """Move extracted files and directories from ``stage_dir`` into ``target_folder``."""
+        for entry in list(stage_dir.iterdir()):
+            dest = target_folder / entry.name
+            if entry.is_dir() and not entry.is_symlink():
+                if dest.exists() and dest.is_dir() and not dest.is_symlink():
+                    ArchiveProcessor._promote_staged_tree(entry, dest)
+                    entry.rmdir()
+                else:
+                    if dest.exists() or dest.is_symlink():
+                        if dest.is_dir() and not dest.is_symlink():
+                            shutil.rmtree(dest)
+                        else:
+                            dest.unlink()
+                    shutil.move(str(entry), str(dest))
+            else:
+                if dest.exists() or dest.is_symlink():
+                    if dest.is_dir() and not dest.is_symlink():
+                        shutil.rmtree(dest)
+                    else:
+                        dest.unlink()
+                shutil.move(str(entry), str(dest))
 
     def _delete_volumes(self, volumes: list[Path]) -> None:
         """Remove the volumes of one set that extracted cleanly."""
@@ -572,12 +740,21 @@ class ArchiveProcessor:
     def _run_par2_set(self, main: Path, par2_cmd: list[str], folder: Path) -> Par2Outcome:
         """Run ``par2 r <main> *`` for one set and classify the result."""
         try:
-            set_files = [f for f in folder.glob("*.par2") if par2_set_name(f.name) == par2_set_name(main.name)]
-            set_bytes = sum(f.stat().st_size for f in set_files)
+            all_files = [f for f in folder.iterdir() if f.is_file() and not is_internal(Path(f.name))]
+            set_files = [
+                f
+                for f in all_files
+                if f.suffix.lower() == ".par2" and par2_set_name(f.name) == par2_set_name(main.name)
+            ]
+            # PAR2 reads every protected target file (and recovery blocks), so timeout scales
+            # with the folder's data rather than the parity files alone.
+            protected_bytes = sum(f.stat().st_size for f in all_files)
         except OSError:
-            set_files, set_bytes = [main], 0
-        par2_timeout = SafetyLimits.calculate_par2_timeout(set_bytes)
-        logging.info(f"PAR2 verify/repair: {main.name} ({len(set_files)} files, {set_bytes / 1048576:.1f}MB)")
+            set_files, protected_bytes = [main], 0
+        par2_timeout = SafetyLimits.calculate_par2_timeout(protected_bytes)
+        logging.info(
+            f"PAR2 verify/repair: {main.name} ({len(set_files)} par2 files, {protected_bytes / 1048576:.1f}MiB data)"
+        )
 
         start_time = time.time()
         success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
@@ -673,22 +850,49 @@ class ArchiveProcessor:
             unsafe: dict[str, str] = {}
             unsafe_password: dict[str, str] = {}
             dangerous = set(dangerous_extensions(self.config))
+            name_col: list[int] = []
+            unpacked_state: dict[str, int] = {"bytes": 0, "entries": 0}
 
             def check_line(line: str) -> bool:
-                # Skip blank/header/footer lines.
                 stripped = line.strip()
-                if "wrong password" in stripped.lower() or "encrypted archive" in stripped.lower():
-                    unsafe_password["seen"] = "1"
+                if not stripped:
                     return True
-                if not stripped or "---" in line or "Date" in line or "Path" in line:
+                if "Date" in line and "Name" in line and "Attr" in line:
+                    name_col[:] = [line.index("Name")]
                     return True
-
-                # 7z list format: Date Time Attr Size CompSize Path
-                parts = line.split()
-                if len(parts) < 6:
+                if "---" in line or "Date" in line or "Path" in line:
                     return True
 
-                file_path = " ".join(parts[5:])
+                entry_match = _SEVENZIP_ENTRY_RE.match(line)
+                if entry_match is None:
+                    # Only inspect non-entry diagnostic lines for password errors so a member
+                    # filename containing "wrong password" cannot trigger a false positive.
+                    low = stripped.lower()
+                    if "wrong password" in low or "encrypted archive" in low:
+                        unsafe_password["seen"] = "1"
+                    return True
+
+                rest = entry_match.group("rest")
+                rest_parts = rest.split()
+                if not rest_parts:
+                    return True
+                if rest_parts[0].isdigit():
+                    unpacked_state["bytes"] += int(rest_parts[0])
+                    unpacked_state["entries"] += 1
+
+                if name_col and len(line) > name_col[0]:
+                    file_path = line[name_col[0] :].rstrip("\r\n")
+                else:
+                    parts = line.split()
+                    if len(parts) < 6:
+                        # Solid archive or directory entry without compressed column:
+                        # Date Time Attr Size Name...
+                        if len(parts) < 5:
+                            return True
+                        file_path = " ".join(parts[4:])
+                    else:
+                        file_path = " ".join(parts[5:])
+
                 if not file_path:
                     return True
 
@@ -726,6 +930,9 @@ class ArchiveProcessor:
                 logging.warning(f"Could not list archive contents for {archive_file.name} - not extracting")
                 self._last_path_check = "archive_unlistable"
                 return False
+
+            if unpacked_state["entries"] > 0:
+                self._last_unpacked_bytes = unpacked_state["bytes"]
 
             # Every line in the full (untruncated) listing passed validation.
             return True

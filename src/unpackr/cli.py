@@ -862,6 +862,7 @@ class UnpackrApp:
         folder: Path,
         progress_callback: Callable[[int, int, str], None] | None = None,
         archive_sets: list[ArchiveSet] | None = None,
+        par2: Par2Outcome | None = None,
     ) -> tuple[bool, int]:
         """Extract the archive sets in one folder.
 
@@ -896,7 +897,7 @@ class UnpackrApp:
                 elif self.dry_run_plan:
                     self.dry_run_plan.add_archive_skip(folder / archive_set.name, outcome.detail)
                 outcomes.append(outcome)
-            UnpackrApp._apply_archive_outcomes(self, folder, outcomes)
+            UnpackrApp._apply_archive_outcomes(self, folder, outcomes, par2=par2)
             logging.info(f"[DRY-RUN] Would extract {len(archive_sets)} archive set(s) in {folder}")
             extracted = sum(1 for o in outcomes if o.status == "extracted")
             return extracted == 0, len(archive_sets)
@@ -907,12 +908,39 @@ class UnpackrApp:
             success = self.archive_processor.process_rar_files(folder)
         if success:
             self.stats["rars_extracted"] += 1
-        UnpackrApp._apply_archive_outcomes(self, folder, self.archive_processor.last_outcomes)
+        UnpackrApp._apply_archive_outcomes(self, folder, self.archive_processor.last_outcomes, par2=par2)
         return not success, len(archive_sets)
 
-    def _apply_archive_outcomes(self, folder: Path, outcomes: list[ArchiveOutcome]) -> None:
+    def _apply_archive_outcomes(
+        self, folder: Path, outcomes: list[ArchiveOutcome], par2: Par2Outcome | None = None
+    ) -> None:
         """Record each set's outcome, hold what must stay and note what needs a look."""
+        hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
+        par2_unjudged = par2 is not None and par2.status == "error"
         for outcome in outcomes:
+            if (
+                par2_unjudged
+                and par2 is not None
+                and outcome.status == "failed"
+                and outcome.reason_code == "archive_corrupt"
+            ):
+                # PAR2 timed out or hit a tool error, so a repairable set may not have been
+                # repaired yet. Hold both the archive volumes and the .par2 files for retry
+                # instead of discarding the set as archive_corrupt.
+                held_detail = f"{par2.detail}; extraction failed CRC"
+                for volume in outcome.volumes:
+                    self._record(volume, "kept", par2.reason_code, held_detail)
+                try:
+                    par2_files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".par2"]
+                except OSError:
+                    par2_files = []
+                for par2_file in par2_files:
+                    self._record(par2_file, "kept", par2.reason_code, held_detail)
+                if callable(hold):
+                    hold(outcome.volumes + par2_files, par2.reason_code)
+                self._note("error", folder, outcome.name, par2.reason_code, f"{held_detail} (kept for retry)")
+                continue
+
             broken = outcome.status == "failed" or (
                 outcome.status == "held" and outcome.reason_code in BROKEN_SET_REASONS
             )
@@ -924,11 +952,12 @@ class UnpackrApp:
             for volume in outcome.volumes:
                 self._record(volume, action, outcome.reason_code, outcome.detail)
             if outcome.status == "held":
-                hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
                 if callable(hold):
                     hold(outcome.volumes, outcome.reason_code)
                 self._note("error", folder, outcome.name, outcome.reason_code, f"{outcome.detail} (kept for retry)")
             elif outcome.status == "blocked":
+                if callable(hold):
+                    hold(outcome.volumes, outcome.reason_code)
                 self._note("error", folder, outcome.name, outcome.reason_code, outcome.detail)
 
     def _remove_broken_set(self, folder: Path, outcome: ArchiveOutcome) -> None:
@@ -1361,6 +1390,15 @@ class UnpackrApp:
             return False
 
         verdict = self.video_processor.last_verdict
+        if verdict is not None and verdict.category == "held":
+            detail = verdict.detail or "video check did not finish"
+            self._record(video_file, "kept", verdict.reason_code, detail, size=size_bytes)
+            self._note("error", video_file.parent, video_file.name, verdict.reason_code, f"{detail} (kept for retry)")
+            hold = getattr(self.file_handler, "hold_paths", None)
+            if callable(hold):
+                hold([video_file], verdict.reason_code)
+            logging.info(f"Holding {video_file.name}: {detail}")
+            return False
         if verdict is not None and verdict.category == "preview":
             self.stats["videos_sample"] += 1
             logging.info(f"Removing preview/sample video: {video_file.name} ({verdict.detail})")
@@ -1426,7 +1464,7 @@ class UnpackrApp:
             self.stuck_detector.mark_progress()
 
         archive_error, _ = self._process_archives(
-            folder, progress_callback=extraction_progress, archive_sets=archive_sets
+            folder, progress_callback=extraction_progress, archive_sets=archive_sets, par2=par2
         )
         self.stuck_detector.mark_progress()
         par2_error = UnpackrApp._finish_par2(self, folder, par2, archive_error, bool(archive_sets))
@@ -1778,7 +1816,7 @@ class UnpackrApp:
         try:
             # PAR2 first (never blocks extraction), then the archive sets in this subfolder
             par2 = UnpackrApp._verify_par2(self, subfolder)
-            archive_error, sets_here = self._process_archives(subfolder)
+            archive_error, sets_here = self._process_archives(subfolder, par2=par2)
             if sets_here:
                 logging.info(f"Processed {sets_here} archive set(s) in subfolder {subfolder.name}")
             par2_error = UnpackrApp._finish_par2(self, subfolder, par2, archive_error, bool(sets_here))

@@ -998,16 +998,29 @@ class FileHandler:
             delay = getattr(self.config, "file_lock_wait_delay", 1)
         max_attempts = max_attempts or 10
         delay = delay or 1
+        path_obj = Path(file_path)
         for _attempt in range(max_attempts):
             is_locked = False
 
-            for proc in psutil.process_iter(attrs=["pid", "name"]):
-                try:
-                    if file_path in (f.path for f in proc.open_files()):
-                        is_locked = True
-                        break
-                except (psutil.AccessDenied, psutil.NoSuchProcess):
-                    continue
+            # On Windows, psutil.Process.open_files() across every system process can hang
+            # for minutes on busy named pipes. When the file exists on disk, check exclusive
+            # sharing via CreateFileW first (sub-millisecond).
+            win_locked: bool | None = None
+            if is_windows() and path_obj.exists():
+                from unpackr.core.write_activity import writer_visible
+
+                win_locked = writer_visible(path_obj)
+
+            if win_locked is not None:
+                is_locked = win_locked
+            else:
+                for proc in psutil.process_iter(attrs=["pid", "name"]):
+                    try:
+                        if file_path in (f.path for f in proc.open_files()):
+                            is_locked = True
+                            break
+                    except (psutil.AccessDenied, psutil.NoSuchProcess):
+                        continue
 
             if not is_locked:
                 return True

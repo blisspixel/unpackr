@@ -47,7 +47,8 @@ Entries in `errors` and `warnings` start with a reason code in brackets, then `f
 | `archive_unsafe_paths` | error | Entries would extract outside the folder; blocked |
 | `archive_corrupt` | warning | CRC or data error; treated as junk and listed in `damaged` |
 | `par2_damaged` | warning | PAR2 says the data is damaged beyond repair; with archives, 7-Zip's CRC check still decides; without, the release is junk and listed in `damaged` |
-| `par2_tool_error`, `par2_unavailable` | warning or error | par2 could not judge the data (tool error, not installed). A warning when extraction went ahead; an error when unrecognized files (possibly renamed volumes) were kept |
+| `par2_timeout`, `par2_tool_error`, `par2_unavailable` | warning or error | par2 could not judge the data (timed out, tool error, not installed). A warning when extraction went ahead cleanly; an error when a repairable archive failed CRC after a PAR2 timeout/tool error or when unrecognized files (possibly renamed volumes) were kept |
+| `video_check_timeout` | error | ffmpeg metadata probe or full read check timed out; video is kept for retry and the run exits `3` |
 | `archive_dangerous_member` | error | The archive contains an executable, script or shortcut; not extracted |
 | `security_executable`, `security_dangerous_ext`, `security_double_extension`, `security_bidi_name`, `security_suspicious_subtitle` | error | Bait file removed; its release fails |
 | `folder_failed_security` | error | Release contained bait; nothing was moved from it |

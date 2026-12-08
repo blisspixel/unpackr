@@ -34,13 +34,15 @@ class SafetyLimits:
     # Process timeouts (seconds) - Defaults for small files
     RAR_EXTRACTION_TIMEOUT = 300  # 5 minutes per RAR (default, will be calculated dynamically)
     PAR2_REPAIR_TIMEOUT = 600  # 10 minutes per PAR2 (default, will be calculated dynamically)
-    VIDEO_CHECK_TIMEOUT = 180  # 3 minutes per video (increased for large 4K files)
+    VIDEO_CHECK_TIMEOUT = 180  # 3 minutes minimum per video (scales with file size)
+    VIDEO_CHECK_MAX_TIMEOUT = 7200  # 2 hours cap for full stream read check
     FFMPEG_TIMEOUT = 45  # 45 seconds for ffmpeg
 
     # PERFORMANCE: Dynamic timeout calculation parameters
-    # Assumes ~10MB/s extraction speed (conservative for HDDs)
+    # Conservative speed assumptions for busy HDDs and NAS shares
     RAR_EXTRACTION_SPEED_MB_PER_SEC = 10
-    PAR2_REPAIR_SPEED_MB_PER_SEC = 5  # PAR2 is slower due to checksums
+    PAR2_REPAIR_SPEED_MB_PER_SEC = 10  # Applied to total protected data size
+    VIDEO_CHECK_SPEED_MB_PER_SEC = 20  # Conservative sequential demux rate (MiB/s)
 
     # Retry limits (defaults; runtime uses Config values when available)
     MAX_FILE_DELETE_RETRIES = 5
@@ -84,29 +86,51 @@ class SafetyLimits:
         return max(300, min(timeout, 7200))
 
     @staticmethod
-    def calculate_par2_timeout(total_par2_size_bytes: int) -> int:
+    def calculate_par2_timeout(protected_data_bytes: int) -> int:
         """
-        Calculate dynamic timeout for PAR2 repair based on total PAR2 files size.
+        Calculate dynamic timeout for PAR2 verify/repair based on protected data size.
 
-        PERFORMANCE: Handles large repair operations that would timeout with fixed 10min limit.
-        PAR2 is slower than extraction due to checksum verification.
+        Verifying and repairing reads every protected file, so runtime scales with
+        the protected data rather than the parity files alone.
 
         Args:
-            total_par2_size_bytes: Combined size of all PAR2 files in bytes
+            protected_data_bytes: Combined size of the folder's protected data in bytes
 
         Returns:
-            Timeout in seconds (minimum 600 = 10 minutes)
+            Timeout in seconds (minimum 600 = 10 minutes, cap 6 hours)
         """
-        if total_par2_size_bytes <= 0:
-            return SafetyLimits.PAR2_REPAIR_TIMEOUT
+        floor = SafetyLimits.PAR2_REPAIR_TIMEOUT
+        if protected_data_bytes <= 0:
+            return floor
 
-        size_mb = total_par2_size_bytes / (1024 * 1024)
-        # Calculate expected time + 100% buffer (PAR2 is unpredictable)
+        size_mb = protected_data_bytes / (1024 * 1024)
+        # Conservative rate with 50% safety margin
         expected_seconds = size_mb / SafetyLimits.PAR2_REPAIR_SPEED_MB_PER_SEC
-        timeout = int(expected_seconds * 2.0)
+        timeout = int(expected_seconds * 1.5)
 
-        # Minimum 10 minutes, maximum 3 hours
-        return max(600, min(timeout, 10800))
+        # Minimum 10 minutes, maximum 6 hours
+        return max(floor, min(timeout, max(floor, 21600)))
+
+    @staticmethod
+    def calculate_video_timeout(file_size_bytes: int) -> int:
+        """
+        Calculate dynamic timeout for a full video demux pass based on file size.
+
+        Uses a 180s floor plus size divided by a conservative read rate, capped at 2 hours.
+
+        Args:
+            file_size_bytes: Size of video file in bytes
+
+        Returns:
+            Timeout in seconds (minimum VIDEO_CHECK_TIMEOUT, cap VIDEO_CHECK_MAX_TIMEOUT)
+        """
+        floor = SafetyLimits.VIDEO_CHECK_TIMEOUT
+        if file_size_bytes <= 0:
+            return floor
+
+        size_mb = file_size_bytes / (1024 * 1024)
+        timeout = int(floor + (size_mb / SafetyLimits.VIDEO_CHECK_SPEED_MB_PER_SEC))
+        return max(floor, min(timeout, max(floor, SafetyLimits.VIDEO_CHECK_MAX_TIMEOUT)))
 
 
 class TimeoutGuard:
@@ -205,7 +229,7 @@ class SubprocessSafety:
     @staticmethod
     def run_with_timeout(
         cmd: list[str],
-        timeout: int,
+        timeout: int | float,
         cwd: Path | None = None,
         operation: str = "Subprocess",
         expected_codes: list[int] | None = None,
@@ -281,6 +305,9 @@ class SubprocessSafety:
                                 stderr = SubprocessSafety._read_bounded_text(stderr_path)
                             except OSError:
                                 stdout, stderr = "", "Process killed after timeout"
+                            else:
+                                if "timeout" not in stderr.lower():
+                                    stderr = f"{stderr}\nProcess killed after timeout".strip()
                             return False, stdout, stderr, -1
 
                         finally:
@@ -329,6 +356,9 @@ class SubprocessSafety:
                         stdout, stderr = process.communicate(timeout=5)
                     except (subprocess.TimeoutExpired, OSError):
                         stdout, stderr = "", "Process killed after timeout"
+                    else:
+                        if "timeout" not in stderr.lower():
+                            stderr = f"{stderr}\nProcess killed after timeout".strip()
                     return False, stdout, stderr, -1
 
                 finally:
