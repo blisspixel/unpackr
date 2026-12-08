@@ -1,6 +1,6 @@
 """Single source of truth for the Unpackr package version and the Python floor."""
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 # Oldest CPython this release still runs on. Retired versions are not shimmed.
 MIN_PYTHON = (3, 11)

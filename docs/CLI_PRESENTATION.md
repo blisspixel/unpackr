@@ -43,7 +43,7 @@ Lines are truncated to the terminal width minus one. Truncation ignores ANSI col
 
 The wordmark is printed once, after configuration, when the terminal is wide enough. `--version` exits during argument parsing, before that banner.
 
-The end of a run is a three-line receipt: folders and bytes freed, videos moved, and the restore command including `--source`. It does not clear the screen and it does not print the wordmark again. The receipt is skipped when there is no source directory to report.
+The end of a run is a three-line receipt: folders and bytes moved to quarantine (or freed, in binary IEC units), videos moved, and the restore command including `--source` (in `--dry-run`, the undo row notes that no files changed instead of printing a restore command). It does not clear the screen and it does not print the wordmark again. The receipt is skipped when there is no source directory to report.
 
 ## Colour
 
