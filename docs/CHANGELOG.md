@@ -4,6 +4,21 @@ Release dates are included where recorded.
 
 ## Unreleased
 
+## v1.9.1 (2026-12-15)
+
+Paused-writer detection for archives and videos, explicit three-state writer probing, and mutation-boundary cleanup guards (#65).
+
+**Write-activity and archive safety**
+- Removed the stale-mtime gate on writer checks in `observe()`, `recheck()`, and `drifted()` so a paused or stalled writer holding a file open with an old modification time is never treated as settled (#65).
+- Added explicit three-state writer probing (`WriterProbe` with `active`, `no_writer`, and `unknown` statuses) and batched `probe_writers()` / `observe_many()` / `recheck_many()`:
+  - **Windows:** exclusive `CreateFileW(..., dwShareMode=0)` distinguishing `sharing_violation` (`active`), `no_open_handle` (`no_writer`), and `permission_limited` / `os_error` (`unknown`).
+  - **Linux:** single-pass native `/proc` scan checking `/proc/<pid>/fd` (exact path, `(deleted)` suffix, or basename + device/inode) and `/proc/<pid>/fdinfo` write flags (`O_WRONLY`/`O_RDWR`, ignoring read-only `O_RDONLY` fds and failing closed when `fdinfo` is unreadable).
+  - **macOS / other POSIX:** batched single-pass `psutil` open-file scan with `os.path.realpath` prefix normalization and explicit `permission_limited` / `budget_exceeded` reporting.
+- Wired archive preflight (`preflight_set`) and post-extract / delete mutation boundaries (`_process_archive_set`, `process_rar_files`, `_delete_path`, and `_remove_broken_set`) so actively written archive volumes are held as `archive_still_writing` (folder preserved, `--resume` revisits it, live exit `3`, dry-run exit `0`) while settled sibling archive sets in the same folder continue normally.
+- Wired `_handle_video` to `recheck()` so mutation-boundary writer detection reports `writer` accurately, and guarded `_remove_sample_videos` with `observe()` so actively written sample-named videos are held instead of deleted.
+- Updated `FileHandler.wait_for_file_release()` on Windows to rely on bounded `probe_writer()` checks without falling through into unbounded `psutil.process_iter()` open-file scans.
+- Updated `vhealth.py` docstring to reflect the Python `3.14+` floor and synced version/documentation references for `v1.9.1`.
+
 ## v1.9.0 (2026-12-08)
 
 Python 3.14+ modernization, filesystem/hashing hot-path optimizations, and streamlined CI.

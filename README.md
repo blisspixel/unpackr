@@ -1,7 +1,7 @@
 # Unpackr
 
 [![CI](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml/badge.svg)](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml)
-[![Release](https://img.shields.io/badge/release-v1.9.0-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.9.0)
+[![Release](https://img.shields.io/badge/release-v1.9.1-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.9.1)
 [![Python](https://img.shields.io/badge/python-3.14%E2%80%933.15-3776ab)](docs/BUILD.md)
 [![OS](https://img.shields.io/badge/os-Windows%20%7C%20Linux%20%7C%20macOS-4c566a)](docs/PLATFORMS.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20Commons%20Clause-lightgrey)](LICENSE)
@@ -10,7 +10,7 @@
 
 **Unpackr** turns a messy downloads folder (Usenet, torrents, or mixed archives) into a clean media library on **Windows, Linux, and macOS**. It repairs and unpacks archives, validates every video, moves healthy files to your destination, preserves music/photos/documents, and **removes the junk into a 14-day reversible quarantine**.
 
-Point it at a downloads folder — not hand-curated folders — and run it by hand when you are ready to clean. Unfinished download markers (`.part`, `.!qB`), unextractable archives, and damaged videos are removed as junk, while a final-name video still being written is kept (`video_still_writing`) for a later run.
+Point it at a downloads folder — not hand-curated folders — and run it by hand when you are ready to clean. Unfinished download markers (`.part`, `.!qB`), unextractable archives, and damaged videos are removed as junk, while any final-name video (`video_still_writing`) or archive (`archive_still_writing`) still held open or changing is kept for a later run.
 
 <table>
   <tr>
@@ -39,7 +39,7 @@ Point it at a downloads folder — not hand-curated folders — and run it by ha
 
 ## What It Does
 
-- **Keeps what matters:** moves verified videos to your library with clean names, preserves music, photos, documents, unknown collections, and any final-name video still being written (`video_still_writing`).
+- **Keeps what matters:** moves verified videos to your library with clean names, preserves music, photos, documents, unknown collections, and any final-name video (`video_still_writing`) or archive (`archive_still_writing`) still being written.
 - **Repairs & unpacks:** handles single and multi-volume RAR, 7z, and ZIP sets, using PAR2 to repair damaged or obfuscated volumes before extraction.
 - **Cleans the mess:** removes samples, previews, trailers, corrupt/truncated videos, unfinished download markers, extracted archive volumes, `.par2`/`.nfo`/`.sfv` spam, bait executables, and empty folders.
 - **Undo in one command:** removals go to `<source>/.unpackr-quarantine/<run_id>/` for 14 days by default (`unpackr restore latest --source "~/Downloads"`).
@@ -50,8 +50,8 @@ Point it at a downloads folder — not hand-curated folders — and run it by ha
 
 ```bash
 # 1. Install into an isolated environment (uv auto-fetches Python 3.14+ on any OS)
-uv tool install git+https://github.com/blisspixel/unpackr@v1.9.0
-# or: pipx install git+https://github.com/blisspixel/unpackr@v1.9.0
+uv tool install git+https://github.com/blisspixel/unpackr@v1.9.1
+# or: pipx install git+https://github.com/blisspixel/unpackr@v1.9.1
 
 # 2. Verify environment and tools before live runs
 unpackr-doctor

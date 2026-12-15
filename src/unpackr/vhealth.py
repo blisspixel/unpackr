@@ -1,7 +1,7 @@
 r"""
 vhealth - Check videos for corruption, find duplicates, detect samples.
 
-Works on Windows, Linux, and macOS. Requires Python 3.11+ and prefers ffmpeg
+Works on Windows, Linux, and macOS. Requires Python 3.14+ and prefers ffmpeg
 on PATH for full health validation.
 """
 

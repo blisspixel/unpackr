@@ -1084,16 +1084,20 @@ class FileHandler:
             is_locked = False
 
             # On Windows, psutil.Process.open_files() across every system process can hang
-            # for minutes on busy named pipes. When the file exists on disk, check exclusive
-            # sharing via CreateFileW first (sub-millisecond).
-            win_locked: bool | None = None
+            # for minutes on busy named pipes. When the file exists on disk, use the bounded
+            # CreateFileW probe directly instead of ever falling through into psutil.open_files().
             if is_windows() and path_obj.exists():
-                from unpackr.core.write_activity import writer_visible
+                from unpackr.core.write_activity import probe_writer
 
-                win_locked = writer_visible(path_obj)
-
-            if win_locked is not None:
-                is_locked = win_locked
+                probe = probe_writer(path_obj)
+                if probe.status == "no_writer":
+                    return True
+                if probe.status == "active":
+                    is_locked = True
+                elif not path_obj.exists():
+                    return True
+                else:
+                    is_locked = True
             else:
                 for proc in psutil.process_iter(attrs=["pid", "name"]):
                     try:

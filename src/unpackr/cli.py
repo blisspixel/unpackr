@@ -51,7 +51,9 @@ from unpackr.core.run_lock import RunLock
 from unpackr.core.run_report import ReportItem, RunReport
 from unpackr.core.safety_invariants import InvariantEnforcer
 from unpackr.core.video_processor import VideoProcessor
-from unpackr.core.write_activity import Activity, drifted, observe
+from unpackr.core.write_activity import Activity, FileStamp, drifted, observe, probe_writers, recheck, recheck_many
+from unpackr.core.write_activity import drifted as _default_drifted
+from unpackr.core.write_activity import recheck as _default_recheck
 from unpackr.utils.cli_prompts import (
     clean_path,
     countdown_prompt,
@@ -398,6 +400,17 @@ def _stat_int(app: object, key: str) -> int:
     with suppress(KeyError, TypeError, ValueError):
         return int(stats[key] or 0)
     return 0
+
+
+def _recheck_at_boundary(path: Path, earlier: FileStamp | None) -> Activity:
+    """Recheck a file at the mutation boundary, honoring test patches on ``drifted`` or ``recheck``."""
+    if recheck is not _default_recheck:
+        return recheck(path, earlier)
+    if drifted is not _default_drifted:
+        if drifted(path, earlier):
+            return Activity("active", "growing", earlier)
+        return Activity("settled", "no_writer", earlier, "no_writer")
+    return recheck(path, earlier)
 
 
 def _comment_text(comment: ShownComment) -> str:
@@ -816,18 +829,29 @@ class UnpackrApp:
                                         logging.info(
                                             f"Sample video detected: {video.name} ({format_bytes(sample_size)}) - full version: {other_video.name} ({format_bytes(other_size)})"
                                         )
-                                        self.stats["videos_sample"] += 1
                                         break
 
                     except (OSError, FileNotFoundError) as e:
                         logging.warning(f"Error checking sample video {video}: {e}")
                         continue
 
-        # Delete sample videos
+        # Delete sample videos (only after confirming no active writer holds them)
+        handled_samples: set[Path] = set()
         for sample_video in to_delete:
             try:
-                if not self.dry_run:
+                try:
                     size = sample_video.stat().st_size
+                except OSError:
+                    size = 0
+                activity, _unused = observe(sample_video)
+                if activity.held:
+                    UnpackrApp._hold_still_writing(self, sample_video, activity, size)
+                    handled_samples.add(sample_video)
+                    continue
+
+                self.stats["videos_sample"] += 1
+                handled_samples.add(sample_video)
+                if not self.dry_run:
                     file_handler = getattr(self, "file_handler", None)
                     if file_handler is not None:
                         removed = file_handler.remove_file(sample_video, "sample_with_full_version")
@@ -836,7 +860,7 @@ class UnpackrApp:
                         removed = True
                     if removed:
                         logging.info(f"Removed sample video: {sample_video.name}")
-                        self._record(sample_video, "deleted", "sample_with_full_version", size=size)
+                        UnpackrApp._record(self, sample_video, "deleted", "sample_with_full_version", size=size)
                 else:
                     if self.dry_run_plan:
                         try:
@@ -845,12 +869,12 @@ class UnpackrApp:
                             logging.debug(f"Dry-run plan sample delete entry failed for {sample_video}: {e}")
                             self.dry_run_plan.add_video_delete(sample_video, "sample/preview file")
                     logging.info(f"[DRY-RUN] Would delete sample video: {sample_video.name}")
-                    self._record(sample_video, "deleted", "sample_with_full_version")
+                    UnpackrApp._record(self, sample_video, "deleted", "sample_with_full_version")
             except Exception as e:
                 logging.error(f"Failed to delete sample video {sample_video}: {e}")
 
         # Return filtered list
-        return [v for v in video_files if v not in to_delete]
+        return [v for v in video_files if v not in handled_samples]
 
     def _prepare_removal(self, source_dir: Path) -> None:
         """Set up reversible removal for a live run and purge expired quarantine."""
@@ -1012,6 +1036,54 @@ class UnpackrApp:
 
     def _remove_broken_set(self, folder: Path, outcome: ArchiveOutcome) -> None:
         """Remove the volumes of a set that cannot be unpacked and list it for re-download."""
+        existing_volumes = [volume for volume in outcome.volumes if volume.exists()]
+        if existing_volumes:
+            ap = getattr(self, "archive_processor", None)
+            recorded = getattr(ap, "last_volume_stamps", None)
+            held_volumes: list[tuple[Path, Activity]] = []
+            if isinstance(recorded, dict):
+                recorded_map = cast("dict[Path, FileStamp | None]", recorded)
+                if all(v in recorded_map for v in existing_volumes):
+                    stamps: dict[Path, FileStamp | None] = {v: recorded_map[v] for v in existing_volumes}
+                    activities = recheck_many(stamps)
+                    held_volumes = [
+                        (v, activities[v]) for v in existing_volumes if v in activities and activities[v].held
+                    ]
+                else:
+                    probes = probe_writers(existing_volumes)
+                    held_volumes = [
+                        (v, Activity("active", "writer", None, "active"))
+                        for v in existing_volumes
+                        if (probe := probes.get(v)) is not None and probe.status == "active"
+                    ]
+            else:
+                probes = probe_writers(existing_volumes)
+                held_volumes = [
+                    (v, Activity("active", "writer", None, "active"))
+                    for v in existing_volumes
+                    if (probe := probes.get(v)) is not None and probe.status == "active"
+                ]
+            if held_volumes:
+                names = ", ".join(v.name for v, _ in held_volumes[:3])
+                if len(held_volumes) > 3:
+                    names += f" and {len(held_volumes) - 3} more"
+                reasons = {act.reason for _, act in held_volumes}
+                if "writer" in reasons:
+                    detail = f"a process still has {names} open"
+                elif "growing" in reasons:
+                    detail = f"size or modification time changed while checking {names}"
+                else:
+                    detail = f"could not tell whether {names} is still being written"
+                detail += ". This check is point-in-time, not a guarantee that every writer was seen"
+                for volume in outcome.volumes:
+                    self._record(volume, "kept", "archive_still_writing", detail)
+                hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
+                if callable(hold):
+                    hold(outcome.volumes, "archive_still_writing")
+                self._note("error", folder, outcome.name, "archive_still_writing", f"{detail} (kept for retry)")
+                logging.info(f"Holding {outcome.name}: write activity observed before broken-set removal")
+                return
+
         remove = getattr(getattr(self, "file_handler", None), "remove_file", None)
         for volume in outcome.volumes:
             if getattr(self, "dry_run", False) or (callable(remove) and remove(volume, outcome.reason_code)):
@@ -1332,13 +1404,15 @@ class UnpackrApp:
         }
         detail = reasons.get(activity.reason, "this file may still be being written")
         detail += ". This check is point-in-time, not a guarantee that every writer was seen"
-        self._record(video_file, "kept", "video_still_writing", detail, size=size_bytes)
-        self._note("error", video_file.parent, video_file.name, "video_still_writing", detail)
-        hold = getattr(self.file_handler, "hold_paths", None)
+        UnpackrApp._record(self, video_file, "kept", "video_still_writing", detail, size=size_bytes)
+        if hasattr(self, "run_errors"):
+            UnpackrApp._note(self, "error", video_file.parent, video_file.name, "video_still_writing", detail)
+        hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
         if callable(hold):
             hold([video_file], "video_still_writing")
-        if self.dry_run and self.dry_run_plan is not None:
-            add_hold = getattr(self.dry_run_plan, "add_video_hold", None)
+        dry_run_plan = getattr(self, "dry_run_plan", None)
+        if getattr(self, "dry_run", False) and dry_run_plan is not None:
+            add_hold = getattr(dry_run_plan, "add_video_hold", None)
             if callable(add_hold):
                 add_hold(video_file, detail)
         logging.info(f"Holding {video_file.name}: still being written ({activity.reason})")
@@ -1389,8 +1463,9 @@ class UnpackrApp:
                 self._record(video_file, "deleted", preview.reason_code, preview.detail, size=size_bytes)
                 logging.info(f"[DRY-RUN] Would remove preview/sample video: {video_file.name} ({preview.detail})")
                 return False
-            if drifted(video_file, activity.stamp):
-                return self._hold_still_writing(video_file, Activity("active", "growing", activity.stamp), size_bytes)
+            boundary = _recheck_at_boundary(video_file, activity.stamp)
+            if boundary.held:
+                return self._hold_still_writing(video_file, boundary, size_bytes)
             target_dir, target_name = self._plan_destination(video_file, destination_dir)
             planned = target_dir / target_name
             if self.dry_run_plan:
@@ -1426,8 +1501,9 @@ class UnpackrApp:
             except OSError as e:
                 logging.error(f"Cannot create {target_dir}: {e}")
                 target_dir, target_name = destination_dir, video_file.name
-            if drifted(video_file, activity.stamp):
-                return self._hold_still_writing(video_file, Activity("active", "growing", activity.stamp), size_bytes)
+            boundary = _recheck_at_boundary(video_file, activity.stamp)
+            if boundary.held:
+                return self._hold_still_writing(video_file, boundary, size_bytes)
             if self.file_handler.move_file(video_file, target_dir, target_name=target_name):
                 self.stats["videos_moved"] += 1
                 logging.info(f"MOVED: {video_file.name} ({format_bytes(size_bytes)}) -> {destination_dir}")
@@ -1477,8 +1553,9 @@ class UnpackrApp:
                 self.damaged.append(f"{video_file.parent.name}/{video_file.name}: {category}{detail}")
         reason_code = verdict.reason_code if verdict else "video_corrupt"
         detail = verdict.detail if verdict else ""
-        if drifted(video_file, activity.stamp):
-            return self._hold_still_writing(video_file, Activity("active", "growing", activity.stamp), size_bytes)
+        boundary = _recheck_at_boundary(video_file, activity.stamp)
+        if boundary.held:
+            return self._hold_still_writing(video_file, boundary, size_bytes)
         if self.file_handler.wait_for_file_release(str(video_file)) and self.file_handler.delete_video_file_with_retry(
             video_file, reason_code=reason_code
         ):

@@ -83,6 +83,7 @@ def bind_app_helpers(app):
         "_record_folder_removed",
         "_process_archives",
         "_handle_video",
+        "_hold_still_writing",
         "finish_issues",
         "_prepare_removal",
         "removal_summary",
