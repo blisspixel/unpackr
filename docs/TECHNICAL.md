@@ -16,7 +16,8 @@ src/unpackr/
 |   |-- logger.py
 |   |-- safety_invariants.py
 |   |-- structured_events.py
-|   `-- video_processor.py
+|   |-- video_processor.py
+|   `-- write_activity.py
 |-- utils/
 |   |-- cli_render.py
 |   |-- cli_prompts.py
@@ -75,6 +76,7 @@ Why:
 ## Safety Model
 
 - Fail-closed behavior for uncertain destructive operations
+- Three-state OS writer probes (`src/unpackr/core/write_activity.py`: Windows `CreateFileW`, Linux `/proc` fd/fdinfo scan, batched POSIX `psutil`) run unconditionally at preflight and mutation boundaries regardless of mtime age
 - Path and input validation before I/O operations
 - Recursion/loop/runtime guards (`src/unpackr/utils/safety.py`)
 - Retry + backoff for transient lock/permission failures

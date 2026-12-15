@@ -17,6 +17,7 @@ from unpackr.core.config import ConfigSource
 from unpackr.core.junk_rules import dangerous_extensions
 from unpackr.core.remover import Remover, is_internal
 from unpackr.core.safety_invariants import InvariantEnforcer
+from unpackr.core.write_activity import Activity, FileStamp, file_stamp, observe_many, probe_writer, recheck_many
 from unpackr.utils.defensive import StateValidator
 from unpackr.utils.error_messages import log_error
 from unpackr.utils.filesystem_policy import (
@@ -465,6 +466,22 @@ def is_archive_related(path: Path) -> bool:
     )
 
 
+def _format_still_writing_detail(held_items: list[tuple[Path, Activity]]) -> str:
+    """Format a human-readable detail message for an archive set held due to write activity."""
+    names = ", ".join(path.name for path, _ in held_items[:3])
+    more = len(held_items) - 3
+    if more > 0:
+        names = f"{names} and {more} more"
+    reasons = {activity.reason for _, activity in held_items}
+    if "writer" in reasons:
+        detail = f"a process still has {names} open"
+    elif "growing" in reasons:
+        detail = f"size or modification time changed while checking {names}"
+    else:
+        detail = f"could not tell whether {names} is still being written"
+    return f"{detail}. This check is point-in-time, not a guarantee that every writer was seen"
+
+
 class ArchiveProcessor:
     """Handles archive extraction and repair operations."""
 
@@ -488,6 +505,7 @@ class ArchiveProcessor:
         if destination_root:
             self.enforcer = InvariantEnforcer(destination_root, config)
         self.last_outcomes: list[ArchiveOutcome] = []
+        self.last_volume_stamps: dict[Path, FileStamp | None] = {}
         self.last_par2 = Par2Outcome("none", "", "")
         self._last_path_check: str = "archive_unsafe_paths"
         self._last_unpacked_bytes: int | None = None
@@ -522,6 +540,7 @@ class ArchiveProcessor:
             True if processing completed successfully, False otherwise
         """
         self.last_outcomes = []
+        self.last_volume_stamps = {}
         try:
             archive_sets = find_archive_sets(folder)
             if not archive_sets:
@@ -542,6 +561,11 @@ class ArchiveProcessor:
                     break
 
                 outcome = self._process_archive_set(archive_set, folder)
+                if outcome.status == "extracted":
+                    stamps = {v: self.last_volume_stamps.get(v) or file_stamp(v) for v in outcome.volumes}
+                    held_before_delete = self._recheck_volumes_held(archive_set, folder, stamps)
+                    if held_before_delete is not None:
+                        outcome = held_before_delete
                 self.last_outcomes.append(outcome)
                 if outcome.status == "extracted":
                     success_count += 1
@@ -566,17 +590,55 @@ class ArchiveProcessor:
             )
             return False
 
+    def _recheck_volumes_held(
+        self,
+        archive_set: ArchiveSet,
+        folder: Path,
+        volume_stamps: dict[Path, FileStamp | None],
+    ) -> ArchiveOutcome | None:
+        """Recheck archive volumes at a mutation boundary; return a held outcome if any volume is active or changed."""
+        if not volume_stamps:
+            return None
+        activities = recheck_many(volume_stamps)
+        held_items = [(v, activities[v]) for v in archive_set.volumes if v in activities and activities[v].held]
+        if not held_items:
+            return None
+        detail = _format_still_writing_detail(held_items)
+        log_error(
+            what_failed=f"Holding {archive_set.name}",
+            reason=detail,
+            action="Wait for the writer to finish and run again with --resume",
+            location=folder,
+        )
+        return ArchiveOutcome(archive_set.name, "held", "archive_still_writing", detail, list(archive_set.volumes))
+
     def preflight_set(self, archive_set: ArchiveSet, folder: Path) -> ArchiveOutcome | None:
         """Read-only checks that decide whether a set can be extracted.
 
-        Returns the outcome for a set that must not be extracted (missing volume,
-        no 7-Zip, password, unreadable, unsafe or dangerous contents), or None
-        when extraction can go ahead. Dry runs call this too, so the plan holds
-        and blocks the same sets the live run will.
+        Returns the outcome for a set that must not be extracted (still being
+        written, missing volume, no 7-Zip, password, unreadable, unsafe or
+        dangerous contents), or None when extraction can go ahead. Dry runs call
+        this too, so the plan holds and blocks the same sets the live run will.
         """
 
         def outcome(status: str, code: str, detail: str) -> ArchiveOutcome:
             return ArchiveOutcome(archive_set.name, status, code, detail, list(archive_set.volumes))
+
+        volume_stamps: dict[Path, FileStamp | None] = {}
+        if archive_set.volumes:
+            activities = observe_many(archive_set.volumes)
+            volume_stamps = {v: activities[v].stamp for v in archive_set.volumes if v in activities}
+            self.last_volume_stamps.update(volume_stamps)
+            held_items = [(v, activities[v]) for v in archive_set.volumes if v in activities and activities[v].held]
+            if held_items:
+                detail = _format_still_writing_detail(held_items)
+                log_error(
+                    what_failed=f"Holding {archive_set.name}",
+                    reason=detail,
+                    action="Wait for the writer to finish and run again with --resume",
+                    location=folder,
+                )
+                return outcome("held", "archive_still_writing", detail)
 
         if archive_set.missing or archive_set.first is None:
             missing = self.describe_missing(archive_set.missing)
@@ -600,6 +662,10 @@ class ArchiveProcessor:
         self._reset_path_check()
         if self._validate_archive_paths(archive_file, folder, sevenzip_cmd):
             return None
+        if self._last_path_check in ("archive_password", "archive_unlistable"):
+            held_after = self._recheck_volumes_held(archive_set, folder, volume_stamps)
+            if held_after is not None:
+                return held_after
         if self._last_path_check == "archive_password":
             log_error(
                 what_failed=f"Could not open {archive_file.name}",
@@ -643,6 +709,10 @@ class ArchiveProcessor:
             held = self.preflight_set(archive_set, folder)
             if held is not None:
                 return held
+            volume_stamps: dict[Path, FileStamp | None] = {
+                v: self.last_volume_stamps.get(v) or file_stamp(v) for v in archive_set.volumes
+            }
+            self.last_volume_stamps.update(volume_stamps)
             sevenzip_cmd = self.system_check.get_tool_command("7z") or []
 
             start_time = time.time()
@@ -698,6 +768,9 @@ class ArchiveProcessor:
                             location=archive_file.parent,
                         )
                         return outcome("blocked", reason_code, detail)
+                    held_after = self._recheck_volumes_held(archive_set, folder, volume_stamps)
+                    if held_after is not None:
+                        return held_after
                     self._promote_staged_tree(
                         stage_dir, folder, protected_names={v.name.lower() for v in archive_set.volumes}
                     )
@@ -716,6 +789,10 @@ class ArchiveProcessor:
             status, reason_code, reason = classify_extract_failure(
                 stdout or "", stderr or "", code, extraction_timeout, success=success
             )
+            if status == "failed" or reason_code in BROKEN_SET_REASONS:
+                held_after = self._recheck_volumes_held(archive_set, folder, volume_stamps)
+                if held_after is not None:
+                    return held_after
             log_error(
                 what_failed=f"Failed to extract {archive_file.name}",
                 reason=reason,
@@ -924,6 +1001,11 @@ class ArchiveProcessor:
         if self.remover is None:
             logging.error(f"Refusing to remove {file}: no remover configured for this run")
             return
+        if file.exists():
+            writer = probe_writer(file)
+            if writer.status == "active":
+                logging.warning(f"Refusing to remove {file}: active writer detected ({writer.reason})")
+                return
 
         for attempt in range(3):
             try:

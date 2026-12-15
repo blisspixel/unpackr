@@ -4,7 +4,7 @@ Unpackr turns a messy downloads folder into a clean one: it keeps the good conte
 
 ## Version Focus
 
-- Current line: `1.9.x` (latest: `1.9.0`, December 2026) — first-class **Windows, Linux, and macOS**, Python `3.14` to `3.15`
+- Current line: `1.9.x` (latest: `1.9.1`, December 2026) — first-class **Windows, Linux, and macOS**, Python `3.14` to `3.15`
 - Primary objective: delete the junk decisively, never the good file, and make every removal reversible and explained
 
 ## Quality Baseline
@@ -117,6 +117,17 @@ Status:
 - Safe `vhealth` execution order (health before byte-exact SHA-256 duplicates, quarantine by default, evidence-based sample checks).
 - Durable `--resume` semantics (dry-run never clears live checkpoints; held/errored folders are revisited on resume) and release cleanup fixes (subtree image totals, multi-disc preservation, uniform-unit sample ranking).
 - Binary IEC byte formatting (`KiB`/`MiB`/`GiB`), quarantine-accurate receipts, UTC run IDs with collision suffixes, and on-demand `unpackr update [--check]` against checksummed, provenance-attested GitHub Releases.
+
+### Done: Python 3.14 Modernization And Hot-Path Performance (`1.9.0`)
+
+- Raised the Python support floor to `3.14+` (`3.14` and `3.15`) and adopted Python 3.14 language and stdlib features across `src/unpackr`.
+- Replaced hot-path tree walks with iterative `os.scandir`, single-`lstat` symlink detection, and C-accelerated `hashlib.file_digest` hashing in `vhealth` and `unpackr update`.
+
+### Done: Paused-Writer Archive And Mutation-Boundary Protection (`1.9.1`)
+
+- Redesigned `write_activity.py` around explicit three-state writer probes (`active`, `no_writer`, `unknown`) with Windows `CreateFileW`, Linux `/proc` fd/fdinfo scanning, and batched POSIX `psutil` scanning; removed the stale-mtime bypass so paused writers with old modification times are never treated as settled.
+- Wired batched write-activity preflight and mutation-boundary rechecks across archive extraction, archive volume deletion, broken-set cleanup, sample-video removal, and video moves/deletes (`archive_still_writing` and `video_still_writing`).
+- Removed the Windows `psutil.process_iter()` fallback in `FileHandler.wait_for_file_release()`.
 
 ### Next
 

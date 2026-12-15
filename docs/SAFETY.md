@@ -24,7 +24,7 @@ With the default `delete_mode: "quarantine"`, nothing a live run removes is dest
 Usenet and torrent releases are mostly not the video you wanted. Each top-level release folder is screened before anything else happens:
 
 - **Unfinished downloads.** Files ending in `.!qB`, `.!ut`, `.part`, `.crdownload`, `.partial`, `.download` or `.aria2` (`incomplete_download_markers`) are junk: they are removed (`download_incomplete`) and the finished files in the same release are processed as usual.
-- **Still being written.** A final-name video whose size or modification time changes during the check, or that a process still has open, is kept (`video_still_writing`). The folder stays. A live run exits `3`. A dry run names the same reason and exits `0`. The check is point-in-time: a writer that stays quiet and does not show up in the open-file list can still be missed, and the file is checked again immediately before it is moved.
+- **Still being written.** A final-name video (`video_still_writing`) or archive volume (`archive_still_writing`) whose size or modification time changes during the check, or that a process still holds open — even if its modification time is old because the writer paused — is kept. The folder stays so a later run (or `--resume`) can finish it while settled sibling archives or videos continue normally. A live run exits `3`. A dry run names the same reason and exits `0`. Writer probing distinguishes `active`, `no_writer`, and `unknown` (permission-limited or budget-exceeded scans) and rechecks immediately before extraction, move, or removal. The check is point-in-time: a writer that stays quiet and is not observable by the OS can still be missed.
 - **Disc structures.** A release with `VIDEO_TS` or `BDMV` is kept whole (`disc_structure_kept`).
 - **Bait.** Executables, scripts, shortcuts and installers (`.exe`, `.lnk`, `.scr`, `.bat`, `.cmd`, `.js`, `.vbs`, `.hta`, `.ps1`, `.msi`, `.jar` and more, see `dangerous_extensions`), names that disguise their type (`Movie.mkv.exe`, Unicode direction controls) and subtitles that are oversized or binary are removed (to quarantine by default) and the **whole release fails**: no video from it is moved, the decoy stays for review, and the run exits `3` with `folder_failed_security`. Archives whose listing contains such files are never extracted (`archive_dangerous_member`). Two exceptions are removed and flagged without failing the release: `rename.bat`/`rename.sh` next to a real video, and RARBG's `RARBG_DO_NOT_MIRROR.exe` placeholder. Unpackr never runs or opens any of these files.
 - **Junk by name.** Tracker spam (`RARBG.txt`, `WWW.*.COM*`), OS cruft (`Thumbs.db`, `.DS_Store`, `desktop.ini`, `._*`, `@eaDir`), torrent padding files (verified all zeros) and empty files are removable whatever their extension (`junk_name_patterns`).
@@ -52,6 +52,7 @@ Usenet and torrent releases are mostly not the video you wanted. Each top-level 
 |------|---------------|
 | Videos that pass validation | Moved to destination |
 | A final-name video still being written | Kept for this run (`video_still_writing`). A later run decides |
+| An archive volume still being written or held open by a writer | Kept for this run (`archive_still_writing`). A later run decides |
 | Folders with music, however few files | Yes: `min_music_files` (default 1) |
 | Folders with photos, however few | Yes: `min_image_files` (default 1) |
 | Folders with documents | Yes: `min_documents` (default 1) |
@@ -89,6 +90,7 @@ A manual run means "clean now". Human text and `--json` use the same reason. Dry
 |--------|--------|-----------|
 | `download_incomplete` | removed | 0 |
 | `video_still_writing` | kept | 3 |
+| `archive_still_writing` | kept | 3 |
 | `archive_volume_missing` | removed | 0 |
 | `archive_password` | removed | 0 |
 | `video_ok` | moved | 0 |
