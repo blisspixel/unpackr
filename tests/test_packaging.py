@@ -34,7 +34,8 @@ def test_wheel_exposes_only_the_unpackr_package(tmp_path):
     assert f"Version: {__version__}" in metadata
     assert "Requires-Python: >=3.14" in metadata
     assert "https://github.com/blisspixel/unpackr" in metadata
-    assert "License-Expression: Apache-2.0 AND LicenseRef-Commons-Clause-1.0" in metadata
+    assert "License-Expression: Apache-2.0" in metadata
+    assert "Commons-Clause" not in metadata
     assert "License-File: LICENSE" in metadata
     assert any(name.endswith(".dist-info/licenses/LICENSE") for name in names)
     assert "Programming Language :: Python :: 3.14" in metadata

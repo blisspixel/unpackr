@@ -32,6 +32,7 @@ Security hardening, safety & integrity fixes, performance optimization, operator
 - Enriched `vhealth --json` with additive `duplicate_pairs`, `potential_duplicate_pairs`, `deleted`, and `removal` metadata; included junk and removed files in `DryRunPlan` disk-space summaries; aligned `presentation.py` ANSI stripping/truncation on ECMA-48 CSI sequences; and ensured `--no-color` exports `NO_COLOR=1`.
 
 **Packaging & CI**
+- Relicensed from Apache 2.0 + Commons Clause to standard Apache License 2.0 (`LICENSE`, `pyproject.toml`, `README.md`).
 - Migrated `pyproject.toml` to PEP 639 license metadata, removed legacy `requirements.txt`, pruned dead Dependabot pre-commit config, and added workflow concurrency, timeouts, full macOS suite execution, Windows `mypy` + `pyright`, expanded `windows-real-tools` coverage, JUnit execution assertions, and clean-venv wheel installation smoke tests.
 
 ## v1.10.0 (2026-12-23)
