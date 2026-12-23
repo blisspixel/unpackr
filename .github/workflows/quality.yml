@@ -150,6 +150,11 @@ jobs:
           tests/test_wave4_vhealth_and_summary.py
           tests/test_wave5_updater.py
           tests/test_wave6_hardening_and_ux.py
+          tests/test_durability_and_small_videos.py
+          tests/test_positive_evidence.py
+          tests/test_process_supervision.py
+          tests/test_par2_index.py
+          tests/test_verification_ledger.py
 
   windows-real-tools:
     runs-on: windows-latest
@@ -259,7 +264,7 @@ jobs:
           }
 
       - name: Real-tool pytest
-        run: python -m pytest -q --junitxml=windows-real-tools.xml tests/test_par2_and_parity.py tests/test_video_archive_safety.py tests/test_naming_layout.py tests/test_quarantine_restore.py tests/test_external_tools_optional.py tests/test_policy_matrix.py tests/test_write_activity.py tests/test_journal_durability.py tests/test_wave2_integrity.py
+        run: python -m pytest -q --junitxml=windows-real-tools.xml tests/test_par2_and_parity.py tests/test_video_archive_safety.py tests/test_naming_layout.py tests/test_quarantine_restore.py tests/test_external_tools_optional.py tests/test_policy_matrix.py tests/test_write_activity.py tests/test_journal_durability.py tests/test_wave2_integrity.py tests/test_durability_and_small_videos.py tests/test_positive_evidence.py tests/test_process_supervision.py tests/test_par2_index.py tests/test_verification_ledger.py
 
       - name: Fail if a required test was skipped
         run: python scripts/assert_junit_executed.py windows-real-tools.xml

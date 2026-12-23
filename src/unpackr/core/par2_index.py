@@ -12,7 +12,6 @@ unrecognized, or untrusted packets are ignored safely and fall back to ``*``.
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 import struct
 from dataclasses import dataclass, field
@@ -381,7 +380,15 @@ def inspect_par2_folder(
     def _find_on_disk(rel_name: str) -> Path | None:
         direct = folder / rel_name
         try:
-            if direct.is_file() and not is_linklike(direct):
+            cur = direct
+            while cur != folder:
+                if is_linklike(cur):
+                    return None
+                parent = cur.parent
+                if parent == cur:
+                    return None
+                cur = parent
+            if direct.is_file():
                 return direct
         except OSError:
             pass
@@ -424,7 +431,7 @@ def inspect_par2_folder(
             else:
                 missing_names.append(fentry.name)
                 if fentry.length > 0 and s.slice_size > 0:
-                    needed_blocks += math.ceil(fentry.length / s.slice_size)
+                    needed_blocks += (fentry.length + s.slice_size - 1) // s.slice_size
 
         missing_by_set[s.set_id] = tuple(missing_names)
         needed_blocks_by_set[s.set_id] = needed_blocks

@@ -241,7 +241,7 @@ class UnpackrDoctor:
                 continue
             try:
                 test_cmd = [resolved] if tool_name != "ffmpeg" else [resolved, "-version"]
-                subprocess.run(test_cmd, capture_output=True, timeout=2)
+                subprocess.run(test_cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=2)
                 return True, resolved
             except OSError, ValueError, subprocess.TimeoutExpired:  # missing, not executable, malformed, or hung
                 continue
@@ -287,6 +287,7 @@ class UnpackrDoctor:
                 command,
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
                 timeout=3,
             )
         except OSError, subprocess.TimeoutExpired:

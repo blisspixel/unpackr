@@ -299,3 +299,29 @@ class TestPar2IndexAndSfv:
         assert u_dry.status == "held"
         assert u_dry.reason_code == "archive_volume_missing"
         assert u_dry.evidence is not None and u_dry.evidence.is_positive_damage
+
+    def test_refuses_symlinked_subdirectory_member(self, tmp_path: Path) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.rar").write_bytes(b"SECRET" * 100)
+        folder = tmp_path / "rel"
+        inside = folder / "real_dir"
+        inside.mkdir(parents=True)
+        (inside / "inner.rar").write_bytes(b"INSIDE" * 100)
+        try:
+            (folder / "escape").symlink_to(outside, target_is_directory=True)
+            (folder / "sublink").symlink_to(inside, target_is_directory=True)
+        except OSError, NotImplementedError:
+            import pytest
+
+            pytest.skip("symlinks unavailable in this environment")
+        _write_par2_set(
+            folder,
+            "s.par2",
+            b"8" * 16,
+            [("escape/secret.rar", b"SECRET" * 100), ("sublink/inner.rar", b"INSIDE" * 100)],
+            slice_size=1024,
+        )
+        analysis = inspect_par2_folder(folder)
+        assert analysis.missing_by_set[b"8" * 16] == ("sublink/inner.rar",)
+        assert all("secret.rar" not in e.name for e in analysis.sets[0].files)

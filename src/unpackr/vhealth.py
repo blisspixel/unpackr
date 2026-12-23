@@ -1021,10 +1021,12 @@ class VideoHealthChecker:
                     if min_resolution:
                         res = entry.resolution or self._get_resolution(video_file)
                         if res and not self._meets_min_resolution(res, min_resolution):
-                            self._freshly_checked_paths.add(video_file)
-                            self.low_res_videos.append((video_file, res))
-                            print(f"  {Fore.YELLOW}LOW RES{Style.RESET_ALL} ({res[0]}x{res[1]})")
-                            return
+                            res = self._get_resolution(video_file) or res
+                            if not self._meets_min_resolution(res, min_resolution):
+                                self._freshly_checked_paths.add(video_file)
+                                self.low_res_videos.append((video_file, res))
+                                print(f"  {Fore.YELLOW}LOW RES{Style.RESET_ALL} ({res[0]}x{res[1]})")
+                                return
                     self.reused_from_ledger += 1
                     self._ledger_hit_paths.add(video_file)
                     self.healthy_videos.append(video_file)
