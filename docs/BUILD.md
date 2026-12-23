@@ -12,9 +12,9 @@ On externally managed Pythons (Arch, Debian, Ubuntu, and PEP 668), install into 
 
 ```bash
 # Pinned release tag (recommended; uv auto-fetches Python 3.14+ if your OS ships older Python)
-uv tool install git+https://github.com/blisspixel/unpackr@v1.10.0
+uv tool install git+https://github.com/blisspixel/unpackr@v1.11.0
 # or, from a checkout: uv tool install .
-# pipx install git+https://github.com/blisspixel/unpackr@v1.10.0
+# pipx install git+https://github.com/blisspixel/unpackr@v1.11.0
 unpackr --help
 unpackr-doctor
 ```
@@ -47,7 +47,7 @@ Use the same Python `3.14+` interpreter for installation and command execution. 
 
 ## OS Notes
 
-- **Windows:** `unpackr.bat` / `vhealth.bat` wrappers are optional conveniences. Default config still lists common `Program Files` tool locations as fallbacks after PATH names.
+- **Windows:** `unpackr.bat` / `unpackr-doctor.bat` / `vhealth.bat` wrappers are optional conveniences. Default config still lists common `Program Files` tool locations as fallbacks after PATH names.
 - **Linux / macOS:** install tools from the platform package manager and keep `7z`/`7zz`, `par2`, and `ffmpeg` on `PATH`. Platform helpers also probe common Homebrew prefixes on macOS.
 - Cross-platform process detection and force-delete fallbacks live in `src/unpackr/utils/platform_support.py`.
 
@@ -55,6 +55,7 @@ Use the same Python `3.14+` interpreter for installation and command execution. 
 
 Windows wrappers:
 - `unpackr.bat`
+- `unpackr-doctor.bat`
 - `vhealth.bat`
 
 POSIX wrappers (Linux/macOS source checkouts):

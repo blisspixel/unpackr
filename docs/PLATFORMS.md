@@ -68,8 +68,8 @@ A missing destination folder is created automatically on a live run when its par
 Then install Unpackr:
 
 ```bash
-uv tool install git+https://github.com/blisspixel/unpackr@v1.10.0
-# pipx install git+https://github.com/blisspixel/unpackr@v1.10.0
+uv tool install git+https://github.com/blisspixel/unpackr@v1.11.0
+# pipx install git+https://github.com/blisspixel/unpackr@v1.11.0
 unpackr-doctor
 ```
 
@@ -105,7 +105,7 @@ From a source checkout:
 
 | OS | Launchers |
 |----|-----------|
-| Windows | `unpackr.bat`, `vhealth.bat` |
+| Windows | `unpackr.bat`, `unpackr-doctor.bat`, `vhealth.bat` |
 | Linux / macOS | `./unpackr.sh`, `./unpackr-doctor.sh`, `./vhealth.sh` |
 
 ```bash

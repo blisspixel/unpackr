@@ -6,10 +6,10 @@ Unpackr exists to delete things: it turns a messy downloads folder into a clean 
 
 With the default `delete_mode: "quarantine"`, nothing a live run removes is destroyed right away. Removed files and folders are moved to `<source>/.unpackr-quarantine/<run_id>/`, keeping their relative paths (a rename on the same filesystem, so it is instant). Every removal and every video moved to the destination is recorded in `<source>/.unpackr-runs/<run_id>.jsonl`.
 
-- `unpackr runs --source <dir>` lists recent runs with their actions and quarantined size.
-- `unpackr restore <run_id> --source <dir>` (or `restore latest`) puts quarantined files back and moves videos back from the destination when they are unchanged (size and modification time). `--path '<glob>'` restores part of a run; `--dry-run` previews.
-- Quarantined runs older than `quarantine_retention_days` (default 14) are purged at the start of the next live run. The purge only touches direct children of `.unpackr-quarantine`, never follows symlinks, and never runs during `--dry-run`.
-- `delete_mode: "trash"` sends removals to the desktop trash (freedesktop Trash on Linux, `~/.Trash` on macOS, the Recycle Bin on Windows); restore those from the trash.
+- `unpackr runs --source <dir>` lists recent runs with their actions, quarantined size, and `[incomplete recovery]` tags (`--limit`, `--run-id`, `--json`).
+- `unpackr restore <run_id> --source <dir>` (or `restore latest`) acquires the source lock and puts quarantined files back and moves videos back from the destination when they are unchanged (size and modification time). `--path '<glob>'` restores part of a run; `--dry-run` previews.
+- Quarantined runs older than `quarantine_retention_days` (default 14) are purged at the start of the next live run. `unpackr purge --source <dir> (--older-than DAYS | --run-id ID | --all) [--dry-run] [--yes] [--json]` lets you reclaim quarantine space on demand (under `RunLock`), while automatically sparing any run with unresolved recovery records. Purges only touch direct children of `.unpackr-quarantine`, never follow symlinks, and never modify files during `--dry-run`.
+- `delete_mode: "trash"` sends removals to the desktop trash (freedesktop Trash on Linux after verifying home-trash ownership/permissions, `~/.Trash` on macOS, the Recycle Bin on local fixed Windows drives — UNC/network/removable paths are refused so deletions never bypass Trash); restore those from the trash.
 - `delete_mode: "permanent"` keeps the previous behavior: removals are deleted immediately and cannot be restored by Unpackr.
 - `.unpackr-quarantine` and `.unpackr-runs` are never scanned, processed or cleaned up as content.
 - `unpackr-doctor --source <dir>` reports the quarantine size and warns above `quarantine_warn_mb`.
@@ -105,7 +105,8 @@ A manual run means "clean now". Human text and `--json` use the same reason. Dry
 - Memory-bounded failure tracking
 - Global runtime limit (default `48` hours; `max_runtime_hours`)
 
-### Disk Space Protection
+### Disk Space & Archive Bomb Protection
+- Enforces configurable `max_archive_entries` (default `50000`) and `max_decompression_ratio` (default `100` above `1 GiB` against actual archive disk size) before extracting, holding bomb-limit violations under `archive_bomb_limit`
 - Checks 1.1x the unpacked size from the 7-Zip listing plus 100 MiB free before extraction (falls back to 3x archive size when the listing gives no sizes)
 - Partial extractions are isolated in a staging directory and cleaned up on failure
 

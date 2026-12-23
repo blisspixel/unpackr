@@ -4,7 +4,7 @@ Unpackr turns a messy downloads folder into a clean one: it keeps the good conte
 
 ## Version Focus
 
-- Current line: `1.10.x` (latest: `1.10.0`, December 2026) — first-class **Windows, Linux, and macOS**, Python `3.14` to `3.15`
+- Current line: `1.11.x` (latest: `1.11.0`, December 2026) — first-class **Windows, Linux, and macOS**, Python `3.14` to `3.15`
 - Primary objective: delete the junk decisively, never the good file, and make every removal reversible and explained
 
 ## Quality Baseline
@@ -136,6 +136,13 @@ Status:
 - Added process-group / Windows Job Object subprocess supervision, `tool_stall_seconds` progress monitoring, and immediate first-`Ctrl+C` helper termination (#70).
 - Added pure-Python PAR 2.0 index + `.sfv` parsing (`par2_index.py`) for missing final volume detection, 16 KiB MD5 obfuscated rename matching, dry-run `par2_repair_expected` parity, and per-set candidate narrowing (#68, #71).
 - Added opt-in SQLite verification ledger (`vhealth --incremental`, `--recheck`, `vhealth_reverify_percent`) and `(st_dev, st_ino)` hardlink deduplication exclusion (#72).
+
+### Done: Security Hardening, Performance, Operator UX, And CI Parity (`1.11.0`)
+
+- **Security & preflight hardening:** archive separator-bypass guard, case-insensitive symlink rejection, zip-bomb entry/ratio limits (`max_archive_entries`, `max_decompression_ratio`), `kernel32` UTF-8 setup (no CWD `chcp`), `safe_which` lookups, bounded header-only updater metadata parsing & ZIP symlink refusal, fail-closed `validate_path` and `RunLock` (`restore`/`purge` locking), Windows UNC/network/removable trash refusal & POSIX home-trash checks, and ancestor-symlink / `O(1)` quarantine conflict guards in `Remover`.
+- **Reliability & safety:** SQLite busy/lock vs corruption handling and `-wal`/`-shm` symlink checks, `ffmpeg` `AV_NOPTS_VALUE`/`Duration: N/A` and path-stripped error handling, PAR2 non-recovery/size filtering and post-repair re-screening, `FILE_SHARE_READ` + long-path write-activity probing, and `LoopSafety` held volume reporting (`archive_loop_limit`).
+- **Performance & benchmarks:** `VerificationLedger` v2 (`duration_s`, `is_low_quality`, indexed `json_each` batch lookups), single-probe `vhealth` metadata cache, shared ledger across `unpackr --vhealth`, pre-scan dedup, and `benchmark_harness.py --workload multi-archive`.
+- **Operator UX & CI parity:** `unpackr purge` (sparing unresolved recovery runs), `unpackr runs --limit`/`--run-id`/`[incomplete recovery]`, `unpackr-doctor --destination` & unknown config key warnings, `output_layout` placeholder validation, enriched `vhealth --json`, accurate `DryRunPlan` freed-space reporting, PEP 639 packaging, full macOS CI + Windows `mypy`/`pyright`, and clean-venv wheel install smoke tests.
 
 ### Next
 

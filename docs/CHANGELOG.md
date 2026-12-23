@@ -4,6 +4,36 @@ Release dates are included where recorded.
 
 ## Unreleased
 
+## v1.11.0 (2026-12-23)
+
+Security hardening, safety & integrity fixes, performance optimization, operator UX improvements, PEP 639 packaging, and cross-platform CI parity.
+
+**Security & pre-flight hardening**
+- Hardened 7-Zip listing preflight against pre-header `-----` separator spoofing, rejected symlinks case-insensitively (`l` attribute), enforced configurable archive entry-count (`max_archive_entries`, default `50000`) and decompression-ratio (`max_decompression_ratio`, default `100` above `1 GiB` using actual volume sizes) bomb limits (`archive_bomb_limit`), and cleaned up temporary extraction staging directories.
+- Replaced Windows CWD-hijackable `chcp 65001` shell invocation with `kernel32.SetConsoleOutputCP(65001)` / `SetConsoleCP(65001)` and routed binary lookups in `config.py` and `updater.py` through `safe_which`.
+- Hardened `updater.py` with size-bounded header-only `METADATA` parsing, ZIP symlink entry rejection, and URL traversal checks (`..`, `%2e%2e`, backslashes).
+- Made `RunLock` fail-closed on Windows `OSError` and retry POSIX `FileNotFoundError`; acquired `RunLock` during `unpackr restore` and `unpackr purge`; hardened `defensive.py` (`validate_path` containment when `base_dir` is set, `NamedTemporaryFile` writable probes), `platform_support.py` (`_force_delete_posix` chmod fallback), and Windows component/filename sanitization (`sanitize_windows_reserved_name()`).
+- Hardened desktop trash disposal (`trash.py`) to refuse Windows UNC/network/removable paths, validate POSIX trash directory ownership/permissions, and create `~/.Trash` safely on macOS; added ancestor-symlink guards, `O(1)` quarantine conflict targeting, and sidecar cleanup in `Remover`.
+
+**Reliability & safety fixes**
+- Distinguished SQLite lock/busy `OperationalError` from true corruption in `VerificationLedger` and added symlink checks for `-wal` / `-shm` database companion files.
+- Updated `ffmpeg` video health checking to ignore negative `AV_NOPTS_VALUE` timestamps, accept `Duration: N/A` streams with decoded video frames, and strip the input file path/stem from stderr before matching corruption keywords.
+- Hardened PAR2 and archive handling: checked `is_recovery=False` and expected volume sizes in `par2_index.py`, avoided wildcard `*` args when linklike entries exist in a folder, widened split-archive regexes (`.r00`, `.r000`, `.z01`+, `part00.rar`), re-screened folders after PAR2 repairs, held remaining unextracted volumes on `LoopSafety` break (`archive_loop_limit`), and enforced word boundaries on sample matching.
+- Updated `write_activity.py` to open Windows handles with `FILE_SHARE_READ` + `\\?\` long-path support, inspect `psutil` open-file mode strings, and short-circuit `observe()` when missing/active.
+
+**Performance**
+- Added `VerificationLedger` schema v2 (`duration_s`, `is_low_quality` with idempotent `ALTER TABLE` migration and indexed `json_each` batch lookups) and seeded a single-probe `_probe_cache` in `VideoHealthChecker` (`vhealth`).
+- Reused `UnpackrApp.verification_ledger` and `incremental=True` when running `unpackr --vhealth`, deduped pre-scan PAR2/archive discovery and subtitle scans, and switched `vhealth._find_videos()` to iterative `os.scandir`.
+- Fixed `EnvironmentProfiler` `--work-dir` probe cleanup and added `--workload multi-archive` to `scripts/benchmark_harness.py`.
+
+**Operator UX & diagnostics**
+- Added `unpackr purge` (`--older-than`, `--run-id`, `--all`, `--dry-run`, `--yes`, `--json`) sparing runs with unresolved recovery sidecars, plus `unpackr runs --limit`, `--run-id`, and `[incomplete recovery]` indicators.
+- Added `-d`/`--destination` write/filesystem/disk probes and `Config.unknown_key_warnings` reporting to `unpackr-doctor`, added `unpackr-doctor.bat`, rejected crash exit codes (`< 0`, `126`, `127`) during tool discovery, and validated `output_layout` template syntax and field names.
+- Enriched `vhealth --json` with additive `duplicate_pairs`, `potential_duplicate_pairs`, `deleted`, and `removal` metadata; included junk and removed files in `DryRunPlan` disk-space summaries; aligned `presentation.py` ANSI stripping/truncation on ECMA-48 CSI sequences; and ensured `--no-color` exports `NO_COLOR=1`.
+
+**Packaging & CI**
+- Migrated `pyproject.toml` to PEP 639 license metadata, removed legacy `requirements.txt`, pruned dead Dependabot pre-commit config, and added workflow concurrency, timeouts, full macOS suite execution, Windows `mypy` + `pyright`, expanded `windows-real-tools` coverage, JUnit execution assertions, and clean-venv wheel installation smoke tests.
+
 ## v1.10.0 (2026-12-23)
 
 Durability, positive damage evidence, process-tree supervision, pure-Python PAR 2.0 index/SFV awareness, and incremental `vhealth` ledger (#67–#74).

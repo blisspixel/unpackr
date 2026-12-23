@@ -8,10 +8,10 @@
 unpackr-doctor --json
 ```
 
-To diagnose the same custom configuration and source quarantine used for a run:
+To diagnose the same custom configuration and target paths used for a run (including write/filesystem/disk probes on `--destination` and warnings for unknown or removed config keys):
 
 ```bash
-unpackr-doctor --config "C:\path\to\config.json" --source "G:\Downloads" --json
+unpackr-doctor --config "C:\path\to\config.json" --source "G:\Downloads" --destination "G:\Videos" --json
 unpackr-doctor --version
 unpackr-doctor --no-color
 ```

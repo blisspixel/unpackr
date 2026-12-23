@@ -83,13 +83,13 @@ Current product code remains **sequential by design**. The matrix documents fail
 
 Parallel extraction/validation remains deferred until:
 
-1. This harness is the default evidence path in CI/docs (done).
+1. This harness is the default evidence path in CI/docs (done, including `--workload multi-archive`).
 2. A safety regression matrix for concurrent deletes/moves exists (done: `tests/test_safety_stress_matrix.py`).
 3. At least one real multi-archive operator workload is measured with and without concurrency (still required for any concurrency PR).
 
 Until then, reliability beats speculative parallelism.
 
-## `vhealth` Incremental Verification Ledger (`v1.10.0`)
+## `vhealth` Incremental Verification Ledger (`v1.10.0` / `v1.11.0`)
 
 Measured on Windows (Python `3.15.2`, `ffmpeg` on PATH) over a temporary corpus of `10` distinct-size healthy `1280x720` H.264 MKV videos (`305s`–`916s` each, `> 1000 kb/s`, `vhealth_reverify_percent=0`, `--skip-samples`):
 
@@ -99,5 +99,6 @@ Measured on Windows (Python `3.15.2`, `ffmpeg` on PATH) over a temporary corpus 
 | Warm `vhealth --incremental` | `0` | `10` | `0.0152s` (`[0.0152, 0.0143, 0.0156]`) | `265.0x` |
 
 Notes:
+- Schema v2 (`v1.11.0`) adds indexed batch `json_each` lookups plus cached `duration_s` and `is_low_quality` metadata, seeding `VideoHealthChecker._probe_cache` and sharing the ledger automatically with `unpackr --vhealth`.
 - By default (`vhealth_reverify_percent = 5`), `--incremental` still re-verifies up to the oldest `5%` of entries verified at least 1 hour earlier on each pass while trusting newly moved/verified files immediately.
-- When multiple files fall within the `+/-10%` Strategy 2 similarity window, duration probing still runs in `_detect_duplicates` independently of the health ledger.
+- When multiple files fall within the `+/-10%` Strategy 2 similarity window, duration probing can still reuse `_probe_cache` values seeded from the ledger.
