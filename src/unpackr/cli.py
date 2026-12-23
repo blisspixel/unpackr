@@ -52,6 +52,7 @@ from unpackr.core.run_lock import RunLock
 from unpackr.core.run_report import ReportItem, RunReport
 from unpackr.core.safety_invariants import InvariantEnforcer
 from unpackr.core.tool_evidence import DAMAGE_REASON_CODES
+from unpackr.core.verification_ledger import VerificationLedger
 from unpackr.core.video_processor import VideoProcessor
 from unpackr.core.write_activity import Activity, FileStamp, drifted, observe, probe_writers, recheck, recheck_many
 from unpackr.core.write_activity import drifted as _default_drifted
@@ -1627,7 +1628,21 @@ class UnpackrApp:
             self.stats["videos_moved"] += 1
             return True
 
-        activity, healthy = observe(video_file, probe=lambda: self.video_processor.check_video_health(video_file))
+        probe_resolution: tuple[int, int] | None = None
+
+        def _probe_health() -> bool:
+            nonlocal probe_resolution
+            res: bool | tuple[bool, bool, str | None, tuple[int, int] | None]
+            try:
+                res = self.video_processor.check_video_health(video_file, check_quality=True)
+            except TypeError:
+                res = self.video_processor.check_video_health(video_file)
+            if isinstance(res, tuple):
+                probe_resolution = res[3]
+                return bool(res[0])
+            return bool(res)
+
+        activity, healthy = observe(video_file, probe=_probe_health)
         if activity.held:
             return self._hold_still_writing(video_file, activity, size_bytes)
 
@@ -1659,6 +1674,16 @@ class UnpackrApp:
                 )
                 final_path = getattr(self.file_handler, "last_moved_to", None) or target_dir / target_name
                 if isinstance(final_path, Path):
+                    with suppress(Exception):
+                        ledger = getattr(self, "verification_ledger", None)
+                        if not isinstance(ledger, VerificationLedger):
+                            ledger = VerificationLedger()
+                        ledger.record(
+                            final_path,
+                            verdict="healthy",
+                            resolution=probe_resolution,
+                            tool_version=__version__,
+                        )
                     self._move_subtitles(video_file, final_path, single_video=single_video)
                 return True
             self._note(

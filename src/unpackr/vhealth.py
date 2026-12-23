@@ -25,6 +25,7 @@ from unpackr.bundled import config_file
 from unpackr.core import Config
 from unpackr.core.junk_rules import decide_release_samples, looks_like_sample
 from unpackr.core.remover import DELETE_MODES, Remover, is_internal
+from unpackr.core.verification_ledger import LedgerEntry, VerificationLedger
 from unpackr.core.video_processor import VideoProcessor, VideoVerdict
 from unpackr.utils.cli_runtime import configure_windows_console_utf8, existing_file_path
 from unpackr.utils.filesystem_policy import is_linklike
@@ -59,6 +60,8 @@ class VHealthCounts(TypedDict):
     potential_duplicates: int
     held: NotRequired[int]
     deleted: NotRequired[int]
+    checked_fresh: NotRequired[int]
+    reused_from_ledger: NotRequired[int]
 
 
 _COPY_MARKER_SUFFIXES = (" copy", " duplicate", "(1)", "(2)", "(3)", " - copy", "-copy")
@@ -137,14 +140,24 @@ def _stdin_is_tty() -> bool:
         return False
 
 
+def _inode_key(path: Path) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` when the filesystem provides non-zero inode IDs."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino != 0 else None
+
+
 class VideoHealthChecker:
     """Check video health and quality."""
 
-    def __init__(self, config: Config | None = None) -> None:
+    def __init__(self, config: Config | None = None, *, ledger: VerificationLedger | None = None) -> None:
         """Initialize the health checker."""
         self.config = config or Config()
         self.video_processor = VideoProcessor(self.config)
         self.sample_threshold_mb: float = self.config.get("min_sample_size_mb", 50)
+        self.ledger: VerificationLedger | None = ledger
 
         # Results tracking
         self.healthy_videos: list[Path] = []
@@ -156,12 +169,32 @@ class VideoHealthChecker:
         self.duplicate_videos: list[tuple[Path, Path, str]] = []  # (video, duplicate_of, reason)
         self.potential_duplicates: list[tuple[Path, Path, float]] = []  # (video1, video2, similarity_score)
         self.deleted_videos: list[Path] = []
+        self.checked_fresh: int = 0
+        self.reused_from_ledger: int = 0
+        self._freshly_checked_paths: set[Path] = set()
+        self._ledger_hit_paths: set[Path] = set()
         self.remover: Remover | None = None
         self._active_root: Path | None = None
         # Answer for prompts: True (--yes), False (--no) or None (ask when a terminal is attached).
         self.assume: bool | None = None
         self.skip_samples = False
         self._prescanned_samples: bool = False
+
+    def _get_ledger(self) -> VerificationLedger:
+        if self.ledger is None:
+            self.ledger = VerificationLedger()
+        return self.ledger
+
+    def _reverify_percent(self) -> int:
+        raw = getattr(self.config, "vhealth_reverify_percent", None)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return max(0, min(100, raw))
+        getter = getattr(self.config, "get", None)
+        if callable(getter):
+            val = getter("vhealth_reverify_percent", 5)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return max(0, min(100, val))
+        return 5
 
     def _delete_mode(self) -> str:
         mode = getattr(self.config, "delete_mode", None)
@@ -282,6 +315,8 @@ class VideoHealthChecker:
         skip_samples: bool = False,
         skip_health: bool = False,
         delete_bad: bool = False,
+        incremental: bool = False,
+        recheck: bool = False,
     ) -> None:
         """
         Check video(s) at given path.
@@ -292,6 +327,8 @@ class VideoHealthChecker:
             skip_samples: Skip sample detection, go straight to health check
             skip_health: Skip health check (only check samples/resolution)
             delete_bad: Auto-delete bad files immediately without prompting
+            incremental: Reuse verification ledger entries for unchanged healthy files
+            recheck: Bypass verification ledger and freshly verify every video
         """
         if path.is_file():
             self._active_root = path.parent.resolve(strict=False)
@@ -300,7 +337,13 @@ class VideoHealthChecker:
             if self._is_unsafe_path(path, self._active_root):
                 print(f"{Fore.RED}Refusing to process symlinked or out-of-root file: {path}{Style.RESET_ALL}")
                 return
-            self._check_video(path, min_resolution, skip_health=skip_health)
+            self._check_video(
+                path,
+                min_resolution,
+                skip_health=skip_health,
+                incremental=incremental,
+                recheck=recheck,
+            )
         elif path.is_dir():
             if self._is_linklike_path(path):
                 print(f"{Fore.RED}Refusing to scan symlinked or junctioned directory: {path}{Style.RESET_ALL}")
@@ -315,6 +358,18 @@ class VideoHealthChecker:
             delete_bad_now = delete_bad
             auto_clean = delete_bad  # Auto-delete only when explicitly enabled
             tty = sys.stdout.isatty()
+            use_ledger = incremental and not recheck
+            ledger = self._get_ledger()
+            ledger_entries: dict[Path, LedgerEntry] = {}
+            reverify_set: set[Path] = set()
+            if use_ledger and not skip_health and video_files:
+                ledger_entries = ledger.lookup_many(video_files)
+                reverify_set = ledger.select_reverify_paths(
+                    video_files,
+                    self._reverify_percent(),
+                    entries=ledger_entries,
+                    min_age_seconds=3600.0,
+                )
 
             if not skip_samples or min_resolution:
                 detected_samples: list[Path] = []
@@ -335,7 +390,16 @@ class VideoHealthChecker:
                                     end="",
                                     flush=True,
                                 )
-                            resolution = self._get_resolution(video)
+                            cached = ledger_entries.get(video) if (use_ledger and video not in reverify_set) else None
+                            if cached is not None and cached.resolution is not None:
+                                cached_res = cached.resolution
+                                resolution = (
+                                    self._get_resolution(video)
+                                    if (delete_bad_now and not self._meets_min_resolution(cached_res, min_resolution))
+                                    else cached_res
+                                )
+                            else:
+                                resolution = self._get_resolution(video)
                             if resolution and not self._meets_min_resolution(resolution, min_resolution):
                                 res_str = f"{resolution[0]}x{resolution[1]}"
                                 prefix = "\r" if tty else ""
@@ -344,6 +408,7 @@ class VideoHealthChecker:
                                     f"{filename[:50]}... {Fore.YELLOW}{res_str}{Style.RESET_ALL}"
                                 )
                                 self.low_res_videos.append((video, resolution))
+                                self._freshly_checked_paths.add(video)
                             elif tty:
                                 print(f"\r{' ' * max(1, terminal_width() - 1)}\r", end="", flush=True)
                         if tty:
@@ -472,6 +537,23 @@ class VideoHealthChecker:
                         spinner_target = _make_spinner(stop_spinner, eta_str, filename, i)
 
                         animate = sys.stdout.isatty()
+                        cached_entry = ledger_entries.get(video) if (use_ledger and video not in reverify_set) else None
+                        if cached_entry is not None:
+                            self.reused_from_ledger += 1
+                            self._ledger_hit_paths.add(video)
+                            checked_count += 1
+                            if video in self.sample_videos:
+                                cached_label = f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL}"
+                            elif any(v == video for v, _ in self.low_res_videos):
+                                cached_label = f"{Fore.YELLOW}LOW RES{Style.RESET_ALL}"
+                            else:
+                                self.healthy_videos.append(video)
+                                healthy_count += 1
+                                cached_label = "healthy (ledger)"
+                            if not animate:
+                                print(f"  [{i}/{len(videos_to_check)}] {video.name}: {cached_label}")
+                            continue
+
                         spinner_thread = threading.Thread(target=spinner_target, daemon=True)
                         if animate:
                             spinner_thread.start()
@@ -505,7 +587,11 @@ class VideoHealthChecker:
                         print("\n")
 
                     if delete_bad_now and problems:
-                        bad_to_remove = [v for v, _ in problems if v.exists() and v not in self.deleted_videos]
+                        bad_to_remove = [
+                            v
+                            for v, _ in problems
+                            if v.exists() and v not in self.deleted_videos and v not in self._ledger_hit_paths
+                        ]
                         if bad_to_remove:
                             self._delete_videos(bad_to_remove)
                             print()
@@ -576,9 +662,30 @@ class VideoHealthChecker:
         # Filter to existing, non-corrupt, non-sample videos
         valid_videos = [v for v in video_files if v.exists() and v not in corrupt_set and v not in sample_set]
 
+        # Collapse hardlinks sharing the same (dev, ino) to one physical representative so
+        # two names pointing to identical data blocks are never treated as wasted duplicates.
+        physical_videos: list[Path] = []
+        inode_reps: dict[tuple[int, int], Path] = {}
+        for video in valid_videos:
+            ikey = _inode_key(video)
+            if ikey is None:
+                physical_videos.append(video)
+                continue
+            existing = inode_reps.get(ikey)
+            if existing is None:
+                inode_reps[ikey] = video
+            else:
+                _unused_loser, keeper = pick_keeper(existing, video)
+                inode_reps[ikey] = keeper
+        seen_reps: set[Path] = set(physical_videos)
+        for rep in inode_reps.values():
+            if rep not in seen_reps:
+                seen_reps.add(rep)
+                physical_videos.append(rep)
+
         # Strategy 1 (ONLY deletion-eligible strategy): exact size + full SHA-256 match.
         size_groups: dict[int, list[Path]] = {}
-        for video in valid_videos:
+        for video in physical_videos:
             try:
                 size = video.stat().st_size
                 if size <= 0:
@@ -621,13 +728,16 @@ class VideoHealthChecker:
             pair = frozenset((a, b))
             if a == b or pair in potential_pairs:
                 return
+            ka, kb = _inode_key(a), _inode_key(b)
+            if ka is not None and ka == kb:
+                return
             potential_pairs.add(pair)
             self.potential_duplicates.append((a, b, score))
 
         # Strategy 2 (report-only): similar size + same duration + matching first 1 MiB.
         print(f"{Style.DIM}Checking durations for similar-sized videos...{Style.RESET_ALL}", flush=True)
         size_buckets: dict[int, list[Path]] = {}
-        for video in valid_videos:
+        for video in physical_videos:
             if video in confirmed_dupes:
                 continue
             try:
@@ -684,7 +794,7 @@ class VideoHealthChecker:
                     continue
 
         # Strategy 3 & 4 (report-only): filename copy/duplicate markers -> potential_duplicates only.
-        for video in valid_videos:
+        for video in physical_videos:
             if video in confirmed_dupes:
                 continue
             name_stem = video.stem
@@ -828,6 +938,8 @@ class VideoHealthChecker:
             return f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL} ({size_text})"
 
         # Check video health with quality detection
+        self.checked_fresh += 1
+        self._freshly_checked_paths.add(video_file)
         result = self.video_processor.check_video_health(video_file, check_quality=True)
         is_healthy, is_low_quality, quality_reason, resolution = result
 
@@ -844,6 +956,7 @@ class VideoHealthChecker:
             if video_file in self.sample_videos:
                 return f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL}"
             self.corrupt_videos.append(video_file)
+            self._get_ledger().record(video_file, verdict="corrupt", resolution=resolution, tool_version=__version__)
             return f"{Fore.RED}CORRUPT{Style.RESET_ALL}"
 
         # Check if video is low quality (auto-detected: <= 480p or < 1000 kb/s)
@@ -870,6 +983,7 @@ class VideoHealthChecker:
 
         # Video is healthy
         self.healthy_videos.append(video_file)
+        self._get_ledger().record(video_file, verdict="healthy", resolution=resolution, tool_version=__version__)
         return "healthy"
 
     def _check_video(
@@ -877,6 +991,8 @@ class VideoHealthChecker:
         video_file: Path,
         min_resolution: str | None = None,
         skip_health: bool = False,
+        incremental: bool = False,
+        recheck: bool = False,
     ) -> None:
         """
         Check single video file.
@@ -885,6 +1001,8 @@ class VideoHealthChecker:
             video_file: Video file to check
             min_resolution: Minimum resolution requirement
             skip_health: Skip health check (only check samples/resolution)
+            incremental: Reuse verification ledger entries for unchanged healthy files
+            recheck: Force fresh verification even when incremental is enabled
         """
         # Check if it's a sample file using evidence (never size alone)
         if not self.skip_samples and self._is_single_library_sample(video_file):
@@ -894,9 +1012,28 @@ class VideoHealthChecker:
             print(f"  {Fore.YELLOW}SAMPLE{Style.RESET_ALL} ({size_text})")
             return
 
+        resolution: Resolution | None = None
         # Check video health (unless skipping)
         if not skip_health:
+            if incremental and not recheck:
+                entry = self._get_ledger().lookup(video_file)
+                if entry is not None:
+                    if min_resolution:
+                        res = entry.resolution or self._get_resolution(video_file)
+                        if res and not self._meets_min_resolution(res, min_resolution):
+                            self._freshly_checked_paths.add(video_file)
+                            self.low_res_videos.append((video_file, res))
+                            print(f"  {Fore.YELLOW}LOW RES{Style.RESET_ALL} ({res[0]}x{res[1]})")
+                            return
+                    self.reused_from_ledger += 1
+                    self._ledger_hit_paths.add(video_file)
+                    self.healthy_videos.append(video_file)
+                    print(f"  {Fore.GREEN}HEALTHY{Style.RESET_ALL} {Style.DIM}(ledger){Style.RESET_ALL}")
+                    return
+
             # Enable quality checking to automatically detect low-res/low-bitrate videos
+            self.checked_fresh += 1
+            self._freshly_checked_paths.add(video_file)
             result = self.video_processor.check_video_health(video_file, check_quality=True)
             is_healthy, is_low_quality, quality_reason, resolution = result
 
@@ -913,6 +1050,9 @@ class VideoHealthChecker:
                     print(f"  {Fore.YELLOW}SAMPLE{Style.RESET_ALL} (preview, {verdict.detail.split(' ')[0]})")
                     return
                 self.corrupt_videos.append(video_file)
+                self._get_ledger().record(
+                    video_file, verdict="corrupt", resolution=resolution, tool_version=__version__
+                )
                 print(f"  {Fore.RED}CORRUPT{Style.RESET_ALL}")
                 return
 
@@ -926,6 +1066,7 @@ class VideoHealthChecker:
         if min_resolution:
             resolution = self._get_resolution(video_file)
             if resolution and not self._meets_min_resolution(resolution, min_resolution):
+                self._freshly_checked_paths.add(video_file)
                 self.low_res_videos.append((video_file, resolution))
                 print(f"  {Fore.YELLOW}LOW RES{Style.RESET_ALL} ({resolution[0]}x{resolution[1]})")
                 return
@@ -933,6 +1074,7 @@ class VideoHealthChecker:
         # Video is healthy
         if not skip_health:
             self.healthy_videos.append(video_file)
+            self._get_ledger().record(video_file, verdict="healthy", resolution=resolution, tool_version=__version__)
             print(f"  {Fore.GREEN}HEALTHY{Style.RESET_ALL}")
 
     def _get_duration(self, video_file: Path) -> float | None:
@@ -1036,13 +1178,9 @@ class VideoHealthChecker:
         print(f"  {Fore.YELLOW}Duplicates{Style.RESET_ALL}       {len(self.duplicate_videos)}")
         if self.held_videos:
             print(f"  {Fore.YELLOW}Held (retry){Style.RESET_ALL}     {len(self.held_videos)}")
-        if self.held_videos:
-            existing_held = [v for v in self.held_videos if v.exists()]
-            if existing_held:
-                print(f"{Fore.YELLOW}Held (timed out; kept for retry){Style.RESET_ALL}")
-                for video in existing_held:
-                    print(f"  {video.name} {Style.DIM}({format_bytes(video.stat().st_size)}){Style.RESET_ALL}")
-                print()
+        if self.reused_from_ledger:
+            print(f"  {Style.DIM}Checked fresh{Style.RESET_ALL}    {self.checked_fresh}")
+            print(f"  {Style.DIM}Reused (ledger){Style.RESET_ALL}  {self.reused_from_ledger}")
 
         if self.potential_duplicates:
             print(f"  {Style.DIM}Potential dupes{Style.RESET_ALL}  {len(self.potential_duplicates)}")
@@ -1108,10 +1246,10 @@ class VideoHealthChecker:
                 print(f"    {Style.DIM}Similarity: {similarity:.0%}{Style.RESET_ALL}")
             print()
 
-        # Offer to remove remaining bad videos (never re-deleting already-removed files)
+        # Offer to remove remaining bad videos (never re-deleting already-removed files or unverified ledger hits)
         deleted_set = set(self.deleted_videos)
         candidates = (
-            self.corrupt_videos
+            [v for v in self.corrupt_videos if v not in self._ledger_hit_paths]
             + self.sample_videos
             + [v for v, _ in self.low_res_videos]
             + [v for v, _, _ in self.duplicate_videos]
@@ -1260,6 +1398,16 @@ def build_vhealth_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-samples", action="store_true", help="Skip sample detection, go straight to health check"
     )
+    parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help="Reuse verification ledger entries for unchanged files (rolling re-verification still runs)",
+    )
+    parser.add_argument(
+        "--recheck",
+        action="store_true",
+        help="Force fresh verification of every file even when --incremental is set",
+    )
     answers = parser.add_mutually_exclusive_group()
     answers.add_argument("--yes", "-y", action="store_true", help="Answer yes to delete prompts (no terminal needed)")
     answers.add_argument("--no", "-n", action="store_true", help="Answer no to delete prompts (read-only)")
@@ -1333,6 +1481,8 @@ def _json_summary(
             "potential_duplicates": len(checker.potential_duplicates),
             "held": len(checker.held_videos),
             "deleted": len(checker.deleted_videos),
+            "checked_fresh": checker.checked_fresh,
+            "reused_from_ledger": checker.reused_from_ledger,
         }
         summary["corrupt"] = [str(video) for video in checker.corrupt_videos]
         summary["samples"] = [str(video) for video in checker.sample_videos]
@@ -1430,6 +1580,8 @@ def _run(args: argparse.Namespace) -> VideoHealthChecker:
             skip_samples=args.skip_samples,
             skip_health=args.clean,  # --clean flag enables skip_health for auto-delete
             delete_bad=auto_delete,
+            incremental=getattr(args, "incremental", False),
+            recheck=getattr(args, "recheck", False),
         )
         checker.print_summary(auto_delete=auto_delete)
     except KeyboardInterrupt:
