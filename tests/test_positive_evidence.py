@@ -260,10 +260,11 @@ if subcmd == "l":
     if "unreadable.7z" in args:
         sys.stderr.write("System ERROR:\\nerrno=13 : Permission denied\\nERROR: unreadable.7z : Cannot open the file as archive\\n")
         sys.exit(2)
-    sys.stdout.write("   Date      Time    Attr         Size   Compressed  Name\\n")
-    sys.stdout.write("------------------- ----- ------------ ------------  ------------------------\\n")
-    sys.stdout.write("2026-01-01 00:00:00 ....A      2097152      1000000  movie.mkv\\n")
-    sys.stdout.write("------------------- ----- ------------ ------------  ------------------------\\n")
+    sys.stdout.write("----------\\n\\n")
+    sys.stdout.write("Path = movie.mkv\\n")
+    sys.stdout.write("Size = 2097152\\n")
+    sys.stdout.write("Packed Size = 1000000\\n")
+    sys.stdout.write("Attributes = ....A\\n")
     sys.exit(0)
 if subcmd == "x":
     sys.stderr.write("ERROR: CRC Failed : movie.mkv\\n")

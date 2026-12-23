@@ -120,6 +120,7 @@ class Config:
         "archive_extraction_loop_limit": 100,
         "max_archive_entries": 50000,
         "max_decompression_ratio": 100,
+        "allow_legacy_7z": False,
     }
 
     def __init__(self, config_path: Path | None = None) -> None:
@@ -289,7 +290,7 @@ class Config:
                         f"  Value: {layout!r}\n"
                         f"  Problem: unknown template field(s): {', '.join(unknown_fields)}"
                     )
-        for flag in ("deobfuscate_names", "keep_subtitles", "dedupe_same_title"):
+        for flag in ("deobfuscate_names", "keep_subtitles", "dedupe_same_title", "allow_legacy_7z"):
             if flag in config and not isinstance(config[flag], bool):
                 errors.append(
                     f"ERROR: Invalid config value\n  Field: {flag}\n  Value: {config[flag]!r}\n  Expected: true or false"
@@ -399,7 +400,7 @@ class Config:
             "notify": "no longer used",
         }
         # tool_paths, animations, and no_color are supported optional keys without mandatory defaults.
-        known = set(cls.DEFAULT_CONFIG) | {"tool_paths", "animations", "no_color"}
+        known = set(cls.DEFAULT_CONFIG) | {"tool_paths", "animations", "no_color", "allow_legacy_7z"}
         warnings: list[str] = []
         for key in sorted(config):
             if key in known:

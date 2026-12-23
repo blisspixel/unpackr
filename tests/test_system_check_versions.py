@@ -51,3 +51,21 @@ def test_check_tool_rejects_crash_exit_codes_and_uses_par2_upper_v(monkeypatch):
     ver = checker._get_tool_version("par2")
     assert ver == (0, 8, 1)
     assert calls[-1][-1] == "-V"
+
+
+def test_sevenzip_25_01_floor_and_allow_legacy_override(monkeypatch):
+    checker = SystemCheck()
+    monkeypatch.setattr(checker, "_get_tool_version", lambda _key: (23, 1, 0))
+    ok, msg = checker._evaluate_tool_version("7z")
+    assert ok is False
+    assert "need 25.1+" in msg
+
+    legacy_checker = SystemCheck(config={"allow_legacy_7z": True})
+    monkeypatch.setattr(legacy_checker, "_get_tool_version", lambda _key: (23, 1, 0))
+    ok_legacy, msg_legacy = legacy_checker._evaluate_tool_version("7z")
+    assert ok_legacy is True
+    assert "legacy override" in msg_legacy
+
+    monkeypatch.setattr(legacy_checker, "_get_tool_version", lambda _key: (21, 7, 0))
+    ok_too_old, _ = legacy_checker._evaluate_tool_version("7z")
+    assert ok_too_old is False

@@ -305,13 +305,7 @@ class TestPar2TimeoutAndExtractionSafety:
         arc.write_bytes(b"a" * (1000 * 1024 * 1024 // 1000))  # 1 MiB file on disk
 
         # Listing declares 2000 MiB unpacked (2_097_152_000 bytes).
-        listing = (
-            "   Date      Time    Attr         Size   Compressed  Name\n"
-            "------------------- ----- ------------ ------------  ------------------------\n"
-            "2026-01-01 00:00:00 ....A   2097152000   2097152000  movie.mkv\n"
-            "------------------- ----- ------------ ------------  ------------------------\n"
-            "2026-01-01 00:00:00         2097152000   2097152000  1 files, 0 folders\n"
-        )
+        listing = "----------\n\nPath = movie.mkv\nSize = 2097152000\nPacked Size = 2097152000\nAttributes = ....A\n"
 
         def fake_list(*_args, **kwargs):
             handler = kwargs["line_handler"]
