@@ -32,7 +32,15 @@ RELEASE_NAMES = [
     ("Dune Part Two (2024) 2160p", "movie", "Dune Part Two", None, None, None, 2024),
     ("The.Matrix.1999.REMASTERED.1080p.BluRay.x264", "movie", "The Matrix", None, None, None, 1999),
     ("Oppenheimer_2023_1080p_WEB", "movie", "Oppenheimer", None, None, None, 2023),
-    ("Spider-Man.Across.the.Spider-Verse.2023.1080p", "movie", "Spider-Man Across the Spider-Verse", None, None, None, 2023),
+    (
+        "Spider-Man.Across.the.Spider-Verse.2023.1080p",
+        "movie",
+        "Spider-Man Across the Spider-Verse",
+        None,
+        None,
+        None,
+        2023,
+    ),
     ("Alien.Romulus.2024.720p.WEBRip", "movie", "Alien Romulus", None, None, None, 2024),
     ("random-home-video", "unknown", "", None, None, None, None),
     ("Concert.Live.at.Wembley.1080p", "unknown", "", None, None, None, None),
@@ -122,7 +130,11 @@ SEVENZ = shutil.which("7zz") or shutil.which("7z")
     "layout,expected_video,expected_sub",
     [
         ("{name}{ext}", "Some.Show.S01E02.1080p.mkv", "Some.Show.S01E02.1080p.English.srt"),
-        ("tv", "TV/Some Show/Season 01/Some Show - S01E02.mkv", "TV/Some Show/Season 01/Some Show - S01E02.English.srt"),
+        (
+            "tv",
+            "TV/Some Show/Season 01/Some Show - S01E02.mkv",
+            "TV/Some Show/Season 01/Some Show - S01E02.English.srt",
+        ),
     ],
 )
 def test_end_to_end_deobfuscation_layout_and_subtitles(tmp_path, layout, expected_video, expected_sub):
@@ -137,7 +149,9 @@ def test_end_to_end_deobfuscation_layout_and_subtitles(tmp_path, layout, expecte
     )  # fmt: skip
     (release / "Subs" / "2_English.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
     config = tmp_path / "config.json"
-    config.write_text(json.dumps({"min_sample_size_mb": 1, "log_folder": str(tmp_path / "logs"), "output_layout": layout}))
+    config.write_text(
+        json.dumps({"min_sample_size_mb": 1, "log_folder": str(tmp_path / "logs"), "output_layout": layout})
+    )
 
     dry = subprocess.run(
         [sys.executable, "-m", "unpackr", "--source", str(src), "--destination", str(dst), "--config", str(config),

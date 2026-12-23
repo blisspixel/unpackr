@@ -54,7 +54,10 @@ class TestSecurity:
         assert finding.reason_code == "security_bidi_name"
 
     def test_subtitle_payloads(self, tmp_path):
-        assert classify_security(_touch(tmp_path / "ok.srt", b"1\n00:00:01,000 --> 00:00:02,000\nHi\n"), Config(), True) is None
+        assert (
+            classify_security(_touch(tmp_path / "ok.srt", b"1\n00:00:01,000 --> 00:00:02,000\nHi\n"), Config(), True)
+            is None
+        )
         assert classify_security(_touch(tmp_path / "bin.srt", b"MZ\x00\x00payload"), Config(), True).reason_code == (
             "security_suspicious_subtitle"
         )

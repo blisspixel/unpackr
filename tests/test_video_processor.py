@@ -536,16 +536,17 @@ class TestErrorHandling:
         assert processor.check_video_health(video, check_quality=True) == (False, False, None, None)
 
     def test_file_stat_error(self, processor, temp_dir):
-        """Test handling of file stat errors."""
+        """Test handling of file stat errors (held as unreadable, never marked corrupt or crashing)."""
         video = temp_dir / "video.mp4"
 
         # Create file then make it inaccessible by mocking stat
         video.write_bytes(b"x" * (10 * 1024 * 1024))
 
         with patch.object(Path, "stat", side_effect=OSError("Access denied")):
-            # Should raise exception or handle gracefully
-            with pytest.raises(Exception):
-                processor.check_video_health(video)
+            assert processor.check_video_health(video) is False
+        assert processor.last_verdict is not None
+        assert processor.last_verdict.category == "held"
+        assert processor.last_verdict.reason_code == "video_unreadable"
 
     @patch("unpackr.core.video_processor.SubprocessSafety.run_with_timeout")
     def test_malformed_metadata(self, mock_subprocess, processor, temp_dir):

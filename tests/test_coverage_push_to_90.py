@@ -115,7 +115,9 @@ def test_environment_profiler_measurement_and_save_edges(tmp_path, monkeypatch):
     assert profiler._measure_cpu_speed() == 1.0
 
     profiler.profile = _profile()
-    monkeypatch.setattr("unpackr.core.adaptive_policy.json.dump", lambda *a, **k: (_ for _ in ()).throw(OSError("nope")))
+    monkeypatch.setattr(
+        "unpackr.core.adaptive_policy.json.dump", lambda *a, **k: (_ for _ in ()).throw(OSError("nope"))
+    )
     profiler._save_profile()
 
     profiler.profile = None
@@ -141,7 +143,9 @@ def test_adaptive_policy_and_timeout_edges(tmp_path, monkeypatch):
     AdaptivePolicy("broken", 0.7, 0.5, 0.9, history_file=invalid_history)
 
     policy.history_file = tmp_path / "save-fail" / "policy.json"
-    monkeypatch.setattr("unpackr.core.adaptive_policy.json.dump", lambda *a, **k: (_ for _ in ()).throw(OSError("deny")))
+    monkeypatch.setattr(
+        "unpackr.core.adaptive_policy.json.dump", lambda *a, **k: (_ for _ in ()).throw(OSError("deny"))
+    )
     policy._save_history()
 
     class FakeProfiler:

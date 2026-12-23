@@ -14,8 +14,7 @@ _spec.loader.exec_module(_gate)
 
 def _report(path: Path, body: str) -> None:
     path.write_text(
-        '<?xml version="1.0" encoding="utf-8"?>'
-        f'<testsuite tests="2">{body}</testsuite>',
+        f'<?xml version="1.0" encoding="utf-8"?><testsuite tests="2">{body}</testsuite>',
         encoding="utf-8",
     )
 
@@ -24,8 +23,7 @@ def test_required_tool_skip_fails_the_gate(tmp_path: Path):
     report = tmp_path / "report.xml"
     _report(
         report,
-        '<testcase name="repair"><skipped message="needs 7-Zip, par2 and ffmpeg"/></testcase>'
-        '<testcase name="other"/>',
+        '<testcase name="repair"><skipped message="needs 7-Zip, par2 and ffmpeg"/></testcase><testcase name="other"/>',
     )
     assert _gate.main(str(report)) == 1
 

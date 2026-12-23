@@ -153,7 +153,21 @@ def test_process_subfolder_dry_and_live_paths(tmp_path):
     assert app_dry.stats["videos_found"] == 1
     assert app_dry.stats["videos_moved"] == 1
 
+    from unpackr.core.tool_evidence import ToolEvidence
+    from unpackr.core.video_processor import VideoVerdict
+
     deleted = {"n": 0}
+    vp_live = types.SimpleNamespace(last_verdict=None)
+
+    def _check_live(p):
+        if p.name == "ok.mp4":
+            vp_live.last_verdict = VideoVerdict(True, "healthy", "video_ok")
+            return True
+        ev = ToolEvidence("ffmpeg", 1, "exit", "positive_damage", "Invalid data found")
+        vp_live.last_verdict = VideoVerdict(False, "corrupt", "video_corrupt", "Invalid data found", evidence=ev)
+        return False
+
+    vp_live.check_video_health = _check_live
     app_live = types.SimpleNamespace(
         recursion_guard=types.SimpleNamespace(enter=lambda: True, exit=lambda: None),
         stats={
@@ -176,7 +190,7 @@ def test_process_subfolder_dry_and_live_paths(tmp_path):
             is_folder_empty_or_removable=lambda *_a, **_k: True,
             safe_delete_folder=lambda *_a, **_k: False,
         ),
-        video_processor=types.SimpleNamespace(check_video_health=lambda p: p.name == "ok.mp4"),
+        video_processor=vp_live,
         _process_subfolder=lambda *_a, **_k: None,
         failed_deletions=[],
     )

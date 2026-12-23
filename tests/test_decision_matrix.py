@@ -127,10 +127,13 @@ class TestArchivePartSelectionMatrix:
 
     def _extracted_names(self, processor, folder: Path) -> list[str]:
         names: list[str] = []
-        with patch.object(processor, "_validate_archive_paths", return_value=True), patch(
-            "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout",
-            return_value=(True, "", "", 0),
-        ) as mock_run:
+        with (
+            patch.object(processor, "_validate_archive_paths", return_value=True),
+            patch(
+                "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout",
+                return_value=(True, "", "", 0),
+            ) as mock_run,
+        ):
             processor.process_rar_files(folder)
             for call in mock_run.call_args_list:
                 args = call.args[0] if call.args else call[0][0]

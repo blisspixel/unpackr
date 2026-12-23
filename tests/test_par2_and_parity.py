@@ -37,13 +37,13 @@ FFMPEG = shutil.which("ffmpeg")
 
 
 class TestPar2Classification:
-    @pytest.mark.parametrize("code", [1, 2, 4, 5])
+    @pytest.mark.parametrize("code", [1, 2, 5])
     def test_data_exit_codes_mean_damaged(self, code):
         assert classify_par2_result("", "", code, False)[0] == "damaged"
 
-    @pytest.mark.parametrize("code", [3, 6, 7, 8, 9])
-    def test_other_exit_codes_are_tool_errors(self, code):
-        assert classify_par2_result("", "", code, False)[0] == "error"
+    @pytest.mark.parametrize("code", [3, 4, 6, 7, 8, 9])
+    def test_other_exit_codes_are_tool_errors_or_cancelled(self, code):
+        assert classify_par2_result("", "", code, False)[0] in ("error", "cancelled")
 
     def test_repair_and_verify(self):
         assert classify_par2_result("Repair complete.", "", 0, True)[0] == "repaired"
@@ -132,6 +132,7 @@ def test_par2_damage_without_archives_is_junk_for_redownload(tmp_path):
 
     import unpackr
     from unpackr.core.archive_processor import Par2Outcome
+    from unpackr.core.tool_evidence import ToolEvidence
 
     folder = tmp_path / "Broken"
     folder.mkdir()
@@ -140,8 +141,9 @@ def test_par2_damage_without_archives_is_junk_for_redownload(tmp_path):
     )
     bind_app_helpers(app)
 
+    ev = ToolEvidence("par2", 2, "exit", "positive_damage", "repair is not possible")
     keep = unpackr.UnpackrApp._finish_par2(
-        app, folder, Par2Outcome("damaged", "par2_damaged", "x.par2: damaged"), False, False
+        app, folder, Par2Outcome("damaged", "par2_damaged", "x.par2: damaged", evidence=ev), False, False
     )
 
     assert keep is True  # par2_error: the folder's leftovers are junk to the cleanup step
@@ -391,7 +393,9 @@ def test_dry_run_keeps_unrecognised_files_next_to_par2(tmp_path):
     )
     bind_app_helpers(app)
 
-    keep = unpackr.UnpackrApp._finish_par2(app, folder, Par2Outcome("verified", "par2_verified", "dry run"), False, False)
+    keep = unpackr.UnpackrApp._finish_par2(
+        app, folder, Par2Outcome("verified", "par2_verified", "dry run"), False, False
+    )
 
     assert keep is True
     assert held == dict.fromkeys(("a.par2", "a.vol00+01.par2", "1eae7cc1898a"), "par2_rename_pending")

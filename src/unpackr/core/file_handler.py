@@ -18,6 +18,7 @@ from unpackr.core.junk_rules import junk_name_reason
 from unpackr.core.remover import RecoveryPrepareError, Remover, is_internal
 from unpackr.core.run_report import RunReport
 from unpackr.core.safety_invariants import InvariantEnforcer
+from unpackr.core.tool_evidence import ToolEvidence
 from unpackr.utils.defensive import ErrorRecovery, InputValidator, StateValidator, ValidationError
 from unpackr.utils.error_messages import log_error
 from unpackr.utils.platform_support import force_delete_directory, is_windows
@@ -720,11 +721,14 @@ class FileHandler:
         else:
             path.unlink(missing_ok=True)
 
-    def remove_file(self, path: Path, reason_code: str) -> bool:
+    def remove_file(self, path: Path, reason_code: str, *, damage_evidence: ToolEvidence | None = None) -> bool:
         """Remove a single file (quarantine, trash or delete per delete_mode)."""
         if self.enforcer:
             try:
-                self.enforcer.enforce_delete(path)
+                kwargs: dict[str, Any] = {"reason_code": reason_code}
+                if damage_evidence is not None:
+                    kwargs["damage_evidence"] = damage_evidence
+                self.enforcer.enforce_delete(path, **kwargs)
             except Exception as e:
                 logging.error(f"Safety check prevented removal of {path}: {e}")
                 return False
@@ -1002,6 +1006,8 @@ class FileHandler:
         max_attempts: int | None = None,
         retry_delay: int | None = None,
         reason_code: str = "video_removed",
+        *,
+        damage_evidence: ToolEvidence | None = None,
     ) -> bool:
         """
         Delete a video file with retry logic and exponential backoff.
@@ -1028,7 +1034,10 @@ class FileHandler:
         # Safety check: enforce invariants before deletion if enforcer is configured
         if self.enforcer:
             try:
-                self.enforcer.enforce_delete(video_file)
+                kwargs: dict[str, Any] = {"reason_code": reason_code}
+                if damage_evidence is not None:
+                    kwargs["damage_evidence"] = damage_evidence
+                self.enforcer.enforce_delete(video_file, **kwargs)
             except Exception as e:
                 logging.error(f"Safety check prevented deletion of {video_file}: {e}")
                 return False

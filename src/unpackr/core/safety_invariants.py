@@ -25,6 +25,8 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
+from unpackr.core.tool_evidence import DAMAGE_REASON_CODES, ToolEvidence
+
 logger = logging.getLogger(__name__)
 
 
@@ -525,6 +527,35 @@ class SafetyInvariants:
         return True
 
     # ============================================================================
+    # I11: Positive Damage Evidence - Never delete for damage without tool proof
+    # ============================================================================
+
+    def require_positive_damage_evidence(
+        self,
+        operation: FileOperation,
+        *,
+        reason_code: str | None = None,
+        evidence: ToolEvidence | None = None,
+    ) -> bool:
+        """
+        I11: A deletion carrying a download-damage reason requires positive damage evidence.
+
+        Machine failures, timeouts, stalls, unreadable permissions, and cancellations
+        must hold files for retry rather than deleting them as damaged.
+        """
+        if operation.type == OperationType.DELETE and reason_code in DAMAGE_REASON_CODES:
+            if evidence is not None and evidence.is_positive_damage:
+                return True
+            logger.error(
+                f"INVARIANT VIOLATION I11: Damage deletion without positive tool evidence\n"
+                f"  Path: {operation.path}\n"
+                f"  Reason: {reason_code}\n"
+                f"  Evidence: {evidence!r}"
+            )
+            return False
+        return True
+
+    # ============================================================================
     # Convenience: Check all relevant invariants for an operation
     # ============================================================================
 
@@ -566,6 +597,17 @@ class SafetyInvariants:
             target = operation.destination or operation.path
             if not self.has_valid_provenance(target):
                 violations.append("I10: Invalid provenance")
+
+        # I11: Positive damage evidence
+        if "damage_evidence" in kwargs or kwargs.get("reason_code") in DAMAGE_REASON_CODES:
+            raw_reason = kwargs.get("reason_code")
+            raw_evidence = kwargs.get("damage_evidence")
+            if not self.require_positive_damage_evidence(
+                operation,
+                reason_code=raw_reason if isinstance(raw_reason, str) else None,
+                evidence=raw_evidence if isinstance(raw_evidence, ToolEvidence) else None,
+            ):
+                violations.append("I11: Damage removal lacks positive evidence")
 
         return (len(violations) == 0, violations)
 

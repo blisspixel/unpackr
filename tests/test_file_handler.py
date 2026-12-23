@@ -485,7 +485,10 @@ class TestDeleteAndRetryBehavior:
         disallowed_inside.pid = 3
         disallowed_inside.open_files.return_value = [Mock(path=str(target / "script.py"))]
 
-        with patch("unpackr.core.file_handler.psutil.process_iter", return_value=[allowed_inside, allowed_adjacent, disallowed_inside]):
+        with patch(
+            "unpackr.core.file_handler.psutil.process_iter",
+            return_value=[allowed_inside, allowed_adjacent, disallowed_inside],
+        ):
             with patch("unpackr.core.file_handler.time.sleep"):
                 handler._kill_processes_using_folder(target)
 
@@ -533,7 +536,9 @@ class TestDeleteAndRetryBehavior:
         other_proc.pid = 3
         other_proc.cmdline.return_value = ["python", target_name]
 
-        with patch("unpackr.core.file_handler.psutil.process_iter", return_value=[ffmpeg_proc, sevenzip_proc, other_proc]):
+        with patch(
+            "unpackr.core.file_handler.psutil.process_iter", return_value=[ffmpeg_proc, sevenzip_proc, other_proc]
+        ):
             handler._terminate_related_processes(target_name)
 
         ffmpeg_proc.terminate.assert_called_once()

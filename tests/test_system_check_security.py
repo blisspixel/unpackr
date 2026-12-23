@@ -51,7 +51,9 @@ def test_config_validate_tool_paths_rejects_relative_filesystem_executable(tmp_p
 
 def test_system_check_prefers_path_resolution_for_default_command(monkeypatch):
     checker = SystemCheck()
-    monkeypatch.setattr("unpackr.utils.system_check.shutil.which", lambda cmd: r"C:\tools\par2.exe" if cmd == "par2" else None)
+    monkeypatch.setattr(
+        "unpackr.utils.system_check.shutil.which", lambda cmd: r"C:\tools\par2.exe" if cmd == "par2" else None
+    )
 
     assert checker.get_tool_command("par2") == [r"C:\tools\par2.exe"]
 

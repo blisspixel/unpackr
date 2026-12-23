@@ -14,9 +14,7 @@ ROOT = Path(__file__).parents[1]
 
 def test_wheel_exposes_only_the_unpackr_package(tmp_path):
     wheel_dir = tmp_path / "wheels"
-    subprocess.check_call(
-        [sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(wheel_dir), str(ROOT)]
-    )
+    subprocess.check_call([sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(wheel_dir), str(ROOT)])
     wheels = list(wheel_dir.glob("unpackr-*.whl"))
     assert len(wheels) == 1
     with zipfile.ZipFile(wheels[0]) as wheel:
