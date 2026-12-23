@@ -802,6 +802,10 @@ class ArchiveProcessor:
         self,
         folder: Path,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        *,
+        par2_analysis: Par2FolderAnalysis | None = None,
+        sfv_names: set[str] | None = None,
+        archive_sets: list[ArchiveSet] | None = None,
     ) -> bool:
         """
         Extract RAR files in the given folder.
@@ -816,9 +820,12 @@ class ArchiveProcessor:
         self.last_outcomes = []
         self.last_volume_stamps = {}
         try:
-            par2_analysis = inspect_par2_folder(folder)
-            sfv_names = read_sfv_files(folder)
-            archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
+            if archive_sets is None:
+                if par2_analysis is None:
+                    par2_analysis = inspect_par2_folder(folder)
+                if sfv_names is None:
+                    sfv_names = read_sfv_files(folder)
+                archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
             if not archive_sets:
                 return True  # No archive files to process
 

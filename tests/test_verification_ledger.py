@@ -243,7 +243,10 @@ class TestVHealthIncrementalAndHardlinks:
             stats={"videos_sample": 0, "videos_healthy": 0, "videos_moved": 0, "videos_corrupt": 0},
         )
         bind_app_helpers(app)
-        monkeypatch.setattr("unpackr.cli.observe", lambda p, probe=None: (SimpleNamespace(held=False, stamp=None), probe() if probe else True))
+        monkeypatch.setattr(
+            "unpackr.cli.observe",
+            lambda p, probe=None: (SimpleNamespace(held=False, stamp=None), probe() if probe else True),
+        )
         monkeypatch.setattr("unpackr.cli._recheck_at_boundary", lambda _p, _s: SimpleNamespace(held=False))
 
         assert unpackr.UnpackrApp._handle_video(app, vid, dst) is True
@@ -325,3 +328,79 @@ class TestVHealthIncrementalAndHardlinks:
         ledger = VerificationLedger(db_path)
         vid = _make_fake_video(tmp_path / "vid.mkv")
         assert ledger.record(vid, verdict="healthy") is False
+
+    def test_migrates_v1_schema_handles_chunked_lookup_and_reuses_duration(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Simulate v1.10.0 SQLite DB without duration_s / is_low_quality columns.
+        db_path = tmp_path / "v1_ledger.sqlite3"
+        legacy_vid = _make_fake_video(tmp_path / "lib" / "legacy.mkv", b"L" * 16384)
+        st = legacy_vid.lstat()
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            conn.execute(
+                """
+                CREATE TABLE verified_videos (
+                    path TEXT PRIMARY KEY,
+                    size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    ctime_ns INTEGER,
+                    dev INTEGER NOT NULL,
+                    ino INTEGER NOT NULL,
+                    verdict TEXT NOT NULL,
+                    rules_version INTEGER NOT NULL,
+                    resolution_w INTEGER,
+                    resolution_h INTEGER,
+                    verified_at REAL NOT NULL,
+                    tool_version TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO verified_videos VALUES (?, ?, ?, ?, ?, ?, 'healthy', ?, 1920, 1080, 100.0, '1.10.0')",
+                (
+                    str(legacy_vid.resolve()),
+                    st.st_size,
+                    st.st_mtime_ns,
+                    st.st_ctime_ns if os.name == "posix" else None,
+                    st.st_dev,
+                    st.st_ino,
+                    RULES_VERSION,
+                ),
+            )
+            conn.commit()
+
+        ledger = VerificationLedger(db_path)
+        migrated = ledger.lookup(legacy_vid)
+        assert migrated is not None
+        assert migrated.resolution == (1920, 1080)
+        assert migrated.duration_s is None
+
+        # Chunked lookup_many across >500 keys works cleanly.
+        batch: list[Path] = []
+        for idx in range(520):
+            p = _make_fake_video(tmp_path / "batch" / f"v_{idx:04d}.mkv", f"data-{idx}".encode())
+            if idx % 200 == 0:
+                assert ledger.record(p, verdict="healthy", duration_s=120.5 + idx, resolution=(1920, 1080))
+            batch.append(p)
+        hits = ledger.lookup_many(batch)
+        assert len(hits) == 3
+        assert hits[batch[0]].duration_s == 120.5
+
+        # vhealth --incremental with sample & Strategy-2 checks active reuses ledger duration_s (zero extra probes).
+        lib2 = tmp_path / "lib2"
+        a = _make_fake_video(lib2 / "Movie.A.mkv", b"A" * 4096)
+        b = _make_fake_video(lib2 / "Movie.B.mkv", b"B" * 4097)
+        assert ledger.record(a, verdict="healthy", duration_s=3600.0, resolution=(1920, 1080))
+        assert ledger.record(b, verdict="healthy", duration_s=3600.0, resolution=(1920, 1080))
+        cfg_path = tmp_path / "cfg_v2.json"
+        cfg_path.write_text(json.dumps({"vhealth_reverify_percent": 0}), encoding="utf-8")
+        checker = VideoHealthChecker(Config(cfg_path), ledger=ledger)
+        probe_calls: list[Path] = []
+        monkeypatch.setattr(
+            checker,
+            "_probe_video_metadata",
+            lambda p: probe_calls.append(p) or (3600.0, (1920, 1080)),
+        )
+        checker.check_path(lib2, skip_samples=False, incremental=True)
+        assert probe_calls == []
+        assert checker.reused_from_ledger == 2

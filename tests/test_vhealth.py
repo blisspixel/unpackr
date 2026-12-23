@@ -411,6 +411,32 @@ class TestIntegrationVhealth:
         duplicates = {f: c for f, c in counts.items() if c > 1}
         assert len(duplicates) == 0, f"Files deleted multiple times: {duplicates}"
 
+    def test_widescreen_cropped_1080p_and_active_writer_hold(self, tmp_path, monkeypatch):
+        from unpackr.core.write_activity import WriterProbe
+
+        cfg = Config()
+        checker = VideoHealthChecker(cfg)
+        checker._active_root = tmp_path
+        assert checker._meets_min_resolution((1920, 800), "1080p") is True
+        assert checker._meets_min_resolution((1280, 540), "720p") is True
+        assert checker._meets_min_resolution((640, 480), "720p") is False
+
+        held_file = tmp_path / "downloading.mkv"
+        held_file.write_bytes(b"active")
+        checker.corrupt_videos = [held_file]
+        monkeypatch.setattr(
+            "unpackr.vhealth.probe_writer",
+            lambda _p: WriterProbe("active", "open_file_handle"),
+        )
+        checker._delete_videos([held_file])
+        assert held_file.exists()
+        assert held_file in checker.held_videos
+
+        # _safe_size inside print_summary never crashes if a file vanishes mid-run.
+        vanished = tmp_path / "vanished.mkv"
+        checker.corrupt_videos = [vanished]
+        checker.print_summary(auto_delete=False)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

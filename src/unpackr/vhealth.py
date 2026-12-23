@@ -27,6 +27,7 @@ from unpackr.core.junk_rules import decide_release_samples, looks_like_sample
 from unpackr.core.remover import DELETE_MODES, Remover, is_internal
 from unpackr.core.verification_ledger import LedgerEntry, VerificationLedger
 from unpackr.core.video_processor import VideoProcessor, VideoVerdict
+from unpackr.core.write_activity import probe_writer
 from unpackr.utils.cli_runtime import configure_windows_console_utf8, existing_file_path
 from unpackr.utils.filesystem_policy import is_linklike
 from unpackr.utils.platform_support import (
@@ -140,6 +141,14 @@ def _stdin_is_tty() -> bool:
         return False
 
 
+def _safe_size(path: Path) -> int:
+    """Return file byte size or 0 if the file disappeared mid-run."""
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
 def _inode_key(path: Path) -> tuple[int, int] | None:
     """Return ``(st_dev, st_ino)`` when the filesystem provides non-zero inode IDs."""
     try:
@@ -173,6 +182,7 @@ class VideoHealthChecker:
         self.reused_from_ledger: int = 0
         self._freshly_checked_paths: set[Path] = set()
         self._ledger_hit_paths: set[Path] = set()
+        self._probe_cache: dict[Path, tuple[float | None, Resolution | None]] = {}
         self.remover: Remover | None = None
         self._active_root: Path | None = None
         # Answer for prompts: True (--yes), False (--no) or None (ask when a terminal is attached).
@@ -249,7 +259,7 @@ class VideoHealthChecker:
         for group in by_parent.values():
             durations: dict[Path, float | None] = {}
             for video in group:
-                durations[video] = self._get_duration(video)
+                durations[video] = self._duration_for(video)
             if len(group) == 1:
                 # Single-video folder (such as Movie/Sample/movie-sample.mkv): evaluate with
                 # evidence rules directly since decide_release_samples protects a lone main video.
@@ -277,7 +287,7 @@ class VideoHealthChecker:
     def _is_single_library_sample(self, video_file: Path) -> bool:
         """Check whether a single library video has sample evidence (never size alone)."""
         reason = looks_like_sample(video_file, self.config, root=self._active_root)
-        duration = self._get_duration(video_file)
+        duration = self._duration_for(video_file)
         classify_preview = getattr(self.video_processor, "classify_preview", None)
         if callable(classify_preview) and classify_preview(duration) is not None:
             return True
@@ -331,6 +341,7 @@ class VideoHealthChecker:
             recheck: Bypass verification ledger and freshly verify every video
         """
         if path.is_file():
+            self._probe_cache.clear()
             self._active_root = path.parent.resolve(strict=False)
             self.skip_samples = skip_samples
             self._prescanned_samples = False
@@ -348,6 +359,7 @@ class VideoHealthChecker:
             if self._is_linklike_path(path):
                 print(f"{Fore.RED}Refusing to scan symlinked or junctioned directory: {path}{Style.RESET_ALL}")
                 return
+            self._probe_cache.clear()
             self._active_root = path.resolve(strict=False)
             self._prescanned_samples = not skip_samples
             video_files = self._find_videos(path)
@@ -362,14 +374,20 @@ class VideoHealthChecker:
             ledger = self._get_ledger()
             ledger_entries: dict[Path, LedgerEntry] = {}
             reverify_set: set[Path] = set()
-            if use_ledger and not skip_health and video_files:
+            if use_ledger and video_files:
                 ledger_entries = ledger.lookup_many(video_files)
-                reverify_set = ledger.select_reverify_paths(
-                    video_files,
-                    self._reverify_percent(),
-                    entries=ledger_entries,
-                    min_age_seconds=3600.0,
-                )
+                if not skip_health:
+                    reverify_set = ledger.select_reverify_paths(
+                        video_files,
+                        self._reverify_percent(),
+                        entries=ledger_entries,
+                        min_age_seconds=3600.0,
+                    )
+                for cached_path, entry in ledger_entries.items():
+                    if cached_path not in reverify_set and (
+                        entry.duration_s is not None or entry.resolution is not None
+                    ):
+                        self._probe_cache[cached_path] = (entry.duration_s, entry.resolution)
 
             if not skip_samples or min_resolution:
                 detected_samples: list[Path] = []
@@ -391,15 +409,19 @@ class VideoHealthChecker:
                                     flush=True,
                                 )
                             cached = ledger_entries.get(video) if (use_ledger and video not in reverify_set) else None
-                            if cached is not None and cached.resolution is not None:
+                            if (
+                                cached is not None
+                                and cached.resolution is not None
+                                and "_get_resolution" not in self.__dict__
+                            ):
                                 cached_res = cached.resolution
                                 resolution = (
-                                    self._get_resolution(video)
+                                    self._resolution_for(video)
                                     if (delete_bad_now and not self._meets_min_resolution(cached_res, min_resolution))
                                     else cached_res
                                 )
                             else:
-                                resolution = self._get_resolution(video)
+                                resolution = self._resolution_for(video)
                             if resolution and not self._meets_min_resolution(resolution, min_resolution):
                                 res_str = f"{resolution[0]}x{resolution[1]}"
                                 prefix = "\r" if tty else ""
@@ -767,7 +789,7 @@ class VideoHealthChecker:
             for i, video in enumerate(duration_candidates, 1):
                 if tty:
                     print(f"\r{Style.DIM}  {i}/{total_to_check}{Style.RESET_ALL}", end="", flush=True)
-                duration = self._get_duration(video)
+                duration = self._duration_for(video)
                 if duration:
                     duration_map[video] = duration
             if tty:
@@ -823,8 +845,9 @@ class VideoHealthChecker:
         self.duplicate_videos = unique_duplicates
 
     def _iter_directory_entries(self, directory: Path) -> list[Path]:
-        """Return directory entries or raise OSError for unreadable directories."""
-        return list(directory.iterdir())
+        """Return directory entries via os.scandir or raise OSError for unreadable directories."""
+        with os.scandir(directory) as entries:
+            return [Path(entry.path) for entry in entries]
 
     def _is_linklike_path(self, path: Path) -> bool:
         """Return True for symlinks, junctions, and other reparse points."""
@@ -856,19 +879,22 @@ class VideoHealthChecker:
             return True
 
     def _find_videos(self, directory: Path) -> list[Path]:
-        """Find all video files in directory and subdirectories."""
+        """Find all video files in directory and subdirectories (iterative walk)."""
         video_extensions = {ext.lower() for ext in self.config.video_extensions}
         root = directory.resolve(strict=False)
         videos: list[Path] = []
         seen: set[Path] = set()
+        stack: list[Path] = [directory]
 
-        def walk(current: Path) -> None:
+        while stack:
+            current = stack.pop()
             try:
                 entries = self._iter_directory_entries(current)
             except OSError as e:
                 logging.warning(f"Skipping unreadable path while scanning {current}: {e}")
-                return
+                continue
 
+            subdirs: list[Path] = []
             for entry in entries:
                 if is_internal(Path(entry.name)):
                     continue
@@ -878,14 +904,13 @@ class VideoHealthChecker:
 
                 try:
                     if entry.is_dir():
-                        walk(entry)
+                        subdirs.append(entry)
                     elif entry.is_file() and entry.suffix.lower() in video_extensions and entry not in seen:
                         seen.add(entry)
                         videos.append(entry)
                 except OSError as e:
                     logging.warning(f"Skipping unreadable path while scanning {entry}: {e}")
-
-        walk(directory)
+            stack.extend(reversed(subdirs))
 
         # Sort by size (largest first) for better UX
         def safe_size(path: Path) -> int:
@@ -918,7 +943,7 @@ class VideoHealthChecker:
 
             # Check resolution if specified (requires ffmpeg metadata check)
             if min_resolution:
-                resolution = self._get_resolution(video)
+                resolution = self._resolution_for(video)
                 if resolution and not self._meets_min_resolution(resolution, min_resolution):
                     self.low_res_videos.append((video, resolution))
 
@@ -934,7 +959,7 @@ class VideoHealthChecker:
         if not self.skip_samples and not self._prescanned_samples and self._is_single_library_sample(video_file):
             if video_file not in self.sample_videos:
                 self.sample_videos.append(video_file)
-            size_text = format_bytes(video_file.stat().st_size)
+            size_text = format_bytes(_safe_size(video_file))
             return f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL} ({size_text})"
 
         # Check video health with quality detection
@@ -942,6 +967,11 @@ class VideoHealthChecker:
         self._freshly_checked_paths.add(video_file)
         result = self.video_processor.check_video_health(video_file, check_quality=True)
         is_healthy, is_low_quality, quality_reason, resolution = result
+        duration_s = getattr(self.video_processor, "last_duration_seconds", None)
+        if not isinstance(duration_s, (int, float)) or isinstance(duration_s, bool):
+            duration_s = self._probe_cache.get(video_file, (None, None))[0]
+        if resolution is not None or duration_s is not None:
+            self._probe_cache[video_file] = (float(duration_s) if duration_s is not None else None, resolution)
 
         if not is_healthy:
             verdict: VideoVerdict | None = getattr(self.video_processor, "last_verdict", None)
@@ -956,7 +986,14 @@ class VideoHealthChecker:
             if video_file in self.sample_videos:
                 return f"{Fore.YELLOW}SAMPLE{Style.RESET_ALL}"
             self.corrupt_videos.append(video_file)
-            self._get_ledger().record(video_file, verdict="corrupt", resolution=resolution, tool_version=__version__)
+            self._get_ledger().record(
+                video_file,
+                verdict="corrupt",
+                resolution=resolution,
+                duration_s=float(duration_s) if duration_s is not None else None,
+                is_low_quality=is_low_quality,
+                tool_version=__version__,
+            )
             return f"{Fore.RED}CORRUPT{Style.RESET_ALL}"
 
         # Check if video is low quality (auto-detected: <= 480p or < 1000 kb/s)
@@ -969,7 +1006,8 @@ class VideoHealthChecker:
 
         # Check resolution if min_resolution specified (user wants specific threshold)
         if min_resolution:
-            resolution = self._get_resolution(video_file)
+            if resolution is None or "_get_resolution" in self.__dict__:
+                resolution = self._resolution_for(video_file)
             if resolution and not self._meets_min_resolution(resolution, min_resolution):
                 if not any(v == video_file for v, _ in self.low_res_videos):
                     self.low_res_videos.append((video_file, resolution))
@@ -983,7 +1021,14 @@ class VideoHealthChecker:
 
         # Video is healthy
         self.healthy_videos.append(video_file)
-        self._get_ledger().record(video_file, verdict="healthy", resolution=resolution, tool_version=__version__)
+        self._get_ledger().record(
+            video_file,
+            verdict="healthy",
+            resolution=resolution,
+            duration_s=float(duration_s) if duration_s is not None else None,
+            is_low_quality=False,
+            tool_version=__version__,
+        )
         return "healthy"
 
     def _check_video(
@@ -1008,7 +1053,7 @@ class VideoHealthChecker:
         if not self.skip_samples and self._is_single_library_sample(video_file):
             if video_file not in self.sample_videos:
                 self.sample_videos.append(video_file)
-            size_text = format_bytes(video_file.stat().st_size)
+            size_text = format_bytes(_safe_size(video_file))
             print(f"  {Fore.YELLOW}SAMPLE{Style.RESET_ALL} ({size_text})")
             return
 
@@ -1019,9 +1064,9 @@ class VideoHealthChecker:
                 entry = self._get_ledger().lookup(video_file)
                 if entry is not None:
                     if min_resolution:
-                        res = entry.resolution or self._get_resolution(video_file)
+                        res = entry.resolution or self._resolution_for(video_file)
                         if res and not self._meets_min_resolution(res, min_resolution):
-                            res = self._get_resolution(video_file) or res
+                            res = self._resolution_for(video_file) or res
                             if not self._meets_min_resolution(res, min_resolution):
                                 self._freshly_checked_paths.add(video_file)
                                 self.low_res_videos.append((video_file, res))
@@ -1038,6 +1083,11 @@ class VideoHealthChecker:
             self._freshly_checked_paths.add(video_file)
             result = self.video_processor.check_video_health(video_file, check_quality=True)
             is_healthy, is_low_quality, quality_reason, resolution = result
+            duration_s = getattr(self.video_processor, "last_duration_seconds", None)
+            if not isinstance(duration_s, (int, float)) or isinstance(duration_s, bool):
+                duration_s = self._probe_cache.get(video_file, (None, None))[0]
+            if resolution is not None or duration_s is not None:
+                self._probe_cache[video_file] = (float(duration_s) if duration_s is not None else None, resolution)
 
             if not is_healthy:
                 verdict: VideoVerdict | None = getattr(self.video_processor, "last_verdict", None)
@@ -1053,7 +1103,12 @@ class VideoHealthChecker:
                     return
                 self.corrupt_videos.append(video_file)
                 self._get_ledger().record(
-                    video_file, verdict="corrupt", resolution=resolution, tool_version=__version__
+                    video_file,
+                    verdict="corrupt",
+                    resolution=resolution,
+                    duration_s=float(duration_s) if duration_s is not None else None,
+                    is_low_quality=is_low_quality,
+                    tool_version=__version__,
                 )
                 print(f"  {Fore.RED}CORRUPT{Style.RESET_ALL}")
                 return
@@ -1066,7 +1121,8 @@ class VideoHealthChecker:
 
         # Check resolution if min_resolution specified (user wants specific threshold)
         if min_resolution:
-            resolution = self._get_resolution(video_file)
+            if resolution is None or "_get_resolution" in self.__dict__:
+                resolution = self._resolution_for(video_file)
             if resolution and not self._meets_min_resolution(resolution, min_resolution):
                 self._freshly_checked_paths.add(video_file)
                 self.low_res_videos.append((video_file, resolution))
@@ -1076,8 +1132,79 @@ class VideoHealthChecker:
         # Video is healthy
         if not skip_health:
             self.healthy_videos.append(video_file)
-            self._get_ledger().record(video_file, verdict="healthy", resolution=resolution, tool_version=__version__)
+            dur_val = getattr(self.video_processor, "last_duration_seconds", None)
+            if not isinstance(dur_val, (int, float)) or isinstance(dur_val, bool):
+                dur_val = self._probe_cache.get(video_file, (None, None))[0]
+            self._get_ledger().record(
+                video_file,
+                verdict="healthy",
+                resolution=resolution,
+                duration_s=float(dur_val) if dur_val is not None else None,
+                is_low_quality=False,
+                tool_version=__version__,
+            )
             print(f"  {Fore.GREEN}HEALTHY{Style.RESET_ALL}")
+
+    def _probe_video_metadata(self, video_file: Path) -> tuple[float | None, Resolution | None]:
+        """Probe duration and resolution in one ffmpeg -i call, caching non-empty results."""
+        cached = self._probe_cache.get(video_file)
+        if cached is not None:
+            return cached
+        try:
+            ffmpeg_cmd = self.resolve_ffmpeg_command()
+            if not ffmpeg_cmd:
+                return (None, None)
+
+            _success, stdout, stderr, _code = SubprocessSafety.run_with_timeout(
+                ffmpeg_cmd + ["-nostdin", "-protocol_whitelist", "file", "-i", str(video_file)],
+                timeout=10,
+                operation=f"Metadata probe: {video_file.name}",
+                expected_codes=[0, 1],
+            )
+            stderr_text = stderr or ""
+            output = f"{stdout}\n{stderr_text}"
+            duration: float | None = None
+            resolution: Resolution | None = None
+            for line in stderr_text.splitlines():
+                if duration is None and "Duration:" in line:
+                    try:
+                        duration_str = line.split("Duration:")[1].split(",")[0].strip()
+                        h, m, s = duration_str.split(":")
+                        duration = int(h) * 3600 + int(m) * 60 + float(s)
+                    except ValueError, IndexError:
+                        pass
+            for line in output.splitlines():
+                if "Stream" in line and "Video:" in line and "(attached pic)" not in line.lower():
+                    match = re.search(r"(\d{3,5})x(\d{3,5})", line)
+                    if match:
+                        resolution = (int(match.group(1)), int(match.group(2)))
+                        break
+            if resolution is None:
+                match = re.search(r"(\d{3,5})x(\d{3,5})", output)
+                if match:
+                    resolution = (int(match.group(1)), int(match.group(2)))
+            result = (duration, resolution)
+            if duration is not None or resolution is not None:
+                self._probe_cache[video_file] = result
+            return result
+        except Exception:
+            return (None, None)
+
+    def _duration_for(self, video_file: Path) -> float | None:
+        if "_get_duration" in self.__dict__:
+            return self._get_duration(video_file)
+        cached = self._probe_cache.get(video_file)
+        if cached is not None and cached[0] is not None:
+            return cached[0]
+        return self._probe_video_metadata(video_file)[0]
+
+    def _resolution_for(self, video_file: Path) -> Resolution | None:
+        if "_get_resolution" in self.__dict__:
+            return self._get_resolution(video_file)
+        cached = self._probe_cache.get(video_file)
+        if cached is not None and cached[1] is not None:
+            return cached[1]
+        return self._probe_video_metadata(video_file)[1]
 
     def _get_duration(self, video_file: Path) -> float | None:
         """Get video duration in seconds."""
@@ -1140,25 +1267,25 @@ class VideoHealthChecker:
             return None
 
     def _meets_min_resolution(self, resolution: tuple[int, int], min_res: str) -> bool:
-        """Check if resolution meets minimum requirement."""
-        _width, height = resolution
+        """Check if resolution meets minimum requirement (accounts for widescreen cropped cinema ratios)."""
+        width, height = resolution
 
-        # Map common names to pixel heights
-        min_heights = {
-            "480p": 480,
-            "720p": 720,
-            "1080p": 1080,
-            "1440p": 1440,
-            "4k": 2160,
-            "2160p": 2160,
+        thresholds: dict[str, tuple[int, int]] = {
+            "480p": (640, 480),
+            "720p": (1280, 720),
+            "1080p": (1920, 1080),
+            "1440p": (2560, 1440),
+            "4k": (3840, 2160),
+            "2160p": (3840, 2160),
         }
 
-        min_height = min_heights.get(min_res.lower())
-        if not min_height:
+        pair = thresholds.get(min_res.lower())
+        if pair is None:
             print(f"{Fore.YELLOW}Warning: Unknown resolution '{min_res}', using 720p{Style.RESET_ALL}")
-            min_height = 720
+            pair = (1280, 720)
 
-        return height >= min_height
+        min_w, min_h = pair
+        return height >= min_h or width >= min_w
 
     def print_summary(self, auto_delete: bool = False) -> None:
         """Print summary of results."""
@@ -1196,7 +1323,7 @@ class VideoHealthChecker:
             if existing_corrupt:
                 print(f"{Fore.RED}Corrupt{Style.RESET_ALL}")
                 for video in existing_corrupt:
-                    print(f"  {video.name} {Style.DIM}({format_bytes(video.stat().st_size)}){Style.RESET_ALL}")
+                    print(f"  {video.name} {Style.DIM}({format_bytes(_safe_size(video))}){Style.RESET_ALL}")
                 print()
 
         if self.sample_videos:
@@ -1204,7 +1331,7 @@ class VideoHealthChecker:
             if existing_samples:
                 print(f"{Fore.YELLOW}Samples{Style.RESET_ALL}")
                 for video in existing_samples:
-                    print(f"  {video.name} {Style.DIM}({format_bytes(video.stat().st_size)}){Style.RESET_ALL}")
+                    print(f"  {video.name} {Style.DIM}({format_bytes(_safe_size(video))}){Style.RESET_ALL}")
                 print()
 
         if self.low_res_videos:
@@ -1212,7 +1339,7 @@ class VideoHealthChecker:
             if existing_low_res:
                 print(f"{Fore.YELLOW}Low quality{Style.RESET_ALL}")
                 for video, resolution in existing_low_res:
-                    size_text = format_bytes(video.stat().st_size)
+                    size_text = format_bytes(_safe_size(video))
                     if resolution:
                         width, height = resolution
                         print(f"  {video.name} {Style.DIM}({width}x{height}, {size_text}){Style.RESET_ALL}")
@@ -1225,7 +1352,7 @@ class VideoHealthChecker:
             if existing_dupes:
                 print(f"{Fore.YELLOW}Duplicates{Style.RESET_ALL}")
                 for video, original, reason in existing_dupes:
-                    size_text = format_bytes(video.stat().st_size)
+                    size_text = format_bytes(_safe_size(video))
                     print(f"  {video.name} {Style.DIM}-> {original.name}{Style.RESET_ALL}")
                     print(f"    {Style.DIM}{reason} ({size_text}){Style.RESET_ALL}")
                 print()
@@ -1235,14 +1362,14 @@ class VideoHealthChecker:
             if existing_held:
                 print(f"{Fore.YELLOW}Held (timed out; kept for retry){Style.RESET_ALL}")
                 for video in existing_held:
-                    print(f"  {video.name} {Style.DIM}({format_bytes(video.stat().st_size)}){Style.RESET_ALL}")
+                    print(f"  {video.name} {Style.DIM}({format_bytes(_safe_size(video))}){Style.RESET_ALL}")
                 print()
 
         if self.potential_duplicates:
             print(f"{Style.DIM}Potential duplicates (kept; review manually){Style.RESET_ALL}")
             for video1, video2, similarity in self.potential_duplicates:
-                s1 = format_bytes(video1.stat().st_size) if video1.exists() else "?"
-                s2 = format_bytes(video2.stat().st_size) if video2.exists() else "?"
+                s1 = format_bytes(_safe_size(video1)) if video1.exists() else "?"
+                s2 = format_bytes(_safe_size(video2)) if video2.exists() else "?"
                 print(f"  {video1.name} {Style.DIM}({s1}){Style.RESET_ALL}")
                 print(f"  {video2.name} {Style.DIM}({s2}){Style.RESET_ALL}")
                 print(f"    {Style.DIM}Similarity: {similarity:.0%}{Style.RESET_ALL}")
@@ -1285,7 +1412,7 @@ class VideoHealthChecker:
 
     def _prompt_delete(self, videos: list[Path]) -> None:
         """Prompt user to remove bad videos."""
-        total_bytes = sum(v.stat().st_size for v in videos if v.exists())
+        total_bytes = sum(_safe_size(v) for v in videos if v.exists())
         verb = removal_verb(self._delete_mode())
         if self._confirm(f"{verb} {len(videos)} videos? {Style.DIM}({format_bytes(total_bytes)}){Style.RESET_ALL}"):
             self._delete_videos(videos)
@@ -1316,6 +1443,12 @@ class VideoHealthChecker:
             try:
                 if self._is_unsafe_path(video, effective_root):
                     raise RuntimeError(f"Refusing to delete symlinked or out-of-root file: {video}")
+                writer = probe_writer(video)
+                if writer.status == "active":
+                    logging.warning(f"Holding actively written video during cleanup: {video} ({writer.reason})")
+                    if video not in self.held_videos:
+                        self.held_videos.append(video)
+                    continue
 
                 size_bytes = video.stat().st_size
 

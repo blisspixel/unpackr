@@ -110,3 +110,23 @@ def test_published_baseline_shape():
     assert "metrics" in payload
     assert payload["hardware"]["system"]
     assert "sequential_read_mbps" in payload["metrics"]
+
+
+def test_run_benchmark_cleans_cache_and_uses_work_dir(tmp_path):
+    before_temp = set(tmp_path.iterdir())
+    report = harness.run_benchmark(tmp_path)
+    assert report["schema_version"] == harness.SCHEMA_VERSION
+    assert not (tmp_path / ".unpackr-benchmark-cache.json").exists()
+    assert set(tmp_path.iterdir()) == before_temp
+
+
+def test_multi_archive_workload_cli(tmp_path):
+    out = tmp_path / "multi.json"
+    rc = harness.main(["--workload", "multi-archive", "--work-dir", str(tmp_path), "-o", str(out)])
+    assert rc == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["workload"] == "multi-archive"
+    assert data["metrics"]["archive_count"] == 8
+    assert data["metrics"]["archives_per_second"] > 0
+    assert data["metrics"]["throughput_mib_per_sec"] > 0
+    assert not list(tmp_path.glob("unpackr-bench-multi-*"))

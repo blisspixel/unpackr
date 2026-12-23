@@ -266,6 +266,7 @@ class VideoProcessor:
         self.system_check = SystemCheck(config)
         self.process_tracker = process_tracker
         self.last_verdict: VideoVerdict | None = None
+        self.last_duration_seconds: float | None = None
 
     @property
     def min_duration_seconds(self) -> float:
@@ -348,6 +349,7 @@ class VideoProcessor:
             If check_quality is True: tuple (is_healthy: bool, is_low_quality: bool, quality_reason: str, resolution: tuple)
         """
         self.last_verdict = None
+        self.last_duration_seconds = None
         try:
             file_size_bytes = video_file.stat().st_size
         except OSError as exc:
@@ -669,6 +671,7 @@ class VideoProcessor:
                 f"{effective_duration:.1f}s){quality_suffix}"
             )
             self.last_verdict = VideoVerdict(True, "healthy", "video_ok", verdict_detail)
+            self.last_duration_seconds = effective_duration
 
             # Register validated video with ValidationCache to prevent accidental deletion
             metadata: dict[str, Any] = {"size_mb": file_size_mb, "duration_s": effective_duration}

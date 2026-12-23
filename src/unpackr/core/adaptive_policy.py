@@ -122,7 +122,7 @@ class EnvironmentProfiler:
         self.cache_file = cache_file or Path.home() / ".unpackr" / "env_profile.json"
         self.profile: EnvironmentProfile | None = None
 
-    def get_profile(self, force_refresh: bool = False) -> EnvironmentProfile:
+    def get_profile(self, force_refresh: bool = False, *, work_dir: Path | None = None) -> EnvironmentProfile:
         """
         Get environment profile, using cache if available.
 
@@ -151,14 +151,14 @@ class EnvironmentProfiler:
 
         # Profile the environment
         logger.info("Profiling system environment...")
-        self.profile = self._profile_system()
+        self.profile = self._profile_system(work_dir=work_dir)
 
         # Cache the results
         self._save_profile()
 
         return self.profile
 
-    def _profile_system(self) -> EnvironmentProfile:
+    def _profile_system(self, work_dir: Path | None = None) -> EnvironmentProfile:
         """
         Profile the system by running micro-benchmarks.
 
@@ -169,7 +169,7 @@ class EnvironmentProfiler:
         import tempfile
 
         # Create temporary directory for benchmarking
-        temp_dir = Path(tempfile.mkdtemp())
+        temp_dir = Path(tempfile.mkdtemp(dir=work_dir))
 
         try:
             # Detect disk type

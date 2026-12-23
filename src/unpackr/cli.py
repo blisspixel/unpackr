@@ -7,6 +7,7 @@ Extracts archives, repairs files, validates videos, and removes garbage.
 """
 
 import atexit
+import inspect
 import json
 import logging
 import os
@@ -482,6 +483,8 @@ class UnpackrApp:
         # Per-file decisions for --json items and --report.
         self.report = RunReport()
         self.file_handler.report = self.report
+        self.verification_ledger = VerificationLedger()
+        self._subtitle_cache: dict[Path, list[Path]] = {}
 
         # Load snarky comments for easter eggs
         self.comments = self._load_comments()
@@ -553,6 +556,36 @@ class UnpackrApp:
         subfolders.sort(key=_safe_mtime)
         folders.extend(subfolders)
 
+        # Hoist invariant config sets and regexes out of per-folder scan loop.
+        video_extensions = {str(e).lower() for e in self.config.video_extensions}
+        music_extensions = {str(e).lower() for e in self.config.music_extensions}
+        image_extensions = {str(e).lower() for e in self.config.image_extensions}
+        document_extensions = {str(e).lower() for e in self.config.document_extensions}
+        removable_exts = {str(e).lower() for e in getattr(self.config, "removable_extensions", []) or []}
+        rar_pattern = re.compile(r"\.r\d{2,3}$")
+        zip_volume_pattern = re.compile(r"\.z\d{2,3}$")
+        max_depth = getattr(self.config, "max_subfolder_depth", 20)
+        depth_cap = int(max_depth) if isinstance(max_depth, int) and max_depth > 0 else 20
+
+        def scan_recursive(path: str | Path, depth: int = 0, limit: int = depth_cap) -> Iterator[os.DirEntry[str]]:
+            """Recursively scan directory using os.scandir for performance."""
+            if depth > limit:
+                return
+            try:
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        try:
+                            if is_internal(Path(entry.name)) or is_linklike(Path(entry.path)):
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                yield from scan_recursive(entry.path, depth + 1, limit)
+                            elif entry.is_file(follow_symlinks=False):
+                                yield entry
+                        except PermissionError, OSError:
+                            continue
+            except PermissionError, OSError:
+                pass
+
         # Show progress during scan
         for i, folder in enumerate(folders, 1):
             # Emit progress at stable checkpoints to avoid log spam in captured output.
@@ -597,65 +630,38 @@ class UnpackrApp:
                             logging.error(f"Failed to rename {file.name}: {e}")
 
             # Count videos, RARs, 7z, PAR2s, and content files (optimized single-pass)
-            video_extensions = set(self.config.video_extensions)
-            music_extensions = set(self.config.music_extensions)
-            image_extensions = set(self.config.image_extensions)
-            document_extensions = set(self.config.document_extensions)
-            rar_pattern = re.compile(r"\.r\d{2}$")
-            zip_volume_pattern = re.compile(r"\.z\d{2}$")
-
             videos: list[Path] = []
             rars: list[Path] = []
             sevenz: list[Path] = []
             zips: list[Path] = []
             par2s: list[Path] = []
             unknown_files = 0  # no known extension: possibly obfuscated archive volumes
-            removable_exts = {str(e).lower() for e in getattr(self.config, "removable_extensions", []) or []}
             music_files = 0
             image_files = 0
             image_total_bytes = 0
             document_files = 0
 
-            # PERFORMANCE: Use os.scandir recursively for cached stat() calls (2-3x faster)
-            # os.scandir returns DirEntry objects with cached stat info, avoiding repeated stat() calls
-            max_depth = getattr(self.config, "max_subfolder_depth", 20)
-            depth_cap = int(max_depth) if isinstance(max_depth, int) and max_depth > 0 else 20
-
-            def scan_recursive(path: str | Path, depth: int = 0, limit: int = depth_cap) -> Iterator[os.DirEntry[str]]:
-                """Recursively scan directory using os.scandir for performance."""
-                if depth > limit:
-                    return
-                try:
-                    with os.scandir(path) as entries:
-                        for entry in entries:
-                            try:
-                                if is_internal(Path(entry.name)) or is_linklike(Path(entry.path)):
-                                    continue
-                                if entry.is_dir(follow_symlinks=False):
-                                    # Recurse into subdirectories
-                                    yield from scan_recursive(entry.path, depth + 1, limit)
-                                elif entry.is_file(follow_symlinks=False):
-                                    yield entry
-                            except PermissionError, OSError:
-                                # Skip files/folders we can't access
-                                continue
-                except PermissionError, OSError:
-                    # Skip folders we can't access
-                    pass
-
             # The source root's own files only: its subfolders are releases counted on their own.
-            scanned_entries = (
-                (
-                    e
-                    for e in os.scandir(folder)
-                    if e.is_file(follow_symlinks=False)
-                    and not is_internal(Path(e.name))
-                    and not is_linklike(Path(e.path))
-                )
-                if folder == source_dir
-                else scan_recursive(folder)
-            )
-            for scanned in scanned_entries:
+            def _iter_folder_files(current_folder: Path = folder) -> Iterator[os.DirEntry[str]]:
+                if current_folder == source_dir:
+                    try:
+                        with os.scandir(current_folder) as root_scan:
+                            for entry in root_scan:
+                                try:
+                                    if (
+                                        entry.is_file(follow_symlinks=False)
+                                        and not is_internal(Path(entry.name))
+                                        and not is_linklike(Path(entry.path))
+                                    ):
+                                        yield entry
+                                except PermissionError, OSError:
+                                    continue
+                    except PermissionError, OSError:
+                        return
+                else:
+                    yield from scan_recursive(current_folder)
+
+            for scanned in _iter_folder_files(folder):
                 ext_lower = Path(scanned.name).suffix.lower()
                 filename_lower = scanned.name.lower()
                 file_path = Path(scanned.path)
@@ -938,7 +944,11 @@ class UnpackrApp:
         """
         if archive_sets is None:
             if par2_analysis is None:
-                par2_analysis = inspect_par2_folder(folder, unrecognised=UnpackrApp._unrecognised_files(self, folder))
+                par2_analysis = (
+                    Par2FolderAnalysis()
+                    if par2 is None
+                    else inspect_par2_folder(folder, unrecognised=UnpackrApp._unrecognised_files(self, folder))
+                )
             if sfv_names is None:
                 sfv_names = read_sfv_files(folder)
             archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
@@ -974,7 +984,16 @@ class UnpackrApp:
             extracted = sum(1 for o in outcomes if o.status == "extracted")
             return extracted == 0, len(archive_sets)
 
-        if progress_callback is not None:
+        supports_precomputed = "par2_analysis" in inspect.signature(self.archive_processor.process_rar_files).parameters
+        if supports_precomputed:
+            success = self.archive_processor.process_rar_files(
+                folder,
+                progress_callback=progress_callback,
+                par2_analysis=par2_analysis,
+                sfv_names=sfv_names,
+                archive_sets=archive_sets,
+            )
+        elif progress_callback is not None:
             success = self.archive_processor.process_rar_files(folder, progress_callback=progress_callback)
         else:
             success = self.archive_processor.process_rar_files(folder)
@@ -1503,10 +1522,21 @@ class UnpackrApp:
         root = getattr(self, "source_root", None)
         release = self._release_name(video_file)
         scope = (root / release) if (root is not None and release) else video_file.parent
-        files = [f for f in self._release_files(scope) if f.exists()]
+        subtitle_cache: dict[Path, list[Path]] | None = getattr(self, "_subtitle_cache", None)
+        if subtitle_cache is not None and scope in subtitle_cache:
+            files = [f for f in subtitle_cache[scope] if f.exists()]
+        else:
+            all_scope_files = [f for f in self._release_files(scope) if f.exists()]
+            sub_only = [f for f in all_scope_files if f.suffix.lower() in SUBTITLE_EXTENSIONS]
+            if subtitle_cache is not None:
+                subtitle_cache[scope] = sub_only
+            if single_video is None:
+                video_exts = set(getattr(config, "video_extensions", []) or [])
+                single_video = sum(1 for f in all_scope_files if f.suffix.lower() in video_exts) <= 1
+            files = sub_only
         if single_video is None:
             video_exts = set(getattr(config, "video_extensions", []) or [])
-            single_video = sum(1 for f in files if f.suffix.lower() in video_exts) <= 1
+            single_video = sum(1 for f in self._release_files(scope) if f.suffix.lower() in video_exts) <= 1
         for subtitle in files:
             if subtitle.suffix.lower() not in SUBTITLE_EXTENSIONS:
                 continue
@@ -1525,6 +1555,8 @@ class UnpackrApp:
                 counter += 1
             if self.file_handler.move_file(subtitle, target.parent, target_name=target.name):
                 self._record(subtitle, "moved", "subtitle_moved", destination=target)
+                if subtitle_cache is not None and scope in subtitle_cache:
+                    subtitle_cache[scope] = [s for s in subtitle_cache[scope] if s != subtitle]
 
     def _hold_still_writing(self, video_file: Path, activity: Activity, size_bytes: int) -> bool:
         """Leave a file that is still changing. The folder stays so a later run can finish it."""
@@ -1670,10 +1702,15 @@ class UnpackrApp:
                         ledger = getattr(self, "verification_ledger", None)
                         if not isinstance(ledger, VerificationLedger):
                             ledger = VerificationLedger()
+                        dur_s = getattr(self.video_processor, "last_duration_seconds", None)
                         ledger.record(
                             final_path,
                             verdict="healthy",
                             resolution=probe_resolution,
+                            duration_s=float(dur_s)
+                            if isinstance(dur_s, (int, float)) and not isinstance(dur_s, bool)
+                            else None,
+                            is_low_quality=False,
                             tool_version=__version__,
                         )
                     self._move_subtitles(video_file, final_path, single_video=single_video)
@@ -1807,7 +1844,11 @@ class UnpackrApp:
             self.stats["folders_processed"] += 1
             return 0
 
-        par2_analysis = inspect_par2_folder(folder, unrecognised=UnpackrApp._unrecognised_files(self, folder))
+        par2_analysis = (
+            Par2FolderAnalysis()
+            if par2 is None
+            else inspect_par2_folder(folder, unrecognised=UnpackrApp._unrecognised_files(self, folder))
+        )
         sfv_names = read_sfv_files(folder)
         archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
         if archive_sets:
@@ -2258,8 +2299,10 @@ class UnpackrApp:
                 and not self._screen_release(subfolder)
             ):
                 return
-            sub_par2_analysis = inspect_par2_folder(
-                subfolder, unrecognised=UnpackrApp._unrecognised_files(self, subfolder)
+            sub_par2_analysis = (
+                Par2FolderAnalysis()
+                if par2 is None
+                else inspect_par2_folder(subfolder, unrecognised=UnpackrApp._unrecognised_files(self, subfolder))
             )
             sub_sfv = read_sfv_files(subfolder)
             archive_error, sets_here = self._process_archives(
@@ -3169,11 +3212,15 @@ def main() -> None:
                     from unpackr.vhealth import VideoHealthChecker
 
                     checker = VideoHealthChecker(config)
+                    runtime_ledger = getattr(runtime_app, "verification_ledger", None)
+                    if isinstance(runtime_ledger, VerificationLedger) and getattr(checker, "ledger", None) is None:
+                        checker.ledger = runtime_ledger
                     checker.check_path(
                         destination_dir,
                         min_resolution=None,
                         skip_samples=False,
                         skip_health=False,  # Full health check
+                        incremental=True,
                     )
                     checker.print_summary(auto_delete=False)  # Prompt user before deleting
                     logging.info("Video health check completed")
