@@ -676,6 +676,18 @@ class ArchiveProcessor:
         # Remover (quarantine, trash or permanent delete); nothing is removed without one.
         self.remover: Remover | None = None
 
+    def _stall_seconds(self) -> float:
+        getter = getattr(self.config, "get", None)
+        raw = getter("tool_stall_seconds", 120) if callable(getter) else getattr(self.config, "tool_stall_seconds", 120)
+        if isinstance(raw, bool):
+            return 120.0
+        if isinstance(raw, (int, float, str)):
+            try:
+                return max(0.05, float(raw))
+            except ValueError:
+                return 120.0
+        return 120.0
+
     def _reset_path_check(self) -> None:
         # A method (not an inline assignment) so the type checker does not pin
         # the attribute to this literal across the _validate_archive_paths call.
@@ -936,15 +948,21 @@ class ArchiveProcessor:
             # from a failed extraction is never validated, moved, or left clobbering files.
             stage_dir = Path(tempfile.mkdtemp(prefix=".unpackr-x-", dir=folder))
             try:
+                stall_seconds = self._stall_seconds()
+                SubprocessSafety.clear_last_meta()
                 success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
-                    sevenzip_cmd + ["x", f"-o{stage_dir}", "-aoa", "-p-", "-y", "--", str(archive_file.resolve())],
+                    sevenzip_cmd
+                    + ["x", f"-o{stage_dir}", "-aoa", "-p-", "-y", "-bsp1", "--", str(archive_file.resolve())],
                     timeout=extraction_timeout,
                     cwd=folder,
                     operation=f"Archive extraction: {archive_file.name}",
                     use_temp_files=True,
                     process_tracker=self.process_tracker,
+                    stall_seconds=stall_seconds,
+                    watch_dir=stage_dir,
                 )
                 elapsed = time.time() - start_time
+                meta = SubprocessSafety.get_last_meta()
 
                 if success:
                     stage_issue = self._inspect_staged_tree(stage_dir, folder)
@@ -975,7 +993,13 @@ class ArchiveProcessor:
                     except OSError:
                         shutil.rmtree(stage_dir, ignore_errors=True)
 
-            end_reason = infer_end_reason(self.process_tracker, code=code, success=success)
+            end_reason = infer_end_reason(
+                self.process_tracker,
+                code=code,
+                success=success,
+                meta_end_reason=meta.end_reason if meta is not None else None,
+            )
+            call_duration = meta.duration_s if meta is not None and meta.duration_s > 0 else elapsed
             status, reason_code, reason, evidence = classify_extract_evidence(
                 stdout or "",
                 stderr or "",
@@ -983,7 +1007,7 @@ class ArchiveProcessor:
                 extraction_timeout,
                 success=success,
                 end_reason=end_reason,
-                duration_s=elapsed,
+                duration_s=call_duration,
             )
             if status == "failed" or reason_code in BROKEN_SET_REASONS:
                 held_after = self._recheck_volumes_held(archive_set, folder, volume_stamps)
@@ -1144,6 +1168,7 @@ class ArchiveProcessor:
         )
 
         start_time = time.time()
+        SubprocessSafety.clear_last_meta()
         success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
             par2_cmd + ["r", "--", main.name, "*"],
             timeout=par2_timeout,
@@ -1151,16 +1176,24 @@ class ArchiveProcessor:
             operation=f"PAR2 repair: {main.name}",
             use_temp_files=True,  # PAR2 can output large amounts of data
             process_tracker=self.process_tracker,
+            stall_seconds=self._stall_seconds(),
         )
         elapsed = time.time() - start_time
-        end_reason = infer_end_reason(self.process_tracker, code=code, success=success)
+        meta = SubprocessSafety.get_last_meta()
+        end_reason = infer_end_reason(
+            self.process_tracker,
+            code=code,
+            success=success,
+            meta_end_reason=meta.end_reason if meta is not None else None,
+        )
+        call_duration = meta.duration_s if meta is not None and meta.duration_s > 0 else elapsed
         status, reason_code, detail, evidence = classify_par2_evidence(
             stdout or "",
             stderr or "",
             code,
             success,
             end_reason=end_reason,
-            duration_s=elapsed,
+            duration_s=call_duration,
         )
         if status in ("verified", "repaired"):
             logging.info(f"PAR2 {status} {main.name} in {elapsed:.1f}s")
@@ -1328,14 +1361,17 @@ class ArchiveProcessor:
                 return True
 
             list_start = time.time()
+            SubprocessSafety.clear_last_meta()
             success, stderr_sample, code = SubprocessSafety.run_with_line_handler(
                 sevenzip_cmd + ["l", "-p-", "--", str(archive_file.resolve())],
                 timeout=30,  # Listing should be fast
                 line_handler=check_line,
                 operation=f"Archive path validation: {archive_file.name}",
                 process_tracker=self.process_tracker,
+                stall_seconds=min(30.0, self._stall_seconds()),
             )
             list_elapsed = time.time() - list_start
+            meta = SubprocessSafety.get_last_meta()
 
             if unsafe:
                 logging.error(f"SECURITY: Archive contains {unsafe['reason']}")
@@ -1346,7 +1382,12 @@ class ArchiveProcessor:
                 )
                 return False
 
-            end_reason = infer_end_reason(self.process_tracker, code=code, success=success)
+            end_reason = infer_end_reason(
+                self.process_tracker,
+                code=code,
+                success=success,
+                meta_end_reason=meta.end_reason if meta is not None else None,
+            )
             stderr_text = stderr_sample or ""
             stderr_lower = stderr_text.lower()
 

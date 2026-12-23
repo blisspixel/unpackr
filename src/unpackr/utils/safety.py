@@ -3,17 +3,30 @@ Safety mechanisms for Unpackr.
 Prevents infinite loops, deadlocks, and runaway processes.
 """
 
+from __future__ import annotations
+
+import codecs
+import ctypes
 import logging
+import os
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
+
+if TYPE_CHECKING:
+    from unpackr.core.tool_evidence import EndReason
+
+_REAL_POPEN = subprocess.Popen
 
 
 class TimeoutException(Exception):
@@ -26,6 +39,279 @@ class ProcessTracker(Protocol):
     """Minimal protocol for cancellation-aware subprocess tracking."""
 
     active_process: Any | None
+
+
+@dataclass(frozen=True)
+class SubprocessMeta:
+    """How the most recent SubprocessSafety call on this thread completed."""
+
+    end_reason: EndReason
+    duration_s: float
+    max_idle_s: float
+    returncode: int
+
+
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JobObjectBasicLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _JobObjectExtendedLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobObjectBasicLimitInfo),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _win32_kernel32() -> Any | None:
+    if sys.platform != "win32":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    k32 = windll.kernel32
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    k32.CreateJobObjectW.restype = ctypes.c_void_p
+    k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    k32.SetInformationJobObject.restype = ctypes.c_int
+    k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    k32.AssignProcessToJobObject.restype = ctypes.c_int
+    k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.TerminateJobObject.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    return k32
+
+
+class _ManagedProcess:
+    """Owns a child process group / Win32 Job Object so orphans and cancels are handled cleanly."""
+
+    def __init__(self, process: Any, *, isolated: bool) -> None:
+        self.process = process
+        self.isolated = isolated
+        self.pgid: int | None = None
+        self.job_handle: int | None = None
+        self._lock = threading.Lock()
+        self.terminated = False
+
+        if not isolated:
+            return
+        if os.name == "posix":
+            pid = getattr(process, "pid", None)
+            getpgid_fn = getattr(os, "getpgid", None)
+            if isinstance(pid, int) and pid > 0 and callable(getpgid_fn):
+                with suppress(OSError):
+                    pgid_val = getpgid_fn(pid)
+                    if isinstance(pgid_val, int):
+                        self.pgid = pgid_val
+        elif sys.platform == "win32":
+            raw_handle = getattr(process, "_handle", None)
+            if raw_handle:
+                self._attach_job(int(raw_handle))
+
+    def _attach_job(self, proc_handle: int) -> None:
+        k32 = _win32_kernel32()
+        if k32 is None:
+            return
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return
+        info = _JobObjectExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            k32.CloseHandle(job)
+            return
+        if not k32.AssignProcessToJobObject(job, ctypes.c_void_p(proc_handle)):
+            logging.debug("Could not assign subprocess to Win32 Job Object; falling back to process termination")
+            k32.CloseHandle(job)
+            return
+        self.job_handle = int(job)
+
+    def terminate_group(self, *, force: bool = False) -> None:
+        with self._lock:
+            self.terminated = True
+            if sys.platform == "win32":
+                k32 = _win32_kernel32()
+                if self.job_handle and k32 is not None:
+                    with suppress(OSError, ValueError):
+                        k32.TerminateJobObject(ctypes.c_void_p(self.job_handle), 1)
+                    with suppress(OSError, ValueError):
+                        k32.CloseHandle(ctypes.c_void_p(self.job_handle))
+                    self.job_handle = None
+                with suppress(OSError):
+                    self.process.kill()
+                return
+
+            killpg_fn = getattr(os, "killpg", None)
+            if self.pgid is not None and callable(killpg_fn):
+                sigterm = getattr(signal, "SIGTERM", 15)
+                sigkill = getattr(signal, "SIGKILL", sigterm)
+                with suppress(OSError):
+                    killpg_fn(self.pgid, sigkill if force else sigterm)
+                if not force:
+                    deadline = time.monotonic() + 1.5
+                    poll_fn = getattr(self.process, "poll", None)
+                    while callable(poll_fn) and poll_fn() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    if callable(poll_fn) and poll_fn() is None:
+                        with suppress(OSError):
+                            killpg_fn(self.pgid, sigkill)
+                return
+
+            with suppress(OSError):
+                if force:
+                    self.process.kill()
+                else:
+                    self.process.terminate()
+
+    def close(self) -> None:
+        with self._lock:
+            if sys.platform == "win32" and self.job_handle:
+                k32 = _win32_kernel32()
+                if k32 is not None:
+                    with suppress(OSError, ValueError):
+                        k32.CloseHandle(ctypes.c_void_p(self.job_handle))
+                self.job_handle = None
+
+
+_ACTIVE_MANAGED_LOCK = threading.Lock()
+_ACTIVE_MANAGED: dict[int, _ManagedProcess] = {}
+
+
+def _popen_group_kwargs() -> dict[str, Any]:
+    """Subprocess creation kwargs for process-group isolation on the current OS."""
+    if os.name == "posix":
+        return {"start_new_session": True}
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {}
+
+
+def _watch_dir_signature(watch_dir: Path | None) -> tuple[int, int, int]:
+    """Cheap shallow+1 signature (file_count, total_bytes, max_mtime_ns) inside staging dir."""
+    if watch_dir is None:
+        return (0, 0, 0)
+    count = 0
+    total = 0
+    max_mtime = 0
+    stack: list[str] = [os.fspath(watch_dir)]
+    visited = 0
+    try:
+        while stack and visited < 512:
+            current = stack.pop()
+            with os.scandir(current) as it:
+                for entry in it:
+                    visited += 1
+                    if visited > 512:
+                        break
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            st = entry.stat(follow_symlinks=False)
+                            count += 1
+                            total += st.st_size
+                            if st.st_mtime_ns > max_mtime:
+                                max_mtime = st.st_mtime_ns
+                    except OSError:
+                        continue
+    except OSError:
+        return (0, 0, 0)
+    return (count, total, max_mtime)
+
+
+def _sample_io_total(pid: int | None) -> int:
+    """Return read_bytes + write_bytes for ``pid`` and its descendants on Linux/Windows, or 0."""
+    if not isinstance(pid, int) or pid <= 0:
+        return 0
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        total = 0
+        targets = [proc]
+        with suppress(psutil.Error):
+            targets.extend(proc.children(recursive=True))
+        for target in targets:
+            with suppress(psutil.Error, AttributeError):
+                io_fn = getattr(target, "io_counters", None)
+                if callable(io_fn):
+                    counters = io_fn()
+                    total += int(getattr(counters, "read_bytes", 0)) + int(getattr(counters, "write_bytes", 0))
+        return total
+    except Exception:
+        return 0
+
+
+def _drain_stream(stream: Any, chunks: list[str], byte_counter: list[int], lock: threading.Lock) -> None:
+    if stream is None:
+        return
+    raw = getattr(stream, "buffer", None)
+    if raw is not None and callable(getattr(raw, "read1", None)):
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        try:
+            while True:
+                data = raw.read1(4096)
+                if not data:
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        chunks.append(tail)
+                    break
+                text = decoder.decode(data, final=False)
+                if text:
+                    chunks.append(text)
+                with lock:
+                    byte_counter[0] += len(data)
+        except Exception:
+            return
+        return
+
+    read_fn = getattr(stream, "readline", None) or getattr(stream, "read", None)
+    if not callable(read_fn):
+        return
+    try:
+        while True:
+            chunk = read_fn()
+            if not chunk:
+                break
+            chunks.append(str(chunk))
+            with lock:
+                byte_counter[0] += len(str(chunk))
+    except Exception:
+        return
 
 
 class SafetyLimits:
@@ -197,7 +483,172 @@ def timeout_decorator(seconds: int, operation: str = "Operation") -> Callable[[C
 
 
 class SubprocessSafety:
-    """Safe subprocess execution with timeout and monitoring."""
+    """Safe subprocess execution with progress supervision, timeout, and process-group ownership."""
+
+    _meta_tls = threading.local()
+
+    @classmethod
+    def clear_last_meta(cls) -> None:
+        cls._meta_tls.last = None
+
+    @classmethod
+    def get_last_meta(cls) -> SubprocessMeta | None:
+        val = getattr(cls._meta_tls, "last", None)
+        return val if isinstance(val, SubprocessMeta) else None
+
+    @classmethod
+    def _set_last_meta(cls, meta: SubprocessMeta) -> None:
+        cls._meta_tls.last = meta
+
+    @staticmethod
+    def terminate_active(process_tracker: ProcessTracker | None, *, force: bool = False) -> bool:
+        """Terminate the currently tracked process and its process group / Job Object."""
+        if process_tracker is None:
+            return False
+        proc = getattr(process_tracker, "active_process", None)
+        if proc is None:
+            return False
+        with _ACTIVE_MANAGED_LOCK:
+            managed = _ACTIVE_MANAGED.get(id(proc))
+        if managed is not None:
+            managed.terminate_group(force=force)
+            return True
+        try:
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _wait_with_progress(
+        process: Any,
+        managed: _ManagedProcess,
+        *,
+        cap_seconds: float,
+        stall_seconds: float | None,
+        operation: str,
+        process_tracker: ProcessTracker | None,
+        stdout_path: Path | None = None,
+        stderr_path: Path | None = None,
+        watch_dir: Path | None = None,
+        pipe_counter: list[int] | None = None,
+        pipe_lock: threading.Lock | None = None,
+    ) -> SubprocessMeta:
+        start = time.monotonic()
+        last_progress = start
+        max_idle = 0.0
+
+        # Compatibility path for minimal Popen test doubles that only expose wait()/kill().
+        poll_fn = getattr(process, "poll", None)
+        if not callable(poll_fn):
+            try:
+                rc = process.wait(timeout=cap_seconds)
+                raw_rc = getattr(process, "returncode", None)
+                rc_int = raw_rc if isinstance(raw_rc, int) else (rc if isinstance(rc, int) else 0)
+                return SubprocessMeta("exit", time.monotonic() - start, 0.0, rc_int)
+            except subprocess.TimeoutExpired:
+                managed.terminate_group(force=True)
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    process.wait(timeout=2)
+                return SubprocessMeta("cap", time.monotonic() - start, time.monotonic() - start, -1)
+
+        if getattr(process_tracker, "cancellation_requested", False):
+            managed.terminate_group()
+            with suppress(subprocess.TimeoutExpired, OSError):
+                process.wait(timeout=2)
+            return SubprocessMeta("cancel", time.monotonic() - start, 0.0, -1)
+
+        # Fast-exit check so short metadata probes and unit commands pay near-zero overhead.
+        quick_wait = min(0.05, max(0.001, cap_seconds))
+        try:
+            rc = process.wait(timeout=quick_wait)
+            rc_val = rc if isinstance(rc, int) else (getattr(process, "returncode", 0) or 0)
+            rc_int = rc_val if isinstance(rc_val, int) else 0
+            return SubprocessMeta("exit", time.monotonic() - start, 0.0, rc_int)
+        except subprocess.TimeoutExpired:
+            pass
+
+        def _read_pipe_bytes() -> int:
+            if pipe_counter is None:
+                return 0
+            if pipe_lock is not None:
+                with pipe_lock:
+                    return pipe_counter[0]
+            return pipe_counter[0]
+
+        def _sample_progress() -> tuple[int, tuple[int, int, int], int]:
+            out_bytes = _read_pipe_bytes()
+            for p in (stdout_path, stderr_path):
+                if p is not None:
+                    with suppress(OSError):
+                        out_bytes += p.stat().st_size
+            dir_sig = _watch_dir_signature(watch_dir)
+            io_bytes = _sample_io_total(getattr(process, "pid", None))
+            return (out_bytes, dir_sig, io_bytes)
+
+        prev_sig = _sample_progress()
+        last_sample_at = time.monotonic()
+        poll_step = min(0.25, max(0.005, cap_seconds / 2.0))
+        sample_interval = 1.0
+        if stall_seconds is not None:
+            sample_interval = min(1.0, max(0.05, stall_seconds / 4.0))
+            poll_step = min(poll_step, sample_interval)
+
+        while True:
+            if getattr(process_tracker, "cancellation_requested", False):
+                logging.info(f"[SAFETY] {operation} cancelled by user - stopping process group")
+                managed.terminate_group()
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    process.wait(timeout=2)
+                elapsed = time.monotonic() - start
+                return SubprocessMeta("cancel", elapsed, max(max_idle, time.monotonic() - last_progress), -1)
+
+            rc_now = poll_fn()
+            if rc_now is not None:
+                elapsed = time.monotonic() - start
+                max_idle = max(max_idle, time.monotonic() - last_progress)
+                rc_now_int = rc_now if isinstance(rc_now, int) else 0
+                logging.debug(
+                    f"[SAFETY] {operation} ended=exit code={rc_now_int} duration={elapsed:.2f}s max_idle={max_idle:.2f}s"
+                )
+                return SubprocessMeta("exit", elapsed, max_idle, rc_now_int)
+
+            now = time.monotonic()
+            if now - last_sample_at >= sample_interval or (
+                stall_seconds is not None and (now - last_progress) >= stall_seconds
+            ):
+                cur_sig = _sample_progress()
+                last_sample_at = now
+                if cur_sig != prev_sig:
+                    prev_sig = cur_sig
+                    last_progress = now
+
+            idle = now - last_progress
+            max_idle = max(max_idle, idle)
+            elapsed = now - start
+
+            if stall_seconds is not None and idle >= stall_seconds:
+                logging.warning(f"[SAFETY] {operation} STALL ({idle:.1f}s without progress) - killing process group")
+                managed.terminate_group(force=True)
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    process.wait(timeout=2)
+                return SubprocessMeta("stall", time.monotonic() - start, max_idle, -1)
+
+            if elapsed >= cap_seconds:
+                logging.warning(f"[SAFETY] {operation} TIMEOUT - killing process")
+                managed.terminate_group(force=True)
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    process.wait(timeout=2)
+                return SubprocessMeta("cap", time.monotonic() - start, max_idle, -1)
+
+            remaining_cap = max(0.001, cap_seconds - elapsed)
+            sleep_for = min(poll_step, remaining_cap)
+            if stall_seconds is not None:
+                sleep_for = min(sleep_for, max(0.001, stall_seconds - idle))
+            time.sleep(sleep_for)
 
     @staticmethod
     def _read_bounded_text(path: Path, max_bytes: int | None = None) -> str:
@@ -235,35 +686,33 @@ class SubprocessSafety:
         expected_codes: list[int] | None = None,
         use_temp_files: bool = False,
         process_tracker: ProcessTracker | None = None,
+        stall_seconds: float | None = None,
+        watch_dir: Path | None = None,
     ) -> tuple[bool, str, str, int]:
         """
-        Run subprocess with guaranteed timeout and buffer overflow protection.
-
-        Args:
-            cmd: Command and arguments
-            timeout: Timeout in seconds
-            cwd: Working directory
-            operation: Operation description for logging
-            expected_codes: List of expected exit codes (suppresses warnings for these codes)
-            use_temp_files: Use temp files for stdout/stderr instead of PIPE (prevents buffer overflow on large outputs)
-            process_tracker: Object with 'active_process' attribute to track subprocess for cancellation
+        Run subprocess with progress supervision, process-group ownership, and buffer protection.
 
         Returns:
             Tuple of (success: bool, stdout: str, stderr: str, returncode: int)
         """
+        SubprocessSafety.clear_last_meta()
+        isolated = subprocess.Popen is _REAL_POPEN
+        popen_kwargs: dict[str, Any] = _popen_group_kwargs() if isolated else {}
+        cap_seconds = float(timeout)
+        if stall_seconds is not None and cap_seconds >= 10:
+            cap_seconds = max(cap_seconds, 86400.0)
+
         try:
-            logging.debug(f"[SAFETY] Starting {operation} with {timeout}s timeout")
+            logging.debug(f"[SAFETY] Starting {operation} with cap={cap_seconds}s stall={stall_seconds}")
 
             if use_temp_files:
-                # SECURITY FIX: Use temp files for large operations to prevent buffer overflow/deadlock
-                # Large archive listings (multi-GB) can exceed PIPE buffer (64KB on Windows, 1MB on Linux)
                 with (
                     tempfile.NamedTemporaryFile(mode="w+", delete=False, encoding="utf-8") as stdout_file,
                     tempfile.NamedTemporaryFile(mode="w+", delete=False, encoding="utf-8") as stderr_file,
                 ):
                     stdout_path = Path(stdout_file.name)
                     stderr_path = Path(stderr_file.name)
-
+                    managed: _ManagedProcess | None = None
                     try:
                         process = subprocess.Popen(
                             cmd,
@@ -273,50 +722,56 @@ class SubprocessSafety:
                             text=True,
                             encoding="utf-8",
                             errors="replace",
+                            **popen_kwargs,
                         )
-
-                        # Track process for cancellation
+                        managed = _ManagedProcess(process, isolated=isolated)
+                        with _ACTIVE_MANAGED_LOCK:
+                            _ACTIVE_MANAGED[id(process)] = managed
                         if process_tracker:
                             process_tracker.active_process = process
 
-                        try:
-                            process.wait(timeout=timeout)
-                            success = process.returncode == 0
+                        meta = SubprocessSafety._wait_with_progress(
+                            process,
+                            managed,
+                            cap_seconds=cap_seconds,
+                            stall_seconds=stall_seconds,
+                            operation=operation,
+                            process_tracker=process_tracker,
+                            stdout_path=stdout_path,
+                            stderr_path=stderr_path,
+                            watch_dir=watch_dir,
+                        )
+                        SubprocessSafety._set_last_meta(meta)
 
-                            # Read bounded output samples from temp files.
+                        if meta.end_reason == "exit":
+                            success = meta.returncode == 0
                             stdout = SubprocessSafety._read_bounded_text(stdout_path)
                             stderr = SubprocessSafety._read_bounded_text(stderr_path)
+                            if not success and (expected_codes is None or meta.returncode not in expected_codes):
+                                logging.warning(f"[SAFETY] {operation} failed with code {meta.returncode}")
+                            return success, stdout, stderr, meta.returncode
 
-                            # Only log warning if code is unexpected
-                            if not success and (expected_codes is None or process.returncode not in expected_codes):
-                                logging.warning(f"[SAFETY] {operation} failed with code {process.returncode}")
-
-                            return success, stdout, stderr, process.returncode
-
-                        except subprocess.TimeoutExpired:
-                            logging.warning(f"[SAFETY] {operation} TIMEOUT - killing process")
-                            process.kill()
-                            with suppress(subprocess.TimeoutExpired, OSError):
-                                process.wait(timeout=5)
-
-                            # Read partial output
-                            try:
-                                stdout = SubprocessSafety._read_bounded_text(stdout_path)
-                                stderr = SubprocessSafety._read_bounded_text(stderr_path)
-                            except OSError:
-                                stdout, stderr = "", "Process killed after timeout"
-                            else:
-                                if "timeout" not in stderr.lower():
-                                    stderr = f"{stderr}\nProcess killed after timeout".strip()
-                            return False, stdout, stderr, -1
-
-                        finally:
-                            # Clear process tracker
-                            if process_tracker:
-                                process_tracker.active_process = None
-
+                        try:
+                            stdout = SubprocessSafety._read_bounded_text(stdout_path)
+                            stderr = SubprocessSafety._read_bounded_text(stderr_path)
+                        except OSError:
+                            stdout, stderr = "", "Process stopped"
+                        else:
+                            if meta.end_reason in ("stall", "cap") and "timeout" not in stderr.lower():
+                                marker = (
+                                    "Process killed after stall (no progress)"
+                                    if meta.end_reason == "stall"
+                                    else "Process killed after timeout"
+                                )
+                                stderr = f"{stderr}\n{marker}".strip()
+                        return False, stdout, stderr, -1
                     finally:
-                        # Cleanup temp files
+                        if managed is not None:
+                            with _ACTIVE_MANAGED_LOCK:
+                                _ACTIVE_MANAGED.pop(id(managed.process), None)
+                            managed.close()
+                        if process_tracker:
+                            process_tracker.active_process = None
                         try:
                             stdout_path.unlink(missing_ok=True)
                             stderr_path.unlink(missing_ok=True)
@@ -324,7 +779,6 @@ class SubprocessSafety:
                             pass
 
             else:
-                # Standard PIPE mode for small/normal operations
                 process = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -333,78 +787,112 @@ class SubprocessSafety:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    **popen_kwargs,
                 )
-
-                # Track process for cancellation
+                managed = _ManagedProcess(process, isolated=isolated)
+                with _ACTIVE_MANAGED_LOCK:
+                    _ACTIVE_MANAGED[id(process)] = managed
                 if process_tracker:
                     process_tracker.active_process = process
 
+                stdout_chunks: list[str] = []
+                stderr_chunks: list[str] = []
+                pipe_counter = [0]
+                pipe_lock = threading.Lock()
+                t_out: threading.Thread | None = None
+                t_err: threading.Thread | None = None
+                use_readers = callable(getattr(process, "poll", None))
                 try:
-                    stdout, stderr = process.communicate(timeout=timeout)
-                    success = process.returncode == 0
-
-                    # Only log warning if code is unexpected
-                    if not success and (expected_codes is None or process.returncode not in expected_codes):
-                        logging.warning(f"[SAFETY] {operation} failed with code {process.returncode}")
-
-                    return success, stdout, stderr, process.returncode
-
-                except subprocess.TimeoutExpired:
-                    logging.warning(f"[SAFETY] {operation} TIMEOUT - killing process")
-                    process.kill()
-                    try:
-                        stdout, stderr = process.communicate(timeout=5)
-                    except subprocess.TimeoutExpired, OSError:
-                        stdout, stderr = "", "Process killed after timeout"
+                    if use_readers:
+                        t_out = threading.Thread(
+                            target=_drain_stream,
+                            args=(process.stdout, stdout_chunks, pipe_counter, pipe_lock),
+                            daemon=True,
+                        )
+                        t_err = threading.Thread(
+                            target=_drain_stream,
+                            args=(process.stderr, stderr_chunks, pipe_counter, pipe_lock),
+                            daemon=True,
+                        )
+                        t_out.start()
+                        t_err.start()
+                        meta = SubprocessSafety._wait_with_progress(
+                            process,
+                            managed,
+                            cap_seconds=cap_seconds,
+                            stall_seconds=stall_seconds,
+                            operation=operation,
+                            process_tracker=process_tracker,
+                            watch_dir=watch_dir,
+                            pipe_counter=pipe_counter,
+                            pipe_lock=pipe_lock,
+                        )
+                        t_out.join(timeout=2)
+                        t_err.join(timeout=2)
+                        stdout = "".join(stdout_chunks)
+                        stderr = "".join(stderr_chunks)
                     else:
-                        if "timeout" not in stderr.lower():
-                            stderr = f"{stderr}\nProcess killed after timeout".strip()
-                    return False, stdout, stderr, -1
+                        try:
+                            stdout, stderr = process.communicate(timeout=cap_seconds)
+                            meta = SubprocessMeta("exit", 0.0, 0.0, int(process.returncode))
+                        except subprocess.TimeoutExpired:
+                            managed.terminate_group(force=True)
+                            try:
+                                stdout, stderr = process.communicate(timeout=5)
+                            except subprocess.TimeoutExpired, OSError:
+                                stdout, stderr = "", "Process killed after timeout"
+                            meta = SubprocessMeta("cap", cap_seconds, cap_seconds, -1)
 
+                    SubprocessSafety._set_last_meta(meta)
+                    if meta.end_reason == "exit":
+                        success = meta.returncode == 0
+                        if not success and (expected_codes is None or meta.returncode not in expected_codes):
+                            logging.warning(f"[SAFETY] {operation} failed with code {meta.returncode}")
+                        return success, stdout, stderr, meta.returncode
+
+                    if meta.end_reason in ("stall", "cap") and "timeout" not in stderr.lower():
+                        marker = (
+                            "Process killed after stall (no progress)"
+                            if meta.end_reason == "stall"
+                            else "Process killed after timeout"
+                        )
+                        stderr = f"{stderr}\n{marker}".strip()
+                    return False, stdout, stderr, -1
                 finally:
-                    # Clear process tracker
+                    with _ACTIVE_MANAGED_LOCK:
+                        _ACTIVE_MANAGED.pop(id(process), None)
+                    managed.close()
                     if process_tracker:
                         process_tracker.active_process = None
 
         except Exception as e:
             logging.error(f"[SAFETY] {operation} exception: {e}")
+            SubprocessSafety._set_last_meta(SubprocessMeta("error", 0.0, 0.0, -1))
             return False, "", str(e), -1
 
     @staticmethod
     def run_with_line_handler(
         cmd: list[str],
-        timeout: int,
+        timeout: int | float,
         line_handler: Callable[[str], bool],
         cwd: Path | None = None,
         operation: str = "Subprocess",
         expected_codes: list[int] | None = None,
         process_tracker: ProcessTracker | None = None,
+        stall_seconds: float | None = None,
     ) -> tuple[bool, str, int]:
         """
         Run subprocess and stream the full stdout line-by-line through ``line_handler``.
-
-        SECURITY: Unlike ``run_with_timeout(use_temp_files=True)``, this method does
-        NOT truncate stdout. Security-sensitive consumers (e.g. archive path
-        validation) must see every line, so we iterate the temp file directly
-        rather than returning a bounded head/tail sample.
-
-        Args:
-            cmd: Command and arguments.
-            timeout: Timeout in seconds.
-            line_handler: Callable invoked for each stdout line (without trailing
-                newline). Return ``False`` to stop iteration early; the call still
-                returns ``success=True`` when the process itself succeeded.
-            cwd: Working directory.
-            operation: Operation description for logging.
-            expected_codes: Exit codes that should not log a warning.
-            process_tracker: Object with ``active_process`` attribute for cancellation.
-
-        Returns:
-            Tuple ``(success, stderr_sample, returncode)``. ``stderr_sample`` is a
-            bounded sample suitable for diagnostics only.
         """
+        SubprocessSafety.clear_last_meta()
+        isolated = subprocess.Popen is _REAL_POPEN
+        popen_kwargs: dict[str, Any] = _popen_group_kwargs() if isolated else {}
+        cap_seconds = float(timeout)
+        if stall_seconds is not None and cap_seconds >= 10:
+            cap_seconds = max(cap_seconds, 86400.0)
+
         try:
-            logging.debug(f"[SAFETY] Starting streaming {operation} with {timeout}s timeout")
+            logging.debug(f"[SAFETY] Starting streaming {operation} with cap={cap_seconds}s")
 
             with (
                 tempfile.NamedTemporaryFile(mode="w+", delete=False, encoding="utf-8") as stdout_file,
@@ -412,7 +900,7 @@ class SubprocessSafety:
             ):
                 stdout_path = Path(stdout_file.name)
                 stderr_path = Path(stderr_file.name)
-
+                managed: _ManagedProcess | None = None
                 try:
                     process = subprocess.Popen(
                         cmd,
@@ -422,56 +910,63 @@ class SubprocessSafety:
                         text=True,
                         encoding="utf-8",
                         errors="replace",
+                        **popen_kwargs,
                     )
-
+                    managed = _ManagedProcess(process, isolated=isolated)
+                    with _ACTIVE_MANAGED_LOCK:
+                        _ACTIVE_MANAGED[id(process)] = managed
                     if process_tracker:
                         process_tracker.active_process = process
 
-                    try:
-                        try:
-                            process.wait(timeout=timeout)
-                            timed_out = False
-                        except subprocess.TimeoutExpired:
-                            logging.warning(f"[SAFETY] {operation} TIMEOUT - killing process")
-                            process.kill()
-                            with suppress(subprocess.TimeoutExpired, OSError):
-                                process.wait(timeout=5)
-                            timed_out = True
+                    meta = SubprocessSafety._wait_with_progress(
+                        process,
+                        managed,
+                        cap_seconds=cap_seconds,
+                        stall_seconds=stall_seconds,
+                        operation=operation,
+                        process_tracker=process_tracker,
+                        stdout_path=stdout_path,
+                        stderr_path=stderr_path,
+                    )
+                    SubprocessSafety._set_last_meta(meta)
 
-                        returncode = -1 if timed_out else process.returncode
-                        success = (not timed_out) and returncode == 0
-
-                        if (
-                            not success
-                            and not timed_out
-                            and (expected_codes is None or returncode not in expected_codes)
-                        ):
-                            logging.warning(f"[SAFETY] {operation} failed with code {returncode}")
-
-                        # Stream the full stdout file (no truncation) through the handler.
-                        try:
-                            with stdout_path.open("r", encoding="utf-8", errors="replace") as stdout_stream:
-                                for raw_line in stdout_stream:
-                                    if line_handler(raw_line.rstrip("\n")) is False:
-                                        break
-                        except OSError as read_err:
-                            logging.warning(f"[SAFETY] {operation} could not read stdout: {read_err}")
-                            return False, "", -1
-
+                    if meta.end_reason != "exit":
                         try:
                             stderr_sample = SubprocessSafety._read_bounded_text(stderr_path)
                         except OSError:
                             stderr_sample = ""
+                        if meta.end_reason in ("stall", "cap") and "timeout" not in stderr_sample.lower():
+                            stderr_sample = f"{stderr_sample}\nProcess killed after timeout".strip()
+                        return False, stderr_sample, -1
 
-                        if timed_out:
-                            return False, stderr_sample, -1
-                        return success, stderr_sample, returncode
+                    returncode = meta.returncode
+                    success = returncode == 0
+                    if not success and (expected_codes is None or returncode not in expected_codes):
+                        logging.warning(f"[SAFETY] {operation} failed with code {returncode}")
 
-                    finally:
-                        if process_tracker:
-                            process_tracker.active_process = None
+                    # Stream the full stdout file (no truncation) through the handler.
+                    try:
+                        with stdout_path.open("r", encoding="utf-8", errors="replace") as stdout_stream:
+                            for raw_line in stdout_stream:
+                                if line_handler(raw_line.rstrip("\n")) is False:
+                                    break
+                    except OSError as read_err:
+                        logging.warning(f"[SAFETY] {operation} could not read stdout: {read_err}")
+                        return False, "", -1
+
+                    try:
+                        stderr_sample = SubprocessSafety._read_bounded_text(stderr_path)
+                    except OSError:
+                        stderr_sample = ""
+                    return success, stderr_sample, returncode
 
                 finally:
+                    if managed is not None:
+                        with _ACTIVE_MANAGED_LOCK:
+                            _ACTIVE_MANAGED.pop(id(managed.process), None)
+                        managed.close()
+                    if process_tracker:
+                        process_tracker.active_process = None
                     try:
                         stdout_path.unlink(missing_ok=True)
                         stderr_path.unlink(missing_ok=True)
@@ -480,6 +975,7 @@ class SubprocessSafety:
 
         except Exception as e:
             logging.error(f"[SAFETY] {operation} exception: {e}")
+            SubprocessSafety._set_last_meta(SubprocessMeta("error", 0.0, 0.0, -1))
             return False, str(e), -1
 
 

@@ -85,7 +85,7 @@ from unpackr.utils.presentation import (
 )
 from unpackr.utils.run_state import RunState, default_state_path
 from unpackr.utils.run_summary import build_unpackr_run_summary, dumps_run_summary
-from unpackr.utils.safety import LoopSafety, OperationTimer, RecursionSafety, StuckDetector
+from unpackr.utils.safety import LoopSafety, OperationTimer, RecursionSafety, StuckDetector, SubprocessSafety
 from unpackr.utils.system_check import SystemCheck
 from unpackr.version import __version__
 
@@ -1737,6 +1737,9 @@ class UnpackrApp:
         # anything and never stops extraction; 7-Zip checks every file's CRC either way.
         self._update_progress(current, total, f"PAR2 verify/repair: {folder.name[:50]}")
         par2 = UnpackrApp._verify_par2(self, folder)
+        if getattr(self, "cancellation_requested", False):
+            UnpackrApp._finish_par2(self, folder, par2, False, False)
+            return 0
 
         archive_sets = find_archive_sets(folder)
         if archive_sets:
@@ -1753,6 +1756,8 @@ class UnpackrApp:
         )
         self.stuck_detector.mark_progress()
         par2_error = UnpackrApp._finish_par2(self, folder, par2, archive_error, bool(archive_sets))
+        if getattr(self, "cancellation_requested", False):
+            return 0
 
         # Decide samples across the whole release (Sample/ and Proof/ folders included).
         self._decide_release_samples(folder)
@@ -1780,6 +1785,8 @@ class UnpackrApp:
             release_single_video = (len(non_sample_videos) == 1) if non_sample_videos else None
 
         for idx, video_file in enumerate(video_files, 1):
+            if getattr(self, "cancellation_requested", False):
+                break
             folder_context = f"[{folder.name[:30]}]" if len(folder.name) > 30 else f"[{folder.name}]"
             self._update_progress(
                 current, total, f"{folder_context} Validate {idx}/{len(video_files)}: {video_file.name[:40]}"
@@ -1791,6 +1798,9 @@ class UnpackrApp:
             )
             if moved:
                 moved_count += 1
+
+        if getattr(self, "cancellation_requested", False):
+            return moved_count
 
         # Count images across the whole release tree before subfolder cleanup so a photo
         # collection split across subdirectories is never misclassified as cover art.
@@ -1805,6 +1815,8 @@ class UnpackrApp:
         # subfolders are releases of their own and are processed as separate work items.
         if folder != getattr(self, "source_root", None):
             for subfolder in folder.iterdir():
+                if getattr(self, "cancellation_requested", False):
+                    return moved_count
                 if subfolder.is_dir() and not is_internal(Path(subfolder.name)) and not is_linklike(subfolder):
                     if preserve_images:
                         self._process_subfolder(
@@ -1812,6 +1824,9 @@ class UnpackrApp:
                         )
                     else:
                         self._process_subfolder(subfolder, destination_dir, single_video=release_single_video)
+
+        if getattr(self, "cancellation_requested", False):
+            return moved_count
 
         # Clean up folder if possible (never delete the source root directory itself)
         removable = (
@@ -2944,18 +2959,15 @@ def main() -> None:
             if runtime_app.cancellation_requested:
                 # Second Ctrl+C = force exit
                 print(f"\n{Fore.RED}Force exit...{Style.RESET_ALL}")
+                SubprocessSafety.terminate_active(runtime_app, force=True)
                 runtime_app.stop_spinner_thread()
                 sys.exit(1)
             runtime_app.cancellation_requested = True
-            print(f"\n{Fore.YELLOW}Cancellation requested - finishing current operation...{Style.RESET_ALL}")
+            print(f"\n{Fore.YELLOW}Cancellation requested - stopping active operation...{Style.RESET_ALL}")
             logging.info("User requested cancellation (Ctrl+C)")
-            # Terminate active subprocess if any
-            if runtime_app.active_process:
-                try:
-                    runtime_app.active_process.terminate()
-                    logging.info("Terminated active subprocess")
-                except Exception:
-                    logging.debug("Failed to terminate active subprocess cleanly", exc_info=True)
+            # Terminate active subprocess group / Job Object immediately
+            if SubprocessSafety.terminate_active(runtime_app):
+                logging.info("Terminated active subprocess group")
 
         signal.signal(signal.SIGINT, handle_cancel)
 

@@ -263,6 +263,13 @@ class VideoProcessor:
         except TypeError, ValueError:
             return 10.0
 
+    def _stall_seconds(self) -> float:
+        value = _config_value(self.config, "tool_stall_seconds", 120)
+        try:
+            return max(0.05, float(value))
+        except TypeError, ValueError:
+            return 120.0
+
     def _ffmpeg_cmd(self) -> list[str]:
         return self.system_check.get_tool_command("ffmpeg") or ["ffmpeg"]
 
@@ -355,6 +362,7 @@ class VideoProcessor:
 
             # Step 1: container metadata (ffmpeg prints it to stderr and exits 1 without an output).
             logging.debug(f"Checking video metadata: {video_file.name}")
+            SubprocessSafety.clear_last_meta()
             meta_success, _stdout, stderr, meta_code = SubprocessSafety.run_with_timeout(
                 ffmpeg_cmd + ["-nostdin", "-protocol_whitelist", "file", "-i", str(video_file)],
                 timeout=10,
@@ -371,8 +379,16 @@ class VideoProcessor:
                     return (True, False, None, None)
                 return True
 
-            meta_end = infer_end_reason(self.process_tracker, code=meta_code, success=meta_success)
-            meta_issue = _classify_ffmpeg_machine_or_cancel(stderr, meta_code, meta_end)
+            meta_meta = SubprocessSafety.get_last_meta()
+            meta_end = infer_end_reason(
+                self.process_tracker,
+                code=meta_code,
+                success=meta_success,
+                meta_end_reason=meta_meta.end_reason if meta_meta is not None else None,
+            )
+            meta_issue = _classify_ffmpeg_machine_or_cancel(
+                stderr, meta_code, meta_end, meta_meta.duration_s if meta_meta is not None else 0.0
+            )
             if meta_issue is not None:
                 reason_code, detail, ev = meta_issue
                 if reason_code == "video_check_timeout":
@@ -441,9 +457,11 @@ class VideoProcessor:
 
             # Step 2: demux the first video stream to the end. -progress reports how far
             # the stream actually reaches, which exposes files cut short even when ffmpeg
-            # exits 0 (a truncated Matroska file does).
+            # exits 0 (a truncated Matroska file does). Use temp files so -progress output
+            # flushes incrementally on disk and the progress supervisor sees live growth.
             read_timeout = SafetyLimits.calculate_video_timeout(file_size_bytes)
             logging.debug(f"Stream read test: {video_file.name} (timeout {read_timeout}s)")
+            SubprocessSafety.clear_last_meta()
             success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
                 ffmpeg_cmd
                 + [
@@ -467,11 +485,21 @@ class VideoProcessor:
                 ],
                 timeout=read_timeout,
                 operation=f"Video decode test: {video_file.name}",
+                use_temp_files=True,
                 process_tracker=self.process_tracker,
+                stall_seconds=self._stall_seconds(),
             )
 
-            demux_end = infer_end_reason(self.process_tracker, code=code, success=success)
-            demux_issue = _classify_ffmpeg_machine_or_cancel(stderr or "", code, demux_end)
+            demux_meta = SubprocessSafety.get_last_meta()
+            demux_end = infer_end_reason(
+                self.process_tracker,
+                code=code,
+                success=success,
+                meta_end_reason=demux_meta.end_reason if demux_meta is not None else None,
+            )
+            demux_issue = _classify_ffmpeg_machine_or_cancel(
+                stderr or "", code, demux_end, demux_meta.duration_s if demux_meta is not None else 0.0
+            )
             if demux_issue is not None:
                 reason_code, detail, ev = demux_issue
                 if reason_code == "video_check_timeout":
