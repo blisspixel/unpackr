@@ -15,6 +15,13 @@ from pathlib import Path
 
 from unpackr.core.config import ConfigSource
 from unpackr.core.junk_rules import dangerous_extensions
+from unpackr.core.par2_index import (
+    Par2FolderAnalysis,
+    Par2SetInfo,
+    inspect_par2_folder,
+    read_sfv_files,
+    set_key_for_archive_member,
+)
 from unpackr.core.remover import Remover, is_internal
 from unpackr.core.safety_invariants import InvariantEnforcer
 from unpackr.core.tool_evidence import EndReason, ToolEvidence, infer_end_reason
@@ -87,13 +94,20 @@ def _volume_gaps(numbers: list[int], start: int) -> list[int]:
     return gaps
 
 
-def find_archive_sets(folder: Path) -> list[ArchiveSet]:
+def find_archive_sets(
+    folder: Path,
+    *,
+    par2_analysis: Par2FolderAnalysis | None = None,
+    sfv_names: set[str] | None = None,
+) -> list[ArchiveSet]:
     """Group the archive files in a folder into sets and report missing volumes.
 
-    Recognizes plain ``.7z`` and ``.rar`` files, split 7z sets (``.7z.001``),
-    RAR part sets (``.part01.rar``) and old-style RAR sets (``.rar`` + ``.r00``).
-    Missing volumes are reported for gaps in the numbering and for a missing
-    first volume; a missing final volume cannot be seen from names alone.
+    Recognizes plain ``.7z``, ``.rar``, and ``.zip`` files, split 7z sets
+    (``.7z.001``), RAR part sets (``.part01.rar``), old-style RAR sets
+    (``.rar`` + ``.r00``), and spanned ZIP sets (``.z01`` + ``.zip``). When
+    ``par2_analysis`` or ``sfv_names`` is provided, missing volumes—including a
+    missing final volume—are also discovered from PAR 2.0 FileDesc packets and
+    ``.sfv`` manifests.
     """
     try:
         files = sorted(f for f in folder.iterdir() if f.is_file() and not is_linklike(f))
@@ -223,6 +237,36 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
         sets.append(
             ArchiveSet(name=f"{base}.rar", kind="rar-volumes", volumes=[vols[n] for n in nums], missing=missing)
         )
+
+    if par2_analysis is not None or sfv_names:
+        disk_names_lower = {f.name.lower() for f in files}
+        planned_target_lowers = {
+            Path(target).name.lower() for target, _ in (par2_analysis.planned_renames.values() if par2_analysis else ())
+        }
+        expected_by_key: dict[str, list[str]] = {}
+        if par2_analysis is not None:
+            for missing_list in par2_analysis.missing_by_set.values():
+                for raw_name in missing_list:
+                    leaf = Path(raw_name).name
+                    key = set_key_for_archive_member(leaf)
+                    if key is not None:
+                        expected_by_key.setdefault(key, []).append(leaf)
+        if sfv_names:
+            for raw_name in sorted(sfv_names):
+                leaf = Path(raw_name).name
+                leaf_lower = leaf.lower()
+                if leaf_lower in disk_names_lower or leaf_lower in planned_target_lowers:
+                    continue
+                key = set_key_for_archive_member(leaf)
+                if key is not None:
+                    expected_by_key.setdefault(key, []).append(leaf)
+        for aset in sets:
+            aset_key = aset.name.lower()
+            known_lower = {v.name.lower() for v in aset.volumes} | {m.lower() for m in aset.missing}
+            for cand_name in expected_by_key.get(aset_key, ()):
+                if cand_name.lower() not in known_lower:
+                    aset.missing.append(cand_name)
+                    known_lower.add(cand_name.lower())
 
     return sorted(sets, key=lambda s: s.name.lower())
 
@@ -719,7 +763,9 @@ class ArchiveProcessor:
         self.last_outcomes = []
         self.last_volume_stamps = {}
         try:
-            archive_sets = find_archive_sets(folder)
+            par2_analysis = inspect_par2_folder(folder)
+            sfv_names = read_sfv_files(folder)
+            archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
             if not archive_sets:
                 return True  # No archive files to process
 
@@ -789,7 +835,13 @@ class ArchiveProcessor:
         )
         return ArchiveOutcome(archive_set.name, "held", "archive_still_writing", detail, list(archive_set.volumes))
 
-    def preflight_set(self, archive_set: ArchiveSet, folder: Path) -> ArchiveOutcome | None:
+    def preflight_set(
+        self,
+        archive_set: ArchiveSet,
+        folder: Path,
+        *,
+        par2_analysis: Par2FolderAnalysis | None = None,
+    ) -> ArchiveOutcome | None:
         """Read-only checks that decide whether a set can be extracted.
 
         Returns the outcome for a set that must not be extracted (still being
@@ -819,6 +871,15 @@ class ArchiveProcessor:
 
         if archive_set.missing or archive_set.first is None:
             missing = self.describe_missing(archive_set.missing)
+            if par2_analysis is not None and self.system_check.get_tool_command("par2"):
+                ref_names = {v.name for v in archive_set.volumes} | set(archive_set.missing)
+                pset = par2_analysis.set_for_filenames(ref_names)
+                if pset is not None and par2_analysis.can_repair_by_set.get(pset.set_id, False):
+                    detail = f"missing {missing}; PAR2 has {pset.recovery_blocks} recovery block(s) to repair it"
+                    ev = ToolEvidence(
+                        "par2", None, "exit", "repairable", f"missing {missing}; repairable by {pset.head_file.name}"
+                    )
+                    return outcome("held", "par2_repair_expected", detail, ev)
             if archive_set.kind == "7z-split":
                 logging.warning(f"Incomplete 7z archive detected in {folder}: {archive_set.name} (missing {missing})")
             log_error(
@@ -1133,7 +1194,20 @@ class ArchiveProcessor:
             self.last_par2 = Par2Outcome("unavailable", "par2_unavailable", "par2 not installed; not verified")
             return False
 
-        results = [self._run_par2_set(main, par2_cmd, folder) for main in par2_set_heads(par2_files)]
+        analysis = inspect_par2_folder(folder)
+        work_items: list[tuple[Path, Par2SetInfo | None]] = []
+        covered_par2: set[Path] = set()
+        for set_info in analysis.sets:
+            work_items.append((set_info.head_file, set_info))
+            covered_par2.update(set_info.par2_files)
+        uncovered_par2 = [f for f in par2_files if f not in covered_par2]
+        for head in par2_set_heads(uncovered_par2):
+            work_items.append((head, None))
+
+        results = [
+            self._run_par2_set(main, par2_cmd, folder, set_info=set_info, analysis=analysis)
+            for main, set_info in work_items
+        ]
         repaired = any(r.status == "repaired" for r in results)
         bad = [r for r in results if r.status not in ("verified", "repaired")]
         if bad:
@@ -1148,18 +1222,54 @@ class ArchiveProcessor:
         )
         return True
 
-    def _run_par2_set(self, main: Path, par2_cmd: list[str], folder: Path) -> Par2Outcome:
-        """Run ``par2 r <main> *`` for one set and classify the result."""
+    def _run_par2_set(
+        self,
+        main: Path,
+        par2_cmd: list[str],
+        folder: Path,
+        *,
+        set_info: Par2SetInfo | None = None,
+        analysis: Par2FolderAnalysis | None = None,
+    ) -> Par2Outcome:
+        """Run ``par2 r <main> <targets>`` for one set and classify the result."""
+        use_candidates = False
+        target_args: list[str] = ["*"]
         try:
             all_files = [f for f in folder.iterdir() if f.is_file() and not is_internal(Path(f.name))]
-            set_files = [
-                f
-                for f in all_files
-                if f.suffix.lower() == ".par2" and par2_set_name(f.name) == par2_set_name(main.name)
-            ]
-            # PAR2 reads every protected target file (and recovery blocks), so timeout scales
-            # with the folder's data rather than the parity files alone.
-            protected_bytes = sum(f.stat().st_size for f in all_files)
+            if set_info is not None:
+                set_files = [f for f in set_info.par2_files if f.exists()]
+                cands = analysis.candidates_by_set.get(set_info.set_id, ()) if analysis is not None else ()
+                existing_cands = [f for f in cands if f.exists()]
+                if analysis is not None and analysis.all_unidentified_accounted and existing_cands:
+                    main_stem = par2_set_name(main.name)
+                    extra_names: list[str] = []
+                    seen_names: set[str] = {main.name}
+                    for pf in set_files:
+                        if pf.name not in seen_names and par2_set_name(pf.name) != main_stem:
+                            seen_names.add(pf.name)
+                            extra_names.append(pf.name)
+                    for cand in existing_cands:
+                        if cand.name not in seen_names:
+                            seen_names.add(cand.name)
+                            extra_names.append(cand.name)
+                    if extra_names:
+                        target_args = extra_names
+                        use_candidates = True
+                if use_candidates:
+                    protected_bytes = sum(f.stat().st_size for f in set_files) + sum(
+                        f.stat().st_size for f in existing_cands
+                    )
+                else:
+                    protected_bytes = sum(f.stat().st_size for f in all_files)
+            else:
+                set_files = [
+                    f
+                    for f in all_files
+                    if f.suffix.lower() == ".par2" and par2_set_name(f.name) == par2_set_name(main.name)
+                ]
+                # PAR2 reads every protected target file (and recovery blocks), so timeout scales
+                # with the folder's data rather than the parity files alone.
+                protected_bytes = sum(f.stat().st_size for f in all_files)
         except OSError:
             set_files, protected_bytes = [main], 0
         par2_timeout = SafetyLimits.calculate_par2_timeout(protected_bytes)
@@ -1170,7 +1280,7 @@ class ArchiveProcessor:
         start_time = time.time()
         SubprocessSafety.clear_last_meta()
         success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
-            par2_cmd + ["r", "--", main.name, "*"],
+            par2_cmd + ["r", "--", main.name, *target_args],
             timeout=par2_timeout,
             cwd=folder,
             operation=f"PAR2 repair: {main.name}",

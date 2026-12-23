@@ -427,3 +427,54 @@ def test_photos_and_music_are_kept_and_loose_videos_moved_once(tmp_path):
     assert not (src / "Junk.Only").exists()
     assert [p.name for p in dst.rglob("*.mkv")] == ["loose.movie.2021.mkv"]
     assert summary["counts"]["videos_moved"] == 1
+
+
+@needs_tools
+def test_dry_run_matches_live_run_with_par2_rebuild(tmp_path):
+    """Missing final split volume backed by sufficient PAR2 recovery predicts repair instead of delete."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    dst.mkdir()
+    folder = src / "Repairable.2026"
+    folder.mkdir(parents=True)
+    _video(tmp_path / "work" / "Repairable.2026.mkv")
+    subprocess.run(
+        [
+            SEVENZ,
+            "a",
+            "-v250k",
+            "-mx0",
+            str(folder / "Repairable.2026.7z"),
+            str(tmp_path / "work" / "Repairable.2026.mkv"),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    volumes = sorted(folder.glob("Repairable.2026.7z.*"))
+    assert len(volumes) >= 2
+    subprocess.run(
+        [PAR2, "c", "-q", "-r60", "Repairable.2026.par2", *[v.name for v in volumes]],
+        check=True,
+        capture_output=True,
+        cwd=folder,
+    )
+    # Delete the LAST volume (invisible from filenames alone without PAR2 index).
+    volumes[-1].unlink()
+    _age(src)
+
+    dry_code, planned = _run(src, dst, tmp_path, "--dry-run")
+    assert dry_code == 0, planned
+    kept_reasons = {
+        i["path"]: (i["action"], i["reason_code"])
+        for i in planned["items"]
+        if i["path"].startswith("Repairable.2026/Repairable.2026.7z")
+    }
+    assert kept_reasons
+    assert all(action == "kept" and reason == "par2_repair_expected" for action, reason in kept_reasons.values())
+    assert planned["damaged"] == []
+    assert folder.exists()
+
+    live_code, live = _run(src, dst, tmp_path)
+    assert live_code == 0, live
+    assert [p.name for p in dst.rglob("*.mkv")] == ["Repairable.2026.mkv"]
+    assert live["counts"]["par2s_repaired"] >= 1
+    assert not folder.exists()

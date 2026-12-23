@@ -46,6 +46,7 @@ from unpackr.core.junk_rules import (
     is_incomplete_marker,
 )
 from unpackr.core.naming import DEFAULT_LAYOUT, SUBTITLE_EXTENSIONS, pick_base_name, render_layout, subtitle_suffix
+from unpackr.core.par2_index import Par2FolderAnalysis, inspect_par2_folder, read_sfv_files
 from unpackr.core.remover import Remover, is_internal, new_run_id, purge_quarantine
 from unpackr.core.run_lock import RunLock
 from unpackr.core.run_report import ReportItem, RunReport
@@ -931,6 +932,9 @@ class UnpackrApp:
         progress_callback: Callable[[int, int, str], None] | None = None,
         archive_sets: list[ArchiveSet] | None = None,
         par2: Par2Outcome | None = None,
+        *,
+        par2_analysis: Par2FolderAnalysis | None = None,
+        sfv_names: set[str] | None = None,
     ) -> tuple[bool, int]:
         """Extract the archive sets in one folder.
 
@@ -940,7 +944,11 @@ class UnpackrApp:
         missing) stays in place.
         """
         if archive_sets is None:
-            archive_sets = find_archive_sets(folder)
+            if par2_analysis is None:
+                par2_analysis = inspect_par2_folder(folder, unrecognised=UnpackrApp._unrecognised_files(self, folder))
+            if sfv_names is None:
+                sfv_names = read_sfv_files(folder)
+            archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
         if not archive_sets:
             return False, 0
 
@@ -949,7 +957,10 @@ class UnpackrApp:
             # unsafe contents), so the plan keeps and blocks the same sets.
             outcomes: list[ArchiveOutcome] = []
             for archive_set in archive_sets:
-                outcome = self.archive_processor.preflight_set(archive_set, folder)
+                if par2_analysis is not None:
+                    outcome = self.archive_processor.preflight_set(archive_set, folder, par2_analysis=par2_analysis)
+                else:
+                    outcome = self.archive_processor.preflight_set(archive_set, folder)
                 if outcome is None:
                     outcome = ArchiveOutcome(
                         archive_set.name, "extracted", "archive_extracted", "", list(archive_set.volumes)
@@ -1011,7 +1022,9 @@ class UnpackrApp:
                         and outcome.reason_code in ("archive_corrupt", "archive_unlistable", "archive_incomplete")
                     )
                     or (
-                        outcome.status == "held" and outcome.reason_code in ("archive_incomplete", "archive_unlistable")
+                        outcome.status == "held"
+                        and outcome.reason_code
+                        in ("archive_incomplete", "archive_unlistable", "archive_volume_missing")
                     )
                 )
             ):
@@ -1062,7 +1075,13 @@ class UnpackrApp:
             if outcome.status == "held":
                 if callable(hold):
                     hold(outcome.volumes, outcome.reason_code)
-                self._note("error", folder, outcome.name, outcome.reason_code, f"{outcome.detail} (kept for retry)")
+                level = "warning" if outcome.reason_code == "par2_repair_expected" else "error"
+                detail = (
+                    outcome.detail
+                    if outcome.reason_code == "par2_repair_expected"
+                    else f"{outcome.detail} (kept for retry)"
+                )
+                self._note(level, folder, outcome.name, outcome.reason_code, detail)
             elif outcome.status == "blocked":
                 if callable(hold):
                     hold(outcome.volumes, outcome.reason_code)
@@ -1184,7 +1203,15 @@ class UnpackrApp:
             self.stats["par2s_repaired"] += 1
         return outcome
 
-    def _finish_par2(self, folder: Path, par2: Par2Outcome | None, archive_error: bool, had_sets: bool) -> bool:
+    def _finish_par2(
+        self,
+        folder: Path,
+        par2: Par2Outcome | None,
+        archive_error: bool,
+        had_sets: bool,
+        *,
+        par2_analysis: Par2FolderAnalysis | None = None,
+    ) -> bool:
         """Settle a folder's .par2 files after extraction; return True when PAR2 did not clear the folder.
 
         - With archives, 7-Zip's CRC check decides: a set PAR2 could not verify but that
@@ -1201,6 +1228,8 @@ class UnpackrApp:
             # a dry run cannot know, so it keeps them in the plan instead of calling them junk.
             suspects = UnpackrApp._unrecognised_files(self, folder)
             if suspects:
+                if par2_analysis is None:
+                    par2_analysis = inspect_par2_folder(folder, unrecognised=suspects)
                 try:
                     par2_files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".par2"]
                 except OSError:
@@ -1208,11 +1237,24 @@ class UnpackrApp:
                 hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
                 if callable(hold):
                     hold(par2_files + suspects, "par2_rename_pending")
-                detail = "PAR2 will try to match renamed volumes; decided during the live run"
-                for path in par2_files + suspects:
-                    self._record(path, "kept", "par2_rename_pending", detail)
+                matched_details: list[str] = []
+                for path in suspects:
+                    if path in par2_analysis.planned_renames:
+                        target, _pset = par2_analysis.planned_renames[path]
+                        item_detail = f"PAR2 index matches {path.name} -> {target}; decided during the live run"
+                        matched_details.append(f"{path.name}->{target}")
+                    else:
+                        item_detail = "PAR2 will try to match renamed volumes; decided during the live run"
+                    self._record(path, "kept", "par2_rename_pending", item_detail)
+                par2_detail = (
+                    f"PAR2 index matches {', '.join(matched_details[:3])}; decided during the live run"
+                    if matched_details
+                    else "PAR2 will try to match renamed volumes; decided during the live run"
+                )
+                for path in par2_files:
+                    self._record(path, "kept", "par2_rename_pending", par2_detail)
                 self._note(
-                    "warning", folder, "", "par2_rename_pending", f"{len(suspects)} unrecognised file(s): {detail}"
+                    "warning", folder, "", "par2_rename_pending", f"{len(suspects)} unrecognised file(s): {par2_detail}"
                 )
                 return True
         if had_sets:
@@ -1741,7 +1783,9 @@ class UnpackrApp:
             UnpackrApp._finish_par2(self, folder, par2, False, False)
             return 0
 
-        archive_sets = find_archive_sets(folder)
+        par2_analysis = inspect_par2_folder(folder, unrecognised=UnpackrApp._unrecognised_files(self, folder))
+        sfv_names = read_sfv_files(folder)
+        archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
         if archive_sets:
             self._update_progress(current, total, f"Extract {len(archive_sets)} archive set(s): {folder.name[:40]}")
         self.stuck_detector.mark_progress()
@@ -1752,10 +1796,17 @@ class UnpackrApp:
             self.stuck_detector.mark_progress()
 
         archive_error, _ = self._process_archives(
-            folder, progress_callback=extraction_progress, archive_sets=archive_sets, par2=par2
+            folder,
+            progress_callback=extraction_progress,
+            archive_sets=archive_sets,
+            par2=par2,
+            par2_analysis=par2_analysis,
+            sfv_names=sfv_names,
         )
         self.stuck_detector.mark_progress()
-        par2_error = UnpackrApp._finish_par2(self, folder, par2, archive_error, bool(archive_sets))
+        par2_error = UnpackrApp._finish_par2(
+            self, folder, par2, archive_error, bool(archive_sets), par2_analysis=par2_analysis
+        )
         if getattr(self, "cancellation_requested", False):
             return 0
 
@@ -2177,11 +2228,19 @@ class UnpackrApp:
         try:
             # PAR2 first (never blocks extraction), then the archive sets in this subfolder
             par2 = UnpackrApp._verify_par2(self, subfolder)
-            archive_error, sets_here = self._process_archives(subfolder, par2=par2)
+            sub_par2_analysis = inspect_par2_folder(
+                subfolder, unrecognised=UnpackrApp._unrecognised_files(self, subfolder)
+            )
+            sub_sfv = read_sfv_files(subfolder)
+            archive_error, sets_here = self._process_archives(
+                subfolder, par2=par2, par2_analysis=sub_par2_analysis, sfv_names=sub_sfv
+            )
             if sets_here:
                 logging.info(f"Processed {sets_here} archive set(s) in subfolder {subfolder.name}")
                 self._decide_release_samples(subfolder)
-            par2_error = UnpackrApp._finish_par2(self, subfolder, par2, archive_error, bool(sets_here))
+            par2_error = UnpackrApp._finish_par2(
+                self, subfolder, par2, archive_error, bool(sets_here), par2_analysis=sub_par2_analysis
+            )
 
             # Find and process videos in this subfolder
             video_files = self.file_handler.find_video_files(subfolder)
