@@ -55,10 +55,11 @@ class SystemCheck:
     """Validates system requirements and external tools."""
 
     MIN_TOOL_VERSIONS: ClassVar[dict[str, Version]] = {
-        "7z": (22, 0),
+        "7z": (25, 1),
         "par2": (0, 8, 1),
         "ffmpeg": (4, 4),
     }
+    LEGACY_SEVENZIP_MIN_VERSION: ClassVar[Version] = (22, 0)
 
     REQUIRED_TOOLS: ClassVar[dict[str, ToolInfo]] = {
         "7z": {"name": "7-Zip", "command": ["7z"], "critical": True, "purpose": "RAR/7z extraction"},
@@ -220,6 +221,12 @@ class SystemCheck:
         min_text = self._format_version(minimum)
         if self._is_version_at_least(found, minimum):
             return True, f"{found_text}"
+        if (
+            tool_key == "7z"
+            and bool(self.config.get("allow_legacy_7z", False))
+            and self._is_version_at_least(found, self.LEGACY_SEVENZIP_MIN_VERSION)
+        ):
+            return True, f"{found_text} (legacy override; {min_text}+ recommended)"
         return False, f"{found_text} (need {min_text}+)"
 
     def check_all_tools(self) -> dict[str, bool]:

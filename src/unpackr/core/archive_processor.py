@@ -310,14 +310,23 @@ _SEVENZIP_DIAGNOSTIC_PREFIXES = (
 )
 # Matches dated entries ("2024-01-01 00:00:00 ....A ..."), undated entries (19 spaces),
 # and entries whose archive omitted attributes (5 spaces in the Attr column).
-_SEVENZIP_ENTRY_RE = re.compile(
-    r"^(?:\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}|\s{19})\s+(?P<attr>[A-Za-z. ]{5})\s+(?P<rest>.*)$"
-)
-_SEVENZIP_HEADER_RE = re.compile(r"^\s*Date\s+Time\s+Attr\s+Size\s+(?:Compressed\s+)?Name\s*$")
-_SEVENZIP_SEPARATOR_RE = re.compile(r"^\s*-{5,}(?:\s+-{3,})*\s*$")
-_SEVENZIP_REST_RE = re.compile(r"^(?P<size>\d+)(?:\s+(?P<comp>\d+))?\s+(?P<name>.+)$")
+_SEVENZIP_SEPARATOR_RE = re.compile(r"^-{10}$")
 _LOOKS_LIKE_DRIVE_PATH = re.compile(r"^[a-zA-Z]:[\\/]")
 _BOMB_RATIO_MIN_UNPACKED_BYTES = 1024 * 1024 * 1024  # 1 GiB
+
+
+def _slt_link_reason(attrs: str, mode: str, sym_link: str, hard_link: str) -> str | None:
+    """Return a rejection reason if 7z -slt metadata describes a symlink, hardlink, or reparse point."""
+    if sym_link.strip():
+        return f"symlink member in archive ({sym_link.strip()[:120]})"
+    if hard_link.strip():
+        return f"hardlink member in archive ({hard_link.strip()[:120]})"
+    if mode.strip().lower().startswith("l"):
+        return f"symlink member in archive (mode {mode.strip()[:40]})"
+    for token in attrs.split():
+        if token.startswith("l") or "L" in token:
+            return f"symlink/reparse member in archive (attr {attrs.strip()[:40]})"
+    return None
 
 
 def _cleanup_stage_dir(stage_dir: Path) -> None:
@@ -1100,7 +1109,7 @@ class ArchiveProcessor:
                 SubprocessSafety.clear_last_meta()
                 success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
                     sevenzip_cmd
-                    + ["x", f"-o{stage_dir}", "-aoa", "-p-", "-y", "-bsp1", "--", str(archive_file.resolve())],
+                    + ["x", f"-o{stage_dir}", "-aoa", "-p-", "-y", "-snl-", "-bsp1", "--", str(archive_file.resolve())],
                     timeout=extraction_timeout,
                     cwd=folder,
                     operation=f"Archive extraction: {archive_file.name}",
@@ -1483,17 +1492,16 @@ class ArchiveProcessor:
             True if archive is safe to extract, False if malicious paths detected
         """
         try:
-            # SECURITY: Stream the full 7z listing line-by-line so we cannot miss
-            # entries hidden in the middle of a multi-megabyte listing. The previous
-            # implementation relied on a 64 KiB head/tail sample, which an attacker
-            # could exploit by inflating the listing to hide an unsafe entry in the
-            # truncated middle (see _read_bounded_text in utils/safety.py).
+            # SECURITY: Stream the full `7z l -slt` technical listing so link
+            # metadata (`Symbolic Link`, `Hard Link`, POSIX `Mode`, and `Attributes`)
+            # is always inspected before extraction and no entry hidden in the middle
+            # of a multi-megabyte listing can be missed.
             target_folder_resolved = target_folder.resolve()
             unsafe: dict[str, str] = {}
             unsafe_password: dict[str, str] = {}
             dangerous = set(dangerous_extensions(self.config))
-            name_col: list[int] = []
-            sep_count = [0]
+            saw_separator = [False]
+            current_record: dict[str, str] = {}
             unpacked_state: dict[str, int] = {"bytes": 0, "entries": 0}
             max_entries = _int_config(self.config, "max_archive_entries", 50000)
             max_ratio = _int_config(self.config, "max_decompression_ratio", 100)
@@ -1502,38 +1510,27 @@ class ArchiveProcessor:
                 with suppress(OSError):
                     archive_size_bytes = archive_file.stat().st_size
 
-            def check_line(line: str) -> bool:
-                stripped = line.strip()
-                if not stripped:
+            def flush_record() -> bool:
+                if not current_record:
                     return True
-                # Match actual archive entry rows FIRST so filenames containing "Date", "Path",
-                # or "---" can never bypass containment or dangerous-extension validation.
-                entry_match = _SEVENZIP_ENTRY_RE.match(line)
-                if entry_match is None or sep_count[0] >= 2:
-                    if _SEVENZIP_HEADER_RE.match(line) or ("Date" in line and "Name" in line and "Attr" in line):
-                        name_col[:] = [line.index("Name")]
-                        sep_count[0] = 0
-                        return True
-                    if _SEVENZIP_SEPARATOR_RE.match(line):
-                        if name_col:
-                            sep_count[0] += 1
-                        return True
-                    # Only inspect non-entry diagnostic lines for password errors so a member
-                    # filename containing "wrong password" cannot trigger a false positive.
-                    low = stripped.lower()
-                    if "wrong password" in low or "encrypted archive" in low:
-                        unsafe_password["seen"] = "1"
-                    return True
+                rec = dict(current_record)
+                current_record.clear()
 
-                attr = entry_match.group("attr")
-                if "l" in attr.lower():
-                    unsafe["reason"] = f"symlink/reparse member in archive ({stripped[:120]})"
+                file_path = rec.get("Path")
+                if file_path is None or not file_path:
+                    unsafe["reason"] = "malformed 7z technical listing: archive entry missing Path"
                     return False
 
-                rest = entry_match.group("rest")
-                rest_parts = rest.split()
-                if not rest_parts:
-                    return True
+                link_reason = _slt_link_reason(
+                    rec.get("Attributes", ""),
+                    rec.get("Mode", ""),
+                    rec.get("Symbolic Link", ""),
+                    rec.get("Hard Link", ""),
+                )
+                if link_reason:
+                    unsafe["reason"] = link_reason
+                    return False
+
                 unpacked_state["entries"] += 1
                 if max_entries > 0 and unpacked_state["entries"] > max_entries:
                     unsafe["reason"] = (
@@ -1541,8 +1538,13 @@ class ArchiveProcessor:
                     )
                     unsafe["bomb"] = "1"
                     return False
-                if rest_parts[0].isdigit():
-                    unpacked_state["bytes"] += int(rest_parts[0])
+
+                size_text = rec.get("Size", "").strip()
+                if size_text:
+                    if not size_text.isdigit():
+                        unsafe["reason"] = f"malformed 7z entry size ({size_text[:40]})"
+                        return False
+                    unpacked_state["bytes"] += int(size_text)
                     if (
                         max_ratio > 0
                         and archive_size_bytes > 0
@@ -1555,27 +1557,6 @@ class ArchiveProcessor:
                         )
                         unsafe["bomb"] = "1"
                         return False
-
-                # Use fixed Name column only when Size/Compressed did not overflow into it;
-                # otherwise parse Size/Compressed/Name from `rest` so >12-digit sizes cannot
-                # smuggle leading digits into `file_path` to bypass traversal checks.
-                column_clean = bool(
-                    name_col and len(line) > name_col[0] and (name_col[0] == 0 or line[name_col[0] - 1].isspace())
-                )
-                if column_clean:
-                    file_path = line[name_col[0] :].rstrip("\r\n")
-                else:
-                    rest_match = _SEVENZIP_REST_RE.match(rest.lstrip())
-                    if rest_match:
-                        file_path = rest_match.group("name").rstrip("\r\n")
-                    else:
-                        parts = line.split()
-                        if len(parts) < 5:
-                            return True
-                        file_path = " ".join(parts[5:] if len(parts) >= 6 else parts[4:])
-
-                if not file_path:
-                    return True
 
                 reason = containment_violation(file_path, target_folder_resolved)
                 if reason:
@@ -1591,10 +1572,54 @@ class ArchiveProcessor:
                     return False
                 return True
 
+            def check_line(line: str) -> bool:
+                raw = line.rstrip("\r\n")
+                stripped = raw.strip()
+                low = stripped.lower()
+                if not saw_separator[0]:
+                    if "wrong password" in low or "encrypted archive" in low:
+                        unsafe_password["seen"] = "1"
+                    if _SEVENZIP_SEPARATOR_RE.match(raw):
+                        saw_separator[0] = True
+                        current_record.clear()
+                    return True
+
+                if not stripped or _SEVENZIP_SEPARATOR_RE.match(raw):
+                    return flush_record()
+
+                if "wrong password" in low or "encrypted archive" in low:
+                    unsafe_password["seen"] = "1"
+
+                if " = " in raw:
+                    key, val = raw.split(" = ", 1)
+                elif raw.endswith(" ="):
+                    key, val = raw[:-2], ""
+                else:
+                    if not current_record and low.startswith(
+                        ("warnings:", "errors:", "sub items errors:", "archives with errors:")
+                    ):
+                        return True
+                    unsafe["reason"] = f"malformed 7z technical listing line ({stripped[:120]})"
+                    return False
+
+                key = key.strip()
+                if not key:
+                    unsafe["reason"] = f"malformed 7z technical listing key ({stripped[:120]})"
+                    return False
+                if key in current_record:
+                    if key == "Path":
+                        if not flush_record():
+                            return False
+                    else:
+                        unsafe["reason"] = f"malformed 7z technical listing: duplicate field {key}"
+                        return False
+                current_record[key] = val
+                return True
+
             list_start = time.time()
             SubprocessSafety.clear_last_meta()
             success, stderr_sample, code = SubprocessSafety.run_with_line_handler(
-                sevenzip_cmd + ["l", "-p-", "--", str(archive_file.resolve())],
+                sevenzip_cmd + ["l", "-slt", "-p-", "--", str(archive_file.resolve())],
                 timeout=30,  # Listing should be fast
                 line_handler=check_line,
                 operation=f"Archive path validation: {archive_file.name}",
@@ -1603,6 +1628,11 @@ class ArchiveProcessor:
             )
             list_elapsed = time.time() - list_start
             meta = SubprocessSafety.get_last_meta()
+
+            if not unsafe:
+                flush_record()
+            if success and code == 0 and not unsafe and not unsafe_password and not saw_separator[0]:
+                unsafe["reason"] = "malformed 7z technical listing: missing member separator"
 
             if unsafe:
                 logging.error(f"SECURITY: Archive contains {unsafe['reason']}")

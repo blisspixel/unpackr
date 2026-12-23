@@ -534,6 +534,13 @@ class TestArchivePathValidation:
 
         return fake
 
+    @staticmethod
+    def _slt_listing(*entries: tuple[str, int, str]) -> str:
+        lines = ["7-Zip test", "", "Path = archive.rar", "Type = rar", "----------"]
+        for path, size, attr in entries:
+            lines.extend(["", f"Path = {path}", f"Size = {size}", f"Attributes = {attr}"])
+        return "\n".join(lines) + "\n"
+
     def test_validate_archive_paths_returns_false_when_listing_fails(self, processor, temp_dir):
         archive = temp_dir / "archive.rar"
         archive.write_text("test")
@@ -546,9 +553,9 @@ class TestArchivePathValidation:
         archive = temp_dir / "archive.rar"
         archive.write_text("test")
         for stdout in (
-            "2024-01-01 00:00:00 ....A 1 1 C:\\evil.txt\n",
-            "2024-01-01 00:00:00 ....A 1 1 /etc/passwd\n",
-            "2024-01-01 00:00:00 ....A 1 1 //server/share/evil.txt\n",
+            self._slt_listing(("C:\\evil.txt", 1, "....A")),
+            self._slt_listing(("/etc/passwd", 1, "....A")),
+            self._slt_listing(("//server/share/evil.txt", 1, "....A")),
         ):
             with patch(
                 "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
@@ -560,9 +567,9 @@ class TestArchivePathValidation:
         archive = temp_dir / "archive.rar"
         archive.write_text("test")
         for stdout in (
-            "2024-01-01 00:00:00 ....A 1 1 ..\\evil.txt\n",
-            "2024-01-01 00:00:00 ....A 1 1 ../evil.txt\n",
-            "2024-01-01 00:00:00 ....A 1 1 nested/../../evil.txt\n",
+            self._slt_listing(("..\\evil.txt", 1, "....A")),
+            self._slt_listing(("../evil.txt", 1, "....A")),
+            self._slt_listing(("nested/../../evil.txt", 1, "....A")),
         ):
             with patch(
                 "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
@@ -574,8 +581,8 @@ class TestArchivePathValidation:
         archive = temp_dir / "archive.rar"
         archive.write_text("test")
         for stdout in (
-            "2024-01-01 00:00:00 ....A 1 1 subdir\\video.mkv\n",
-            "2024-01-01 00:00:00 ....A 1 1 subdir/video.mkv\n",
+            self._slt_listing(("subdir\\video.mkv", 1, "....A")),
+            self._slt_listing(("subdir/video.mkv", 1, "....A")),
         ):
             with patch(
                 "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
@@ -586,7 +593,7 @@ class TestArchivePathValidation:
     def test_validate_archive_paths_returns_false_on_validation_exception(self, processor, temp_dir):
         archive = temp_dir / "archive.rar"
         archive.write_text("test")
-        stdout = "2024-01-01 00:00:00 ....A 1 1 safe.txt\n"
+        stdout = self._slt_listing(("safe.txt", 1, "....A"))
 
         with (
             patch(
@@ -609,13 +616,9 @@ class TestArchivePathValidation:
         archive = temp_dir / "archive.rar"
         archive.write_text("test")
 
-        safe_line = "2024-01-01 00:00:00 ....A 1 1 safe_file_{i}.txt"
-        unsafe_line = "2024-01-01 00:00:00 ....A 1 1 ../outside_pwned.txt"
-        # Build a listing larger than the bounded-capture cap, with the unsafe
-        # entry buried in the middle.
-        head_lines = [safe_line.format(i=i) for i in range(4000)]
-        tail_lines = [safe_line.format(i=i) for i in range(4000, 8000)]
-        full_listing = "\n".join(head_lines + [unsafe_line] + tail_lines) + "\n"
+        head = [(f"safe_file_{i}.txt", 1, "....A") for i in range(4000)]
+        tail = [(f"safe_file_{i}.txt", 1, "....A") for i in range(4000, 8000)]
+        full_listing = self._slt_listing(*head, ("../outside_pwned.txt", 1, "....A"), *tail)
 
         with patch(
             "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
@@ -628,8 +631,8 @@ class TestArchivePathValidation:
         archive = temp_dir / "archive.rar"
         archive.write_text("test")
 
-        safe_line = "2024-01-01 00:00:00 ....A 1 1 sub/file_{i}.txt"
-        full_listing = "\n".join(safe_line.format(i=i) for i in range(20000)) + "\n"
+        entries = [(f"sub/file_{i}.txt", 1, "....A") for i in range(20000)]
+        full_listing = self._slt_listing(*entries)
 
         with patch(
             "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
@@ -768,15 +771,7 @@ class TestArchiveSecurityRegressions:
         processor = ArchiveProcessor(Config())
         archive = tmp_path / "comment_bypass.rar"
         archive.write_bytes(b"rar")
-        listing = (
-            "Comment =\n"
-            "-----\n"
-            "-----\n"
-            "   Date      Time    Attr         Size   Compressed  Name\n"
-            "------------------- ----- ------------ ------------  ------------------------\n"
-            "2026-01-01 00:00:00 ....A          100           50  ../outside.exe\n"
-            "------------------- ----- ------------ ------------  ------------------------\n"
-        )
+        listing = "Comment =\n-----\n-----\n----------\n\nPath = ../outside.exe\nSize = 100\nAttributes = ....A\n"
 
         def fake(*_args, **kwargs):
             for line in listing.splitlines():
@@ -791,12 +786,7 @@ class TestArchiveSecurityRegressions:
         processor = ArchiveProcessor(Config())
         archive = tmp_path / "sym.zip"
         archive.write_bytes(b"zip")
-        listing = (
-            "   Date      Time    Attr         Size   Compressed  Name\n"
-            "------------------- ----- ------------ ------------  ------------------------\n"
-            "2026-01-01 00:00:00 l....          100           50  payload\n"
-            "------------------- ----- ------------ ------------  ------------------------\n"
-        )
+        listing = "----------\n\nPath = payload\nSize = 100\nAttributes =  lrwxrwxrwx\n"
 
         def fake(*_args, **kwargs):
             for line in listing.splitlines():
@@ -813,7 +803,7 @@ class TestArchiveSecurityRegressions:
         processor = ArchiveProcessor(cfg)
         archive = tmp_path / "many.zip"
         archive.write_bytes(b"z" * 1024)
-        listing = "\n".join(f"2026-01-01 00:00:00 ....A 10 1 f{i}.txt" for i in range(4))
+        listing = "----------\n" + "\n".join(f"\nPath = f{i}.txt\nSize = 10\nAttributes = ....A" for i in range(4))
 
         def fake(*_args, **kwargs):
             for line in listing.splitlines():
@@ -830,7 +820,7 @@ class TestArchiveSecurityRegressions:
         proc2 = ArchiveProcessor(cfg2)
         small_arc = tmp_path / "bomb.rar"
         small_arc.write_bytes(b"x" * 1024)
-        big_listing = f"2026-01-01 00:00:00 ....A {2 * 1024**3} 512 huge.mkv\n"
+        big_listing = f"----------\n\nPath = huge.mkv\nSize = {2 * 1024**3}\nAttributes = ....A\n"
 
         def fake_big(*_args, **kwargs):
             for line in big_listing.splitlines():

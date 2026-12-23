@@ -74,10 +74,11 @@ class UnpackrDoctor:
     """Diagnostic tool for Unpackr setup."""
 
     MIN_TOOL_VERSIONS: ClassVar[dict[str, Version]] = {
-        "7z": (22, 0),
+        "7z": (25, 1),
         "par2": (0, 8, 1),
         "ffmpeg": (4, 4),
     }
+    LEGACY_SEVENZIP_MIN_VERSION: ClassVar[Version] = (22, 0)
 
     def __init__(
         self,
@@ -132,7 +133,7 @@ class UnpackrDoctor:
         if "7-zip not found" in issue_text:
             actions.append(tool_missing_hint("7z", include_recipe=False))
         if "7-zip version too old" in issue_text:
-            actions.append("Upgrade 7-Zip/p7zip to a supported version (22.0+).")
+            actions.append("Upgrade 7-Zip/7zz to 25.01+ (fixes symlink extraction CVEs).")
         if "par2cmdline not found" in issue_text or "par2cmdline not found" in warning_text:
             actions.append(tool_missing_hint("par2", include_recipe=False))
         if "par2cmdline version too old" in warning_text:
@@ -335,7 +336,15 @@ class UnpackrDoctor:
         combined = f"{result.stdout}\n{result.stderr}"
         return self._extract_version_tuple(combined)
 
-    def _check_tool_min_version(self, tool_name: str, display_name: str, tool_path: str, critical: bool) -> None:
+    def _check_tool_min_version(
+        self,
+        tool_name: str,
+        display_name: str,
+        tool_path: str,
+        critical: bool,
+        *,
+        allow_legacy_7z: bool = False,
+    ) -> None:
         """Enforce minimum supported version policy for a detected tool."""
         minimum = self.MIN_TOOL_VERSIONS.get(tool_name)
         if minimum is None:
@@ -354,6 +363,12 @@ class UnpackrDoctor:
 
         found_text = self._format_version(found)
         min_text = self._format_version(minimum)
+        if tool_name == "7z" and allow_legacy_7z and self._is_version_at_least(found, self.LEGACY_SEVENZIP_MIN_VERSION):
+            self.warnings.append(
+                f"{display_name} {found_text} allowed via allow_legacy_7z (upgrade to {min_text}+ recommended)"
+            )
+            print(f"    {_mark('warn', f'Version {found_text} allowed via allow_legacy_7z ({min_text}+ recommended)')}")
+            return
         if critical:
             self.passed = [entry for entry in self.passed if entry != display_name]
             self.issues.append(f"{display_name} version too old: {found_text} (need {min_text}+)")
@@ -369,6 +384,7 @@ class UnpackrDoctor:
         # Load config to get tool paths
         config_path = self._config_file()
         tool_paths: dict[str, object] = {}
+        allow_legacy_7z = False
         try:
             with open(config_path, encoding="utf-8") as f:
                 config = json.load(f)
@@ -376,6 +392,7 @@ class UnpackrDoctor:
                 configured = cast(dict[str, object], config).get("tool_paths", {})
                 if isinstance(configured, dict):
                     tool_paths = cast(dict[str, object], configured)
+                allow_legacy_7z = bool(cast(dict[str, object], config).get("allow_legacy_7z", False))
         except OSError, json.JSONDecodeError, AttributeError, TypeError:
             pass
 
@@ -387,7 +404,7 @@ class UnpackrDoctor:
         if found and path:
             print(_mark("ok", f"Found at: {path}"))
             self.passed.append("7-Zip")
-            self._check_tool_min_version("7z", "7-Zip", path, critical=True)
+            self._check_tool_min_version("7z", "7-Zip", path, critical=True, allow_legacy_7z=allow_legacy_7z)
         else:
             print(_mark("fail", "Not found (CRITICAL)"))
             self.issues.append("7-Zip not found - required for archive extraction")

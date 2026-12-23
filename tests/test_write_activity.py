@@ -195,13 +195,17 @@ def _install_zip_backed_7z_mocks(monkeypatch: pytest.MonkeyPatch, processor: Arc
         del timeout, operation
         archive_path = Path(cmd[-1])
         with zipfile.ZipFile(archive_path, "r") as zf:
-            line_handler("   Date      Time    Attr         Size   Compressed  Name")
-            line_handler("------------------- ----- ------------ ------------  ------------------------")
+            line_handler("----------")
             for info in zf.infolist():
-                line = f"2026-01-01 00:00:00 ....A {info.file_size:>12d} {info.compress_size:>12d}  {info.filename}"
-                if not line_handler(line):
-                    return True, "", 0
-            line_handler("------------------- ----- ------------ ------------  ------------------------")
+                for line in (
+                    "",
+                    f"Path = {info.filename}",
+                    f"Size = {info.file_size}",
+                    f"Packed Size = {info.compress_size}",
+                    "Attributes = ....A",
+                ):
+                    if not line_handler(line):
+                        return True, "", 0
         return True, "", 0
 
     def fake_run_with_timeout(cmd: list[str], **_kwargs):

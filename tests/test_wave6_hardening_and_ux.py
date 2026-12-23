@@ -65,46 +65,65 @@ class TestSecurityHardening:
         proc = ArchiveProcessor(Config())
         arc = tmp_path / "test.rar"
         arc.write_bytes(b"rar")
-        for malicious_name, attr in (
-            ("Path/../../escape.mkv", "....A"),
-            ("Date/../../escape.mkv", "....A"),
-            ("----/../../escape.mkv", "....A"),
-            ("movie.mkv:payload.exe", "....A"),
-            ("payload.exe.", "....A"),
-            ("payload.exe   ", "....A"),
-            (".unpackr-state.json", "....A"),
-            ("link_out", "L...."),
+        for extra in (
+            {"Path": "Path/../../escape.mkv", "Attributes": "....A"},
+            {"Path": "Date/../../escape.mkv", "Attributes": "....A"},
+            {"Path": "----/../../escape.mkv", "Attributes": "....A"},
+            {"Path": "movie.mkv:payload.exe", "Attributes": "....A"},
+            {"Path": "payload.exe.", "Attributes": "....A"},
+            {"Path": "payload.exe   ", "Attributes": "....A"},
+            {"Path": ".unpackr-state.json", "Attributes": "....A"},
+            {"Path": "link_out", "Attributes": "L...."},
+            {"Path": "link_al", "Attributes": "AL"},
+            {"Path": "link_posix", "Attributes": " lrwxrwxrwx"},
+            {"Path": "link_mode", "Attributes": "A", "Mode": "lrw-r--r--", "Symbolic Link": "../../outside"},
+            {"Path": "link_hard", "Attributes": "A", "Hard Link": "other.mkv"},
         ):
-            listing = (
-                "   Date      Time    Attr         Size   Compressed  Name\n"
-                "------------------- ----- ------------ ------------  ------------------------\n"
-                f"2026-01-01 00:00:00 {attr}          100           50  {malicious_name}\n"
-                "------------------- ----- ------------ ------------  ------------------------\n"
-            )
+            fields = {"Size": "100", **extra}
+            listing = "----------\n\n" + "\n".join(f"{k} = {v}" for k, v in fields.items()) + "\n"
 
-            def fake_line_handler(cmd, timeout, line_handler, **kw):
-                for line in listing.splitlines():
+            def fake_line_handler(cmd, timeout, line_handler, _listing=listing, **kw):
+                assert "-slt" in cmd
+                for line in _listing.splitlines():
                     if not line_handler(line):
                         return (False, "", "blocked", -2)
-                return (True, listing, "", 0)
+                return (True, _listing, "", 0)
 
             monkeypatch.setattr(
                 "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
                 fake_line_handler,
             )
             ok = proc._validate_archive_paths(arc, tmp_path, ["7z"])
-            assert ok is False, f"Expected archive entry {malicious_name!r} ({attr}) to be blocked"
+            assert ok is False, f"Expected archive entry {extra!r} to be blocked"
 
-    def test_archive_listing_parses_blank_timestamp_entries(self, tmp_path, monkeypatch):
+    def test_archive_listing_fails_closed_on_malformed_slt_output(self, tmp_path, monkeypatch):
         proc = ArchiveProcessor(Config())
         arc = tmp_path / "test.rar"
         arc.write_bytes(b"rar")
-        listing = (
-            "   Date      Time    Attr         Size   Compressed  Name\n"
-            "------------------- ----- ------------ ------------  ------------------------\n"
-            "                    ....A          100           50  ../../escape.mkv\n"
-            "------------------- ----- ------------ ------------  ------------------------\n"
-        )
+        for bad_listing in (
+            "no separator here\nPath = safe.mkv\n",
+            "----------\n\nSize = 10\n",
+            "----------\n\nunparseable line\n",
+            "----------\n\nPath = a.mkv\nSize = 10\nSize = 20\n",
+        ):
+
+            def fake_line_handler(cmd, timeout, line_handler, _listing=bad_listing, **kw):
+                for line in _listing.splitlines():
+                    if not line_handler(line):
+                        return (False, "", "blocked", -2)
+                return (True, _listing, "", 0)
+
+            monkeypatch.setattr(
+                "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
+                fake_line_handler,
+            )
+            assert proc._validate_archive_paths(arc, tmp_path, ["7z"]) is False
+
+    def test_archive_listing_parses_slt_entries_without_optional_fields(self, tmp_path, monkeypatch):
+        proc = ArchiveProcessor(Config())
+        arc = tmp_path / "test.rar"
+        arc.write_bytes(b"rar")
+        listing = "----------\n\nPath = ../../escape.mkv\nSize = 100\n"
 
         def fake_line_handler(cmd, timeout, line_handler, **kw):
             for line in listing.splitlines():
@@ -118,6 +137,70 @@ class TestSecurityHardening:
         )
         ok = proc._validate_archive_paths(arc, tmp_path, ["7z"])
         assert ok is False
+
+    def test_real_archives_with_symlinks_or_hardlinks_are_rejected_pre_extraction(self, tmp_path):
+        import stat as stat_mod
+        import tarfile
+
+        from unpackr.utils.platform_support import resolve_first_available_tool
+
+        sevenzip = resolve_first_available_tool("7z")
+        if not sevenzip:
+            pytest.skip("7z not installed")
+
+        proc = ArchiveProcessor(Config())
+
+        # 1. USTAR and PAX TAR archives with relative, absolute, escaping symlinks + hardlink
+        for fmt_name, fmt in (("ustar", tarfile.USTAR_FORMAT), ("pax", tarfile.PAX_FORMAT)):
+            for link_kind, link_target in (("rel", "target.txt"), ("abs", "/etc/passwd"), ("esc", "../../outside")):
+                tar_path = tmp_path / f"{fmt_name}_{link_kind}.tar"
+                with tarfile.open(tar_path, "w", format=fmt) as tf:
+                    reg = tarfile.TarInfo("target.txt")
+                    reg.size = 5
+                    tf.addfile(reg, io.BytesIO(b"hello"))
+                    sym = tarfile.TarInfo("sub/sym")
+                    sym.type = tarfile.SYMTYPE
+                    sym.linkname = link_target
+                    tf.addfile(sym)
+                assert proc._validate_archive_paths(tar_path, tmp_path, [sevenzip]) is False
+
+            hard_tar = tmp_path / f"{fmt_name}_hard.tar"
+            with tarfile.open(hard_tar, "w", format=fmt) as tf:
+                reg = tarfile.TarInfo("target.txt")
+                reg.size = 5
+                tf.addfile(reg, io.BytesIO(b"hello"))
+                hrd = tarfile.TarInfo("sub/hard")
+                hrd.type = tarfile.LNKTYPE
+                hrd.linkname = "target.txt"
+                tf.addfile(hrd)
+            assert proc._validate_archive_paths(hard_tar, tmp_path, [sevenzip]) is False
+
+        # 2. ZIP archive with Unix S_IFLNK external attribute
+        zip_path = tmp_path / "sym.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("target.txt", b"hello")
+            zi = zipfile.ZipInfo("evil_link")
+            zi.create_system = 3
+            zi.external_attr = (stat_mod.S_IFLNK | 0o777) << 16
+            zf.writestr(zi, "../../outside")
+        assert proc._validate_archive_paths(zip_path, tmp_path, [sevenzip]) is False
+
+        # 3. Real 7z archive storing a symlink (skip only if OS denies creating test symlink)
+        sym_src = tmp_path / "src_7z"
+        sym_src.mkdir()
+        (sym_src / "target.txt").write_bytes(b"hello")
+        try:
+            (sym_src / "sym.txt").symlink_to("target.txt")
+        except OSError:
+            return
+        arc_7z = tmp_path / "sym.7z"
+        subprocess.run(
+            [sevenzip, "a", "-snl", "-y", str(arc_7z), "target.txt", "sym.txt"],
+            cwd=sym_src,
+            check=True,
+            capture_output=True,
+        )
+        assert proc._validate_archive_paths(arc_7z, tmp_path, [sevenzip]) is False
 
     def test_rar_part_gap_detection_is_bounded_against_oom(self):
         """Extreme RAR part numbers like part999999999 must not allocate giant ranges."""
@@ -472,12 +555,7 @@ class TestRound2HardeningAndFixes:
                 "------------------- ----- ------------ ------------  ------------------------\n"
             ),
             # macOS .app directory bundle
-            (
-                "   Date      Time    Attr         Size   Compressed  Name\n"
-                "------------------- ----- ------------ ------------  ------------------------\n"
-                "2026-01-01 00:00:00 ....A          100           50  Movie.app/Contents/MacOS/payload\n"
-                "------------------- ----- ------------ ------------  ------------------------\n"
-            ),
+            ("----------\n\nPath = Movie.app/Contents/MacOS/payload\nSize = 100\nAttributes = ....A\n"),
         ):
 
             def fake_handler(cmd, timeout, line_handler, _listing=listing, **kw):

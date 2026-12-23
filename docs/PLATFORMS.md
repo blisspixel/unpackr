@@ -11,7 +11,7 @@ Cross-platform policy helpers:
 
 Minimum supported versions:
 
-- `7z` / `7zz`: `22.0+` (required; legacy `p7zip` 16.02 is too old)
+- `7z` / `7zz`: `25.01+` (required; resolves CVE-2025-55188 and CVE-2025-11001/11002 symlink handling bugs. Legacy `p7zip` 16.02 is unsupported; builds `22.0`–`25.00` require `"allow_legacy_7z": true` in config)
 - `par2`: `0.8.1+` (recommended)
 - `ffmpeg`: `4.4+` (recommended)
 
@@ -26,7 +26,7 @@ Supported archive formats: RAR (single, `.partNN.rar`, `.rar` + `.rNN`), 7z (sin
 
 ```bash
 sudo apt update
-sudo apt install 7zip par2 ffmpeg   # Debian 12+, Ubuntu 24.04+ (older releases: use the static 7zz)
+sudo apt install 7zip par2 ffmpeg   # Debian 12+ (rebased 26.x) / Ubuntu 26.04+; on Ubuntu 24.04 apt ships 23.01, so install static 7zz 25.01+ from 7-zip.org
 ```
 
 ### Fedora / RHEL
