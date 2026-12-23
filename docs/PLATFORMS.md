@@ -68,8 +68,8 @@ A missing destination folder is created automatically on a live run when its par
 Then install Unpackr:
 
 ```bash
-uv tool install git+https://github.com/blisspixel/unpackr@v1.11.0
-# pipx install git+https://github.com/blisspixel/unpackr@v1.11.0
+uv tool install git+https://github.com/blisspixel/unpackr@v1.11.1
+# pipx install git+https://github.com/blisspixel/unpackr@v1.11.1
 unpackr-doctor
 ```
 

@@ -1,7 +1,7 @@
 # Unpackr
 
 [![CI](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml/badge.svg)](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml)
-[![Release](https://img.shields.io/badge/release-v1.11.0-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.11.0)
+[![Release](https://img.shields.io/badge/release-v1.11.1-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.11.1)
 [![Python](https://img.shields.io/badge/python-3.14%E2%80%933.15-3776ab)](docs/BUILD.md)
 [![OS](https://img.shields.io/badge/os-Windows%20%7C%20Linux%20%7C%20macOS-4c566a)](docs/PLATFORMS.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey)](LICENSE)
@@ -50,8 +50,8 @@ Point it at a downloads folder — not hand-curated folders — and run it by ha
 
 ```bash
 # 1. Install into an isolated environment (uv auto-fetches Python 3.14+ on any OS)
-uv tool install git+https://github.com/blisspixel/unpackr@v1.11.0
-# or: pipx install git+https://github.com/blisspixel/unpackr@v1.11.0
+uv tool install git+https://github.com/blisspixel/unpackr@v1.11.1
+# or: pipx install git+https://github.com/blisspixel/unpackr@v1.11.1
 
 # 2. Verify environment and tools before live runs
 unpackr-doctor

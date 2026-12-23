@@ -4,6 +4,13 @@ Release dates are included where recorded.
 
 ## Unreleased
 
+## v1.11.1 (2026-12-23)
+
+Archive extraction symlink hardening and immutable-safe release packaging.
+
+- **Pre-extraction symlink & listing validation (`archive_processor.py`, `doctor.py`, `system_check.py`):** validated archives via `7z l -slt` before extraction, disabled symlink extraction (`-snld`), raised the recommended `7z`/`7zz` floor to `25.01+` to cover symlink CVEs, and documented legacy `allow_legacy_7z` handling.
+- **Release packaging (`.github/workflows/release.yml`):** switched tagged GitHub release creation to draft-before-publish so immutable release uploads are atomic.
+
 ## v1.11.0 (2026-12-23)
 
 Security hardening, safety & integrity fixes, performance optimization, operator UX improvements, PEP 639 packaging, and cross-platform CI parity.

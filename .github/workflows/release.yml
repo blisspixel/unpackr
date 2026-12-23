@@ -129,8 +129,8 @@ jobs:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
           ASSETS=(dist/unpackr-*.whl dist/unpackr-*.tar.gz dist/SHA256SUMS.txt dist/*.sha256)
-          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GH_REPO"
-          else
-            gh release create "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GH_REPO" --title "Unpackr ${RELEASE_TAG#v}" --generate-notes
+          if ! gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GH_REPO" --draft --title "Unpackr ${RELEASE_TAG#v}" --generate-notes
           fi
+          gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GH_REPO" --clobber
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false
