@@ -29,3 +29,25 @@ def test_evaluate_tool_version_paths(monkeypatch):
     ok, msg = checker._evaluate_tool_version("ffmpeg")
     assert ok is True
     assert msg == "version unknown"
+
+
+def test_check_tool_rejects_crash_exit_codes_and_uses_par2_upper_v(monkeypatch):
+    from subprocess import CompletedProcess
+
+    checker = SystemCheck()
+    monkeypatch.setattr("unpackr.utils.system_check.safe_which", lambda name: f"/usr/bin/{name}")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        if cmd[0].endswith("par2"):
+            return CompletedProcess(cmd, 0, stdout="par2cmdline version 0.8.1\n", stderr="")
+        return CompletedProcess(cmd, -11, stdout="", stderr="segfault")
+
+    monkeypatch.setattr("unpackr.utils.system_check.subprocess.run", fake_run)
+
+    assert checker.check_tool("ffmpeg") is False
+    ver = checker._get_tool_version("par2")
+    assert ver == (0, 8, 1)
+    assert calls[-1][-1] == "-V"

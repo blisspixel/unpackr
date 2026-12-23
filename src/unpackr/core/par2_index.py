@@ -410,6 +410,15 @@ def inspect_par2_folder(
                 if on_disk not in seen_cands:
                     seen_cands.add(on_disk)
                     candidates.append(on_disk)
+                try:
+                    actual_size = on_disk.stat().st_size
+                except OSError:
+                    actual_size = -1
+                if fentry.is_recovery and actual_size >= 0 and actual_size != fentry.length:
+                    missing_names.append(fentry.name)
+                    if s.slice_size > 0:
+                        delta = abs(fentry.length - actual_size)
+                        needed_blocks += max(1, (delta + s.slice_size - 1) // s.slice_size)
                 continue
 
             # Look for an obfuscated/renamed file matching (length, md5_16k).
@@ -429,6 +438,8 @@ def inspect_par2_folder(
                     seen_cands.add(matched_obf)
                     candidates.append(matched_obf)
             else:
+                if not fentry.is_recovery:
+                    continue
                 missing_names.append(fentry.name)
                 if fentry.length > 0 and s.slice_size > 0:
                     needed_blocks += (fentry.length + s.slice_size - 1) // s.slice_size

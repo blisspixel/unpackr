@@ -616,6 +616,15 @@ class TestStatsTracking:
         assert handler_with_stats.stats is not None
         assert "sanitized" in handler_with_stats.stats
 
+    def test_sanitize_filename_multidot_reserved_and_naming_component(self):
+        from unpackr.core.naming import _safe_component
+
+        handler = FileHandler(Config())
+        assert handler.sanitize_filename("CON.part1.mkv") == "CON_.part1.mkv"
+        assert handler.sanitize_filename("Movie....Title---2026   .mkv") == "Movie.Title-2026.mkv"
+        assert _safe_component("Show .") == "Show"
+        assert _safe_component("CON.part1") == "CON_.part1"
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

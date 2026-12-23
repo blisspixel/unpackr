@@ -9,6 +9,7 @@ of the codebase can stay policy-focused instead of sprinkling win32 checks.
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
 import os
 import shutil
@@ -408,10 +409,19 @@ def _force_delete_windows(folder: Path) -> bool:
 
 
 def _force_delete_posix(folder: Path) -> bool:
-    def _onexc(func: Callable[..., object], path: str, _exc: BaseException) -> None:
+    from unpackr.utils.filesystem_policy import is_linklike
+
+    def _onexc(func: Callable[..., object], path: str, exc: BaseException) -> None:
         del func
         path_obj = Path(path)
         try:
+            if isinstance(exc, PermissionError):
+                with contextlib.suppress(OSError):
+                    if not is_linklike(path_obj.parent):
+                        os.chmod(path_obj.parent, 0o700)
+                with contextlib.suppress(OSError):
+                    if not path_obj.is_symlink():
+                        os.chmod(path_obj, 0o700 if path_obj.is_dir() else 0o600)
             if path_obj.is_symlink() or path_obj.is_file():
                 path_obj.unlink(missing_ok=True)
             elif path_obj.is_dir():

@@ -7,6 +7,7 @@ import errno
 import logging
 import os
 import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -15,7 +16,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, cast
 
-from unpackr.utils.filesystem_policy import fsync_dir
+from unpackr.utils.filesystem_policy import fsync_dir, is_linklike
 
 
 class ValidationError(Exception):
@@ -94,8 +95,8 @@ class InputValidator:
         try:
             resolved_path = path_obj.resolve()
 
-            # Check for symlink attacks
-            if resolved_path != path_obj.resolve(strict=False):
+            # Warn if the supplied path (or its final component) is a linklike entry.
+            if is_linklike(path_obj):
                 logging.warning(f"Symlink detected in path: {path_obj}")
 
             # If base_dir specified, ensure path is within it
@@ -108,6 +109,8 @@ class InputValidator:
         except ValidationError:
             raise
         except Exception as e:
+            if base_dir is not None:
+                raise ValidationError(f"Cannot verify path containment for {path_obj}: {e}") from e
             logging.warning(f"Path security check warning: {e}")
             return path_obj
 
@@ -285,10 +288,8 @@ class StateValidator:
             if not dir_path.is_dir():
                 return False
 
-            # Try to create a temporary file
-            test_file = dir_path / ".unpackr_write_test"
-            test_file.touch()
-            test_file.unlink()
+            with tempfile.NamedTemporaryFile(prefix=".unpackr-write-test-", dir=dir_path):
+                pass
 
             return True
         except PermissionError, OSError:

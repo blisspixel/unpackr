@@ -284,7 +284,7 @@ def test_visible_writer_holds_before_the_probe(tmp_path: Path):
     assert activity.state == "active"
     assert activity.reason == "writer"
     assert activity.writer_status == "active"
-    assert called["probe"] == 1
+    assert called["probe"] == 0
 
 
 def test_unreadable_file_is_inconclusive(tmp_path: Path):
@@ -320,11 +320,14 @@ def test_writer_check_finishes_quickly_for_a_closed_file(tmp_path: Path):
     assert seen is not True
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows reports an open handle as a sharing violation")
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows reports an open write handle as a sharing violation")
 def test_open_handle_is_a_visible_writer(tmp_path: Path):
     video = tmp_path / "movie.mkv"
     video.write_bytes(b"open")
-    with video.open("rb"):
+    if sys.platform != "darwin":
+        with video.open("rb"):
+            assert writer_visible(video) is False
+    with video.open("r+b"):
         assert writer_visible(video) is True
 
 

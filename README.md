@@ -1,7 +1,7 @@
 # Unpackr
 
 [![CI](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml/badge.svg)](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml)
-[![Release](https://img.shields.io/badge/release-v1.10.0-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.10.0)
+[![Release](https://img.shields.io/badge/release-v1.11.0-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.11.0)
 [![Python](https://img.shields.io/badge/python-3.14%E2%80%933.15-3776ab)](docs/BUILD.md)
 [![OS](https://img.shields.io/badge/os-Windows%20%7C%20Linux%20%7C%20macOS-4c566a)](docs/PLATFORMS.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20Commons%20Clause-lightgrey)](LICENSE)
@@ -50,8 +50,8 @@ Point it at a downloads folder — not hand-curated folders — and run it by ha
 
 ```bash
 # 1. Install into an isolated environment (uv auto-fetches Python 3.14+ on any OS)
-uv tool install git+https://github.com/blisspixel/unpackr@v1.10.0
-# or: pipx install git+https://github.com/blisspixel/unpackr@v1.10.0
+uv tool install git+https://github.com/blisspixel/unpackr@v1.11.0
+# or: pipx install git+https://github.com/blisspixel/unpackr@v1.11.0
 
 # 2. Verify environment and tools before live runs
 unpackr-doctor
@@ -63,7 +63,7 @@ unpackr --source "~/Downloads" --destination "~/Videos" --dry-run
 unpackr --source "~/Downloads" --destination "~/Videos"
 ```
 
-Common follow-ups: `--show-plan` (folder plan only), `--resume` (continue an interrupted run), `unpackr runs --source DIR` / `unpackr restore latest --source DIR` (quarantine undo), and `unpackr update --check` (on-demand release check; no background phone-home). For source checkouts, virtualenvs, and contributor setup, see [Build & Install](docs/BUILD.md).
+Common follow-ups: `--show-plan` (folder plan only), `--resume` (continue an interrupted run), `unpackr runs --source DIR` / `unpackr restore latest --source DIR` / `unpackr purge --source DIR --older-than 14` (quarantine undo and cleanup), and `unpackr update --check` (on-demand release check; no background phone-home). For source checkouts, virtualenvs, and contributor setup, see [Build & Install](docs/BUILD.md).
 
 ## Safety
 
@@ -80,8 +80,8 @@ Full safety contract, limits, and preservation rules: [Safety](docs/SAFETY.md) �
 
 | Command | Purpose | Machine Output / Docs |
 |---------|---------|-----------------------|
-| `unpackr` | Repair, unpack, validate, move, clean, `runs`, `restore`, `update` | `--json`, `--report FILE` · [Exit Codes](docs/EXIT_CODES.md) |
-| `unpackr-doctor` | 10-step runtime, external tool, config, filesystem, and disk check | `--json` (`0` ready / `1` blocked) · [Doctor JSON](docs/DOCTOR_JSON.md) |
+| `unpackr` | Repair, unpack, validate, move, clean, `runs`, `restore`, `purge`, `update` | `--json`, `--report FILE` · [Exit Codes](docs/EXIT_CODES.md) |
+| `unpackr-doctor` | Runtime, external tool, config, filesystem, and target (`--source`, `--destination`) checks | `--json` (`0` ready / `1` blocked) · [Doctor JSON](docs/DOCTOR_JSON.md) |
 | `vhealth` | Post-run corruption, resolution, sample, and hardlink-safe SHA-256 duplicate audit | `--incremental`, `--recheck`, `--json`, `--yes`/`--no` · [Platform Notes](docs/PLATFORMS.md#vhealth-notes) |
 
 ## Documentation

@@ -85,8 +85,22 @@ def _writer_status_from_result(result: WriterProbe | bool | None) -> WriterStatu
     return "unknown"
 
 
+def _win_long_path(path: Path) -> str:
+    raw = str(path)
+    if len(raw) < 240 or raw.startswith("\\\\?\\"):
+        return raw
+    abs_raw = str(path.absolute())
+    if abs_raw.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_raw[2:]
+    return "\\\\?\\" + abs_raw
+
+
 def _probe_windows(path: Path, *, monotonic: Callable[[], float] = time.monotonic) -> WriterProbe:
-    """Probe a single path on Windows via CreateFileW with dwShareMode=0.
+    """Probe a single path on Windows via CreateFileW with dwShareMode=FILE_SHARE_READ.
+
+    Using ``dwShareMode=0x1`` (FILE_SHARE_READ) avoids false holds when read-only
+    scanners/indexers (Defender, Explorer) read the file while still conflicting
+    with active writers or exclusive handles.
 
     ``WinDLL`` and ``get_last_error`` exist only in the Windows stubs. Looking
     them up by name keeps Linux/macOS type-checking from failing on this function.
@@ -116,8 +130,8 @@ def _probe_windows(path: Path, *, monotonic: Callable[[], float] = time.monotoni
         close = kernel.CloseHandle
         close.argtypes = [types.HANDLE]
         close.restype = types.BOOL
-        # GENERIC_READ (0x80000000), dwShareMode=0 (exclusive), OPEN_EXISTING (3), FILE_ATTRIBUTE_NORMAL (0x80)
-        handle = create(str(path), 0x80000000, 0, None, 3, 0x80, None)
+        # GENERIC_READ (0x80000000), dwShareMode=1 (FILE_SHARE_READ), OPEN_EXISTING (3), FILE_ATTRIBUTE_NORMAL (0x80)
+        handle = create(_win_long_path(path), 0x80000000, 0x1, None, 3, 0x80, None)
     except OSError:
         return WriterProbe("unknown", "os_error", max(0.0, monotonic() - started))
 
@@ -355,6 +369,9 @@ def _probe_psutil(
             active_candidates = [p for p in matched if p in remaining]
             if not active_candidates:
                 continue
+            mode = getattr(item, "mode", None)
+            if isinstance(mode, str) and mode and mode.lower() == "r":
+                continue
             elapsed = max(0.0, monotonic() - started)
             for target in active_candidates:
                 found[target] = WriterProbe(
@@ -464,13 +481,11 @@ def observe[T](
     """
     first = file_stamp(path)
     if first is None:
-        result = probe() if probe is not None else None
-        return Activity("inconclusive", "unreadable", None, "unknown"), result
+        return Activity("inconclusive", "unreadable", None, "unknown"), None
 
     writer_status = _check_single_writer(path, writers=writers, writer_probe=writer_probe, budget=budget)
     if writer_status == "active":
-        result = probe() if probe is not None else None
-        return Activity("active", "writer", file_stamp(path) or first, "active"), result
+        return Activity("active", "writer", file_stamp(path) or first, "active"), None
 
     age = clock() - (first.mtime_ns / 1_000_000_000)
     recently_modified = age <= recent

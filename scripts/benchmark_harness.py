@@ -11,8 +11,12 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,7 +29,7 @@ if str(SRC) not in sys.path:
 
 from unpackr.core.adaptive_policy import EnvironmentProfiler  # noqa: E402
 from unpackr.utils.filesystem_policy import probe_filesystem  # noqa: E402
-from unpackr.utils.platform_support import platform_label  # noqa: E402
+from unpackr.utils.platform_support import platform_label, safe_which  # noqa: E402
 
 SCHEMA_VERSION = 1
 
@@ -57,10 +61,14 @@ def run_benchmark(work_dir: Path | None = None) -> dict[str, Any]:
     base = work_dir or Path.cwd()
     cache = base / ".unpackr-benchmark-cache.json"
     profiler = EnvironmentProfiler(cache_file=cache)
-    # Force a fresh profile rather than reusing a potentially stale cache.
-    if cache.exists():
-        cache.unlink()
-    profile = profiler.get_profile(force_refresh=True)
+    try:
+        # Force a fresh profile rather than reusing a potentially stale cache.
+        if cache.exists():
+            cache.unlink()
+        profile = profiler.get_profile(force_refresh=True, work_dir=work_dir)
+    finally:
+        if cache.exists():
+            cache.unlink(missing_ok=True)
     fs_probe = probe_filesystem(work_dir)
 
     report: dict[str, Any] = {
@@ -85,6 +93,72 @@ def run_benchmark(work_dir: Path | None = None) -> dict[str, Any]:
         ],
     }
     return report
+
+
+def run_multi_archive_benchmark(work_dir: Path | None = None, *, archive_count: int = 8) -> dict[str, Any]:
+    """Measure sequential multi-archive extraction throughput on a synthetic fixture."""
+    started = time.perf_counter()
+    root = Path(tempfile.mkdtemp(prefix="unpackr-bench-multi-", dir=work_dir))
+    payload = b"unpackr-benchmark-block-" * 4096  # ~96 KiB per file
+    archives_dir = root / "src"
+    extract_root = root / "out"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+    extract_root.mkdir(parents=True, exist_ok=True)
+    sevenz = safe_which("7z") or safe_which("7zz") or safe_which("7za")
+    archives: list[Path] = []
+    total_uncompressed_bytes = 0
+    try:
+        for idx in range(archive_count):
+            arc = archives_dir / f"set_{idx:02d}.zip"
+            with zipfile.ZipFile(arc, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr(f"clip_{idx:02d}.bin", payload)
+                total_uncompressed_bytes += len(payload)
+            archives.append(arc)
+
+        extract_start = time.perf_counter()
+        backend = "7z" if sevenz else "zipfile"
+        for idx, arc in enumerate(archives):
+            out_dir = extract_root / f"item_{idx:02d}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if sevenz:
+                proc = subprocess.run(
+                    [sevenz, "x", f"-o{out_dir}", "-aoa", "-p-", "-y", "--", str(arc)],
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=60,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    backend = "zipfile"
+                    with zipfile.ZipFile(arc) as zf:
+                        zf.extractall(out_dir)
+            else:
+                with zipfile.ZipFile(arc) as zf:
+                    zf.extractall(out_dir)
+        extract_elapsed = max(1e-6, time.perf_counter() - extract_start)
+        fs_probe = probe_filesystem(work_dir)
+        total_mib = total_uncompressed_bytes / (1024 * 1024)
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "workload": "multi-archive",
+            "generated_at": datetime.now(UTC).isoformat(),
+            "duration_seconds": round(time.perf_counter() - started, 3),
+            "hardware": _hardware_profile(),
+            "filesystem": fs_probe.to_dict(),
+            "metrics": {
+                "backend": backend,
+                "archive_count": archive_count,
+                "extract_elapsed_seconds": round(extract_elapsed, 4),
+                "archives_per_second": round(archive_count / extract_elapsed, 3),
+                "throughput_mib_per_sec": round(total_mib / extract_elapsed, 3),
+                "total_mib": round(total_mib, 3),
+            },
+            "notes": [
+                "Synthetic sequential multi-archive fixture for concurrency evaluation baselines.",
+            ],
+        }
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def load_report(path: Path) -> dict[str, Any]:
@@ -183,12 +257,20 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Compare two existing reports instead of running a new benchmark",
     )
+    parser.add_argument(
+        "--workload",
+        choices=("micro", "multi-archive"),
+        default="micro",
+        help="Benchmark workload to run (default: micro)",
+    )
     args = parser.parse_args(argv)
 
     if args.compare:
         before = load_report(args.compare[0])
         after = load_report(args.compare[1])
         report: dict[str, Any] = compare_reports(before, after)
+    elif args.workload == "multi-archive":
+        report = run_multi_archive_benchmark(args.work_dir)
     else:
         report = run_benchmark(args.work_dir)
 

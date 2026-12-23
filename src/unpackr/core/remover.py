@@ -168,10 +168,18 @@ class RunJournal:
         if is_linklike(path):
             raise RecoveryPrepareError(f"refusing to use symlink/junction for recovery state: {path}")
         root = self.source_root.resolve()
+        cur = path
+        while True:
+            if os.path.lexists(cur) and is_linklike(cur):
+                raise RecoveryPrepareError(f"refusing to use symlink/junction for recovery state: {cur}")
+            if cur == self.source_root:
+                break
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
         probe = path if os.path.lexists(path) else path.parent
         if os.path.lexists(probe):
-            if is_linklike(probe):
-                raise RecoveryPrepareError(f"refusing to use symlink/junction for recovery state: {probe}")
             resolved = probe.resolve()
             try:
                 resolved.relative_to(root)
@@ -337,10 +345,14 @@ class Remover:
     def _quarantine_target(self, path: Path) -> Path:
         if self.quarantine_dir is None:
             raise ValueError("quarantine mode needs a source root")
-        target = self.quarantine_dir / self._relative(path)
+        base = self.quarantine_dir / self._relative(path)
+        target = base
+        parent = base.parent
+        stem = base.stem
+        suffix = base.suffix
         counter = 1
         while os.path.lexists(target):
-            target = target.with_name(f"{target.stem}.{counter}{target.suffix}")
+            target = parent / f"{stem}.{counter}{suffix}"
             counter += 1
         return target
 
@@ -596,15 +608,17 @@ def _run_id_time(run_id: str, hint: Path | None = None) -> float:
 def list_runs(source_root: Path) -> list[RunInfo]:
     """Newest run id first, whether its records are a journal, sidecars, or both."""
     runs_dir = source_root / RUNS_DIR
-    if not runs_dir.is_dir():
+    if is_linklike(runs_dir) or not runs_dir.is_dir():
         return []
     found: dict[str, Path] = {}
     hints: dict[str, Path] = {}
     for journal in runs_dir.glob("*.jsonl"):
+        if is_linklike(journal):
+            continue
         found[journal.stem] = journal
         hints[journal.stem] = journal
     for pending in runs_dir.glob("*.pending"):
-        if not pending.is_dir() or pending.is_symlink():
+        if not pending.is_dir() or is_linklike(pending):
             continue
         run_id = pending.name[: -len(".pending")]
         found.setdefault(run_id, runs_dir / f"{run_id}.jsonl")
@@ -774,6 +788,34 @@ def _run_time(run_dir: Path) -> float:
         return time.time()
 
 
+def _remove_resolved_run_state(source_root: Path, run_id: str, *, keep_move_journal: bool = True) -> None:
+    """Prune resolved sidecar dirs (and optionally non-move journals) after a quarantine purge."""
+    runs_dir = source_root / RUNS_DIR
+    if is_linklike(runs_dir) or not runs_dir.is_dir():
+        return
+    pending = runs_dir / f"{run_id}.pending"
+    if os.path.lexists(pending) and not is_linklike(pending):
+        with contextlib.suppress(OSError):
+            delete_tree_safely(pending)
+    journal = runs_dir / f"{run_id}.jsonl"
+    if os.path.lexists(journal) and not is_linklike(journal):
+        if keep_move_journal:
+            has_moves = any(e.get("op") == "moved" for e in RunJournal.read(journal))
+            if has_moves:
+                return
+        with contextlib.suppress(OSError):
+            journal.unlink()
+
+
+@dataclass
+class PurgeResult:
+    """Summary of a manual or retention quarantine purge."""
+
+    purged_runs: list[str] = field(default_factory=list[str])
+    bytes_freed: int = 0
+    skipped_unresolved: list[str] = field(default_factory=list[str])
+
+
 def purge_quarantine(source_root: Path, retention_days: int, now: datetime | None = None) -> tuple[int, int]:
     """Delete quarantined runs older than ``retention_days`` (0 keeps everything).
 
@@ -799,10 +841,87 @@ def purge_quarantine(source_root: Path, retention_days: int, now: datetime | Non
         except OSError as exc:
             logging.warning(f"Skipping quarantined run {run_dir.name} during purge: {exc}")
             continue
+        _remove_resolved_run_state(source_root, run_dir.name, keep_move_journal=True)
         removed += 1
         freed += size
         logging.info(f"Purged quarantined run {run_dir.name} ({format_bytes(size)})")
     return removed, freed
+
+
+def purge_runs(
+    source_root: Path,
+    *,
+    older_than_days: int | None = None,
+    run_id: str | None = None,
+    purge_all: bool = False,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> PurgeResult:
+    """Purge quarantined run directories matching ``run_id``, ``older_than_days``, or ``purge_all``."""
+    result = PurgeResult()
+    qroot = source_root / QUARANTINE_DIR
+    runs_dir = source_root / RUNS_DIR
+    if is_linklike(qroot) or is_linklike(runs_dir):
+        return result
+
+    candidates: list[str] = []
+    if run_id is not None:
+        validate_run_id(run_id)
+        if (
+            (qroot.is_dir() and (qroot / run_id).is_dir() and not is_linklike(qroot / run_id))
+            or (runs_dir / f"{run_id}.jsonl").is_file()
+            or (runs_dir / f"{run_id}.pending").is_dir()
+        ):
+            candidates.append(run_id)
+    else:
+        seen: set[str] = set()
+        if qroot.is_dir():
+            for child in qroot.iterdir():
+                if not is_linklike(child) and child.is_dir():
+                    seen.add(child.name)
+                    candidates.append(child.name)
+        if runs_dir.is_dir():
+            for entry in runs_dir.iterdir():
+                if is_linklike(entry):
+                    continue
+                if entry.suffix == ".jsonl":
+                    rid = entry.stem
+                elif entry.name.endswith(".pending") and entry.is_dir():
+                    rid = entry.name[: -len(".pending")]
+                else:
+                    continue
+                if rid not in seen:
+                    seen.add(rid)
+                    candidates.append(rid)
+
+    cutoff: float | None = None
+    if not purge_all and run_id is None:
+        days = 0 if older_than_days is None else max(0, older_than_days)
+        cutoff = ((now or datetime.now(UTC)) - timedelta(days=days)).timestamp()
+
+    for rid in sorted(candidates):
+        if run_recovery_unresolved(source_root, rid):
+            result.skipped_unresolved.append(rid)
+            continue
+        qdir = qroot / rid
+        if is_linklike(qdir):
+            continue
+        if cutoff is not None:
+            ts = _run_time(qdir) if qdir.is_dir() else _run_id_time(rid, runs_dir / f"{rid}.jsonl")
+            if ts >= cutoff:
+                continue
+        size = _tree_size(qdir)[1] if qdir.is_dir() else 0
+        if not dry_run:
+            if qdir.is_dir():
+                try:
+                    delete_tree_safely(qdir)
+                except OSError as exc:
+                    logging.warning(f"Skipping quarantined run {rid} during purge: {exc}")
+                    continue
+            _remove_resolved_run_state(source_root, rid, keep_move_journal=False)
+        result.purged_runs.append(rid)
+        result.bytes_freed += size
+    return result
 
 
 def _discard_partial(path: Path) -> None:

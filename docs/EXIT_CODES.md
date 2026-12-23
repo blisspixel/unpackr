@@ -45,6 +45,8 @@ Entries in `errors` and `warnings` start with a reason code in brackets, then `f
 | `archive_password` | warning | Password-protected; junk, removed and listed in `damaged` |
 | `archive_timeout`, `disk_space_low`, `archive_extract_failed` | error | Extraction did not finish; kept |
 | `archive_unsafe_paths` | error | Entries would extract outside the folder; blocked |
+| `archive_bomb_limit` | error | Archive listing exceeded `max_archive_entries` or `max_decompression_ratio`; held for review |
+| `archive_loop_limit` | error | Folder archive-set extraction hit `archive_extraction_loop_limit`; remaining sets held |
 | `archive_corrupt` | warning | CRC or data error; treated as junk and listed in `damaged` |
 | `par2_damaged` | warning | PAR2 says the data is damaged beyond repair; with archives, 7-Zip's CRC check still decides; without, the release is junk and listed in `damaged` |
 | `par2_timeout`, `par2_tool_error`, `par2_unavailable` | warning or error | par2 could not judge the data (timed out, tool error, not installed). A warning when extraction went ahead cleanly; an error when a repairable archive failed CRC after a PAR2 timeout/tool error or when unrecognized files (possibly renamed volumes) were kept |
@@ -76,8 +78,9 @@ Live runs add `removal`: `mode`, `run_id`, `journal`, `quarantine_path`, `quaran
 
 | Command | Exit |
 |---------|------|
-| `unpackr runs --source DIR [--json]` | `0` |
+| `unpackr runs --source DIR [--limit N] [--run-id ID] [--json]` | `0` (`[incomplete recovery]` / `recovery_unresolved` marks unfinished recovery sidecars) |
 | `unpackr restore RUN_ID\|latest --source DIR [--path GLOB] [--dry-run] [--json]` | `0` when the run has a journal or recovery sidecars (skipped items are listed), `1` when that run is missing or no runs exist |
+| `unpackr purge --source DIR (--older-than DAYS \| --run-id ID \| --all) [--dry-run] [--yes] [--json]` | `0` when eligible resolved runs are purged/previewed (unresolved recovery runs are spared), `1` on invalid run ID, aborted confirmation, or lock contention |
 | `unpackr update [--check] [--yes] [--json]` | `0` when up to date, check succeeded, cancelled, or verified update installed; `1` on network, verification, or install error |
 
 ### Per-file items
@@ -138,7 +141,7 @@ vhealth "~/Videos" --incremental
 vhealth "~/Videos" --incremental --recheck
 ```
 
-`vhealth --json` `counts` also includes `checked_fresh` and `reused_from_ledger` alongside `healthy`, `corrupt`, `samples`, `low_quality`, `duplicates`, `potential_duplicates`, `held`, and `deleted`.
+`vhealth --json` `counts` also includes `checked_fresh` and `reused_from_ledger` alongside `healthy`, `corrupt`, `samples`, `low_quality`, `duplicates`, `potential_duplicates`, `held`, and `deleted`, plus top-level additive details `duplicate_pairs`, `potential_duplicate_pairs`, `deleted`, and `removal` (when a remover is active).
 
 ## Versioning
 

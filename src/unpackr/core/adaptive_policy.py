@@ -16,6 +16,7 @@ References:
 - docs/FMEA.md - Failure modes that policies address
 """
 
+import inspect
 import json
 import logging
 import statistics
@@ -122,7 +123,7 @@ class EnvironmentProfiler:
         self.cache_file = cache_file or Path.home() / ".unpackr" / "env_profile.json"
         self.profile: EnvironmentProfile | None = None
 
-    def get_profile(self, force_refresh: bool = False) -> EnvironmentProfile:
+    def get_profile(self, force_refresh: bool = False, *, work_dir: Path | None = None) -> EnvironmentProfile:
         """
         Get environment profile, using cache if available.
 
@@ -151,14 +152,17 @@ class EnvironmentProfiler:
 
         # Profile the environment
         logger.info("Profiling system environment...")
-        self.profile = self._profile_system()
+        if work_dir is not None and "work_dir" in inspect.signature(self._profile_system).parameters:
+            self.profile = self._profile_system(work_dir=work_dir)
+        else:
+            self.profile = self._profile_system()
 
         # Cache the results
         self._save_profile()
 
         return self.profile
 
-    def _profile_system(self) -> EnvironmentProfile:
+    def _profile_system(self, work_dir: Path | None = None) -> EnvironmentProfile:
         """
         Profile the system by running micro-benchmarks.
 
@@ -169,7 +173,7 @@ class EnvironmentProfiler:
         import tempfile
 
         # Create temporary directory for benchmarking
-        temp_dir = Path(tempfile.mkdtemp())
+        temp_dir = Path(tempfile.mkdtemp(dir=work_dir))
 
         try:
             # Detect disk type

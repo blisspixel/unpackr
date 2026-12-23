@@ -79,12 +79,32 @@ class UnpackrDoctor:
         "ffmpeg": (4, 4),
     }
 
-    def __init__(self, config_path: Path | None = None, source: Path | None = None) -> None:
+    def __init__(
+        self,
+        config_path: Path | None = None,
+        source: Path | None = None,
+        destination: Path | None = None,
+    ) -> None:
         self.config_path = config_path
         self.source = source
+        self.destination = destination
         self.issues: list[str] = []
         self.warnings: list[str] = []
         self.passed: list[str] = []
+
+    def _target_paths(self) -> list[tuple[str, Path]]:
+        """Return named target directories to probe (--source / --destination, or cwd)."""
+        targets: list[tuple[str, Path]] = []
+        seen: set[Path] = set()
+        for label, raw in (("source", self.source), ("destination", self.destination)):
+            if raw is None:
+                continue
+            probe = raw if raw.is_dir() else (raw.parent if not raw.exists() and raw.parent.is_dir() else raw)
+            resolved = probe.resolve(strict=False)
+            if resolved not in seen:
+                seen.add(resolved)
+                targets.append((label, probe))
+        return targets or [("current directory", Path.cwd())]
 
     def _config_file(self) -> Path:
         """Return the explicit config path or the bundled default."""
@@ -141,7 +161,9 @@ class UnpackrDoctor:
 
         if not self.issues:
             source = quote_cli_path(self.source) if self.source is not None else example_source_path()
-            destination = example_destination_path()
+            destination = (
+                quote_cli_path(self.destination) if self.destination is not None else example_destination_path()
+            )
             actions.append(f"Preview a run: unpackr --dry-run --source {source} --destination {destination}")
         else:
             actions.append("Re-run `unpackr-doctor` and confirm zero issues before live run.")
@@ -205,6 +227,10 @@ class UnpackrDoctor:
             from unpackr.core.config import Config
 
             valid_schema, schema_errors = Config.validate_dict(cast(dict[str, object], config))
+            key_warnings = Config.unknown_key_warnings(cast(dict[str, object], config))
+            for warn_msg in key_warnings:
+                if warn_msg not in self.warnings:
+                    self.warnings.append(warn_msg)
             if not valid_schema:
                 first_err = schema_errors[0].splitlines()[0] if schema_errors else "Invalid config values"
                 print(_mark("fail", first_err))
@@ -212,6 +238,8 @@ class UnpackrDoctor:
             elif missing_keys:
                 print(_mark("warn", f"Missing keys: {', '.join(missing_keys)}"))
                 self.warnings.append(f"Config missing keys: {', '.join(missing_keys)}")
+            elif key_warnings:
+                print(_mark("warn", key_warnings[0]))
             else:
                 print(_mark("ok", "Valid configuration"))
                 self.passed.append("Configuration file")
@@ -240,8 +268,19 @@ class UnpackrDoctor:
             if not resolved:
                 continue
             try:
-                test_cmd = [resolved] if tool_name != "ffmpeg" else [resolved, "-version"]
-                subprocess.run(test_cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=2)
+                test_cmd = [resolved]
+                if tool_name == "ffmpeg":
+                    test_cmd.append("-version")
+                elif tool_name == "par2":
+                    test_cmd.append("-V")
+                proc = subprocess.run(test_cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=2)
+                rc = getattr(proc, "returncode", None)
+                try:
+                    crashed = rc is not None and (rc < 0 or rc in (126, 127))
+                except TypeError:
+                    crashed = False
+                if crashed:
+                    continue
                 return True, resolved
             except OSError, ValueError, subprocess.TimeoutExpired:  # missing, not executable, malformed, or hung
                 continue
@@ -391,40 +430,63 @@ class UnpackrDoctor:
             print(f"    {Style.DIM}{tool_missing_hint('ffmpeg')}{Style.RESET_ALL}")
 
     def check_write_permissions(self) -> None:
-        """Check write permissions in current directory."""
+        """Check write permissions in configured target directories (or cwd)."""
         print(f"{self._step(5)} Checking write permissions...", end=" ")
 
-        try:
-            with tempfile.NamedTemporaryFile(prefix=".unpackr-doctor-", dir=Path.cwd()):
-                pass
-            print(_mark("ok", "Can write to current directory"))
+        targets = self._target_paths()
+        failed: list[str] = []
+        for label, target_dir in targets:
+            try:
+                with tempfile.NamedTemporaryFile(prefix=".unpackr-doctor-", dir=target_dir):
+                    pass
+            except Exception as e:
+                failed.append(f"{label} ({target_dir}): {e}")
+                self.issues.append(f"No write permissions in {label}: {target_dir}")
+        if not failed:
+            if len(targets) == 1 and targets[0][0] == "current directory":
+                print(_mark("ok", "Can write to current directory"))
+            else:
+                names = ", ".join(lbl for lbl, _ in targets)
+                print(_mark("ok", f"Can write to {names}"))
             self.passed.append("Write permissions")
-        except Exception as e:
-            print(_mark("fail", f"Cannot write: {e}"))
-            self.issues.append("No write permissions in current directory")
+        else:
+            print(_mark("fail", f"Cannot write ({failed[0]})"))
 
     def check_filesystem_quirks(self) -> None:
         """Probe case sensitivity, symlink, and non-ASCII filename support."""
         print(f"{self._step(6)} Checking filesystem quirks...", end=" ")
+        targets = self._target_paths()
         try:
-            probe = probe_filesystem(Path.cwd())
-            bits = [
-                f"case_sensitive={probe.case_sensitive}",
-                f"symlinks={probe.supports_symlinks}",
-                f"non_ascii={probe.supports_non_ascii_names}",
-            ]
-            print(_mark("ok", f"{', '.join(bits)}"))
+            summaries: list[str] = []
+            for label, target_dir in targets:
+                probe = probe_filesystem(target_dir)
+                bits = [
+                    f"case_sensitive={probe.case_sensitive}",
+                    f"symlinks={probe.supports_symlinks}",
+                    f"non_ascii={probe.supports_non_ascii_names}",
+                ]
+                prefix = f"{label}: " if len(targets) > 1 or targets[0][0] != "current directory" else ""
+                summaries.append(f"{prefix}{', '.join(bits)}")
+                if not probe.case_sensitive:
+                    self.warnings.append(
+                        f"{label.capitalize()} is case-insensitive; names that differ only by case can collide"
+                        if targets[0][0] != "current directory"
+                        else "Working directory is case-insensitive; names that differ only by case can collide"
+                    )
+                if not probe.supports_symlinks:
+                    self.warnings.append(
+                        f"Symlink creation unavailable on {label}; junction/symlink refusal still applies to existing links"
+                        if targets[0][0] != "current directory"
+                        else "Symlink creation unavailable here; junction/symlink refusal still applies to existing links"
+                    )
+                if not probe.supports_non_ascii_names:
+                    self.warnings.append(
+                        f"{label.capitalize()} rejected non-ASCII test names; prefer ASCII-safe filenames"
+                        if targets[0][0] != "current directory"
+                        else "Filesystem rejected non-ASCII test names; prefer ASCII-safe filenames"
+                    )
+            print(_mark("ok", "; ".join(summaries)))
             self.passed.append("Filesystem probe")
-            if not probe.case_sensitive:
-                self.warnings.append(
-                    "Working directory is case-insensitive; names that differ only by case can collide"
-                )
-            if not probe.supports_symlinks:
-                self.warnings.append(
-                    "Symlink creation unavailable here; junction/symlink refusal still applies to existing links"
-                )
-            if not probe.supports_non_ascii_names:
-                self.warnings.append("Filesystem rejected non-ASCII test names; prefer ASCII-safe filenames")
         except Exception as e:
             print(_mark("warn", f"Could not probe: {e}"))
             self.warnings.append("Filesystem quirk probe failed")
@@ -432,21 +494,30 @@ class UnpackrDoctor:
     def check_disk_space(self) -> None:
         """Check available disk space."""
         print(f"{self._step(7)} Checking disk space...", end=" ")
+        targets = self._target_paths()
         try:
             import shutil
 
-            _total, _used, free = shutil.disk_usage(Path.cwd())
-            free_gib = free // (2**30)
-
-            if free_gib > 10:
-                print(_mark("ok", f"{free_gib} GiB available"))
+            ok_msgs: list[str] = []
+            had_issue = False
+            for label, target_dir in targets:
+                _total, _used, free = shutil.disk_usage(target_dir)
+                free_gib = free // (2**30)
+                prefix = f"{label}: " if len(targets) > 1 or targets[0][0] != "current directory" else ""
+                if free_gib > 10:
+                    ok_msgs.append(f"{prefix}{free_gib} GiB available")
+                elif free_gib > 5:
+                    ok_msgs.append(f"{prefix}{free_gib} GiB available (getting low)")
+                    self.warnings.append(f"Only {free_gib} GiB free" + (f" on {label}" if prefix else ""))
+                else:
+                    had_issue = True
+                    self.issues.append(
+                        f"Only {free_gib} GiB free" + (f" on {label}" if prefix else "") + " - may not be enough"
+                    )
+                    print(_mark("fail", f"{prefix}{free_gib} GiB available (very low!)"))
+            if not had_issue:
+                print(_mark("ok", "; ".join(ok_msgs)))
                 self.passed.append("Disk space")
-            elif free_gib > 5:
-                print(_mark("warn", f"{free_gib} GiB available (getting low)"))
-                self.warnings.append(f"Only {free_gib} GiB free")
-            else:
-                print(_mark("fail", f"{free_gib} GiB available (very low!)"))
-                self.issues.append(f"Only {free_gib} GiB free - may not be enough")
         except Exception:
             print(_mark("warn", "Could not check"))
 
@@ -672,7 +743,8 @@ def main() -> None:
     parser.add_argument("--version", action="version", version=f"unpackr-doctor {__version__}")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON results")
     parser.add_argument("-c", "--config", type=existing_file_path, help="Path to an existing custom config file")
-    parser.add_argument("-s", "--source", help="Also report the quarantine held in this source directory")
+    parser.add_argument("-s", "--source", help="Also probe this source directory and inspect its quarantine")
+    parser.add_argument("-d", "--destination", help="Also probe destination write permissions and disk space")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors (also respects NO_COLOR)")
     args = parser.parse_args()
 
@@ -687,8 +759,14 @@ def main() -> None:
         init(autoreset=True, strip=True)
 
     source = Path(args.source).expanduser() if args.source else None
+    destination = Path(args.destination).expanduser() if getattr(args, "destination", None) else None
     config_path = Path(args.config) if args.config else None
-    doctor = UnpackrDoctor(config_path) if source is None else UnpackrDoctor(config_path, source=source)
+    if source is None and destination is None:
+        doctor = UnpackrDoctor(config_path)
+    elif destination is None:
+        doctor = UnpackrDoctor(config_path, source=source)
+    else:
+        doctor = UnpackrDoctor(config_path, source=source, destination=destination)
     if args.json:
         # Suppress human-readable output in JSON mode.
         with redirect_stdout(io.StringIO()):

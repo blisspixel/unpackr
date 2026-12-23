@@ -212,3 +212,24 @@ def test_relocation_failure_aborts_only_while_the_source_remains(tmp_path: Path,
     assert source.read_bytes() == b"keep"
     assert load_run_entries(tmp_path, "r1") == []
     assert remover.recovery_unconfirmed is False
+
+
+def test_quarantine_target_collisions_do_not_chain_extensions_and_purge_runs(tmp_path: Path) -> None:
+    from unpackr.core.remover import purge_runs
+
+    remover = Remover("quarantine", source_root=tmp_path, run_id="20261020-010000Z")
+    for idx in range(3):
+        f = tmp_path / "dup.mkv"
+        f.write_bytes(f"v{idx}".encode())
+        remover.remove(f, "junk")
+    q_files = sorted(p.name for p in (tmp_path / QUARANTINE_DIR / "20261020-010000Z").iterdir())
+    assert q_files == ["dup.1.mkv", "dup.2.mkv", "dup.mkv"]
+
+    preview = purge_runs(tmp_path, run_id="20261020-010000Z", dry_run=True)
+    assert preview.purged_runs == ["20261020-010000Z"]
+    assert (tmp_path / RUNS_DIR / "20261020-010000Z.jsonl").exists()
+
+    actual = purge_runs(tmp_path, run_id="20261020-010000Z", dry_run=False)
+    assert actual.purged_runs == ["20261020-010000Z"]
+    assert not (tmp_path / QUARANTINE_DIR / "20261020-010000Z").exists()
+    assert not (tmp_path / RUNS_DIR / "20261020-010000Z.jsonl").exists()

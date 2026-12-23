@@ -321,3 +321,64 @@ class TestRunSummaryAndRecoveryDetails:
             assert eta_by_idx[idx] == ""
         assert "~50s" in eta_by_idx[6]
         assert "~10s" in eta_by_idx[10]
+
+
+def test_ecma48_csi_sequences_and_dry_run_freed_space(tmp_path, capsys):
+    from unpackr.utils.dry_run_summary import DryRunPlan
+    from unpackr.utils.presentation import truncate_visible, visible_len
+
+    # Cursor-up, erase-line, and SGR sequences share ECMA-48 final-byte rules.
+    styled = "\x1b[2K\x1b[1;32mhello\x1b[0m \x1b[?25hworld"
+    assert visible_len(styled) == len("hello world")
+    truncated = truncate_visible(styled, 7)
+    assert visible_len(truncated) <= 7
+    assert truncated.endswith("\x1b[0m") or visible_len(truncated) == 7
+
+    junk = tmp_path / "sample.nfo"
+    junk.write_bytes(b"j" * 2048)
+    bad_video = tmp_path / "bad.mkv"
+    bad_video.write_bytes(b"v" * 4096)
+    kept = tmp_path / "MusicRelease"
+    kept.mkdir()
+
+    plan = DryRunPlan()
+    plan.add_junk_file(junk)
+    plan.add_video_delete(bad_video, "sample")
+    plan.add_folder_keep(kept, "5 audio files")
+    plan.print_summary("quarantine")
+    out = capsys.readouterr().out
+    assert "KEEP (1 folders protected):" in out
+    assert "DISK SPACE:" in out
+    assert "Source files moved to quarantine: 6.0 KiB" in out
+    plan.print_summary("trash")
+    trash_out = capsys.readouterr().out
+    assert "Source freed: 6.0 KiB" in trash_out
+
+
+def test_dry_run_plan_records_screen_release_and_kept_folders(tmp_path):
+    from types import SimpleNamespace
+
+    from unpackr.cli import UnpackrApp
+    from unpackr.core.config import Config
+    from unpackr.utils.dry_run_summary import DryRunPlan
+
+    app = object.__new__(UnpackrApp)
+    app.config = Config()
+    app.dry_run = True
+    app.dry_run_plan = DryRunPlan()
+    app.source_root = tmp_path
+    app.failed_releases = set()
+    app.run_warnings = []
+    app.run_errors = []
+    app.report = None
+    app.file_handler = SimpleNamespace(remove_file=lambda *_a, **_kw: True, hold_paths=lambda *_a, **_kw: None)
+
+    bait_dir = tmp_path / "BaitRelease"
+    bait_dir.mkdir()
+    (bait_dir / "movie.exe").write_bytes(b"mz")
+    (bait_dir / "partial.mkv.!qB").write_bytes(b"part")
+
+    assert app._screen_release(bait_dir) is False
+    assert (bait_dir / "partial.mkv.!qB") in app.dry_run_plan.junk_files
+    assert (bait_dir / "movie.exe") in app.dry_run_plan.junk_files
+    assert any(folder == bait_dir and "security" in reason for folder, reason in app.dry_run_plan.folders_to_keep)

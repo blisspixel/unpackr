@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import subprocess
+import ctypes
 import sys
 from pathlib import Path
 from typing import Any
@@ -28,12 +28,10 @@ def configure_windows_console_utf8() -> None:
 
             sys.stdout = codecs.getwriter("utf-8")(sys.stdout.buffer, "strict")
             sys.stderr = codecs.getwriter("utf-8")(sys.stderr.buffer, "strict")
-        subprocess.run(
-            ["chcp", "65001"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+        if kernel32 is not None:
+            kernel32.SetConsoleOutputCP(65001)
+            kernel32.SetConsoleCP(65001)
     except Exception:
         # Terminal-dependent setup; safe fallback is default encoding.
         return
@@ -97,6 +95,7 @@ def build_unpackr_arg_parser() -> argparse.ArgumentParser:
         epilog="Commands:\n"
         "  unpackr runs --source DIR              List recent runs and quarantine size\n"
         "  unpackr restore RUN_ID --source DIR    Restore quarantined files and moved videos\n"
+        "  unpackr purge --source DIR ...         Purge resolved quarantined runs\n"
         "  unpackr update [--check] [--yes]       Check for or install a checksummed release\n"
         "\n"
         "Examples:\n"

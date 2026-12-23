@@ -411,6 +411,62 @@ class TestIntegrationVhealth:
         duplicates = {f: c for f, c in counts.items() if c > 1}
         assert len(duplicates) == 0, f"Files deleted multiple times: {duplicates}"
 
+    def test_widescreen_cropped_1080p_and_active_writer_hold(self, tmp_path, monkeypatch):
+        from unpackr.core.write_activity import WriterProbe
+
+        cfg = Config()
+        checker = VideoHealthChecker(cfg)
+        checker._active_root = tmp_path
+        assert checker._meets_min_resolution((1920, 800), "1080p") is True
+        assert checker._meets_min_resolution((1280, 540), "720p") is True
+        assert checker._meets_min_resolution((640, 480), "720p") is False
+
+        held_file = tmp_path / "downloading.mkv"
+        held_file.write_bytes(b"active")
+        checker.corrupt_videos = [held_file]
+        monkeypatch.setattr(
+            "unpackr.vhealth.probe_writer",
+            lambda _p: WriterProbe("active", "open_file_handle"),
+        )
+        checker._delete_videos([held_file])
+        assert held_file.exists()
+        assert held_file in checker.held_videos
+
+        # _safe_size inside print_summary never crashes if a file vanishes mid-run.
+        vanished = tmp_path / "vanished.mkv"
+        checker.corrupt_videos = [vanished]
+        checker.print_summary(auto_delete=False)
+
+    def test_json_summary_additive_fields_and_no_color(self, tmp_path, monkeypatch):
+        import argparse
+        import os
+
+        from unpackr import vhealth
+        from unpackr.core.remover import Remover
+
+        cfg = Config()
+        checker = VideoHealthChecker(cfg)
+        f1 = tmp_path / "a.mkv"
+        f2 = tmp_path / "b.mkv"
+        f3 = tmp_path / "bad.mkv"
+        checker.duplicate_videos = [(f2, f1, "identical_hash")]
+        checker.potential_duplicates = [(f1, f3, 0.9234)]
+        checker.deleted_videos = [f3]
+        checker.remover = Remover(source_root=tmp_path, mode="quarantine", run_id="20260101-120000")
+
+        args = argparse.Namespace(path=str(tmp_path), no_color=True)
+        summary = vhealth._json_summary(checker, args, 1)
+        assert summary["duplicate_pairs"] == [{"duplicate": str(f2), "keeper": str(f1), "reason": "identical_hash"}]
+        assert summary["potential_duplicate_pairs"] == [{"file1": str(f1), "file2": str(f3), "similarity": 0.923}]
+        assert summary["deleted"] == [str(f3)]
+        assert summary["removal"] == {"mode": "quarantine", "run_id": "20260101-120000"}
+
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        with pytest.raises(SystemExit) as exc:
+            vhealth.main([str(tmp_path), "--json", "--no-color"])
+        assert exc.value.code == 0
+        assert os.environ.get("NO_COLOR") == "1"
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -296,7 +296,9 @@ class TestPar2TimeoutAndExtractionSafety:
         assert not any(p.name.startswith(".unpackr-x-") for p in tmp_path.iterdir())
 
     def test_disk_space_check_uses_unpacked_listing_size_not_3x_archive(self, tmp_path):
-        proc = ArchiveProcessor(Config())
+        cfg = Config()
+        cfg.set("max_decompression_ratio", 0)
+        proc = ArchiveProcessor(cfg)
         proc.system_check.get_tool_command = Mock(return_value=["7z"])
         proc.remover = Remover(mode="permanent")
         arc = tmp_path / "store.7z"

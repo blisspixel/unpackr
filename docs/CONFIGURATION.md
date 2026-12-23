@@ -102,7 +102,7 @@ Where and under what name videos land in the destination. Default: `"{name}{ext}
 | `tv` | `TV/{show}/Season {season:02}/{show} - S{season:02}E{episode:02}{episode_suffix}{ext}` | `TV/Some Show/Season 01/Some Show - S01E02.mkv` |
 | `auto` | `tv` for episodes, `movies` for movies, `flat` otherwise | |
 
-Fields for custom templates: `name` (video name, deobfuscated), `ext`, `release` (top-level release folder), `title`, `year`, `show`, `season`, `episode`, `episode_suffix` (`-E03` for multi-episode files). Names are parsed locally from the release folder or file name; there are no network lookups. When a video's name does not provide the fields a template needs, it is moved with the flat layout and a `layout_unparsed` warning. Rendered paths never leave the destination.
+Fields for custom templates: `name` (video name, deobfuscated), `ext`, `release` (top-level release folder), `title`, `year`, `show`, `season`, `episode`, `episode_suffix` (`-E03` for multi-episode files), `kind_folder`. Template syntax and placeholder names are validated when loading config. Names are parsed locally from the release folder or file name; there are no network lookups. When a video's name does not provide the fields a template needs, it is moved with the flat layout and a `layout_unparsed` warning. Rendered paths never leave the destination.
 
 ### `deobfuscate_names`
 
@@ -171,7 +171,10 @@ Number of log files to retain. Oldest logs are removed first. Default: `3`.
 - `stuck_timeout_hours`: time without progress before stuck detection. Default: `3`.
 - `tool_stall_seconds`: seconds without child tool output, staging growth, or I/O activity before treating a subprocess (`7z`, `par2`, `ffmpeg`) as stalled and holding items for retry. Default: `120` (range `10`–`86400`).
 - `vhealth_reverify_percent`: percentage of oldest-verified ledger entries (verified at least 1 hour earlier) re-verified freshly on each `vhealth --incremental` run. Default: `5` (range `0`–`100`).
+- `max_archive_entries`: maximum entries permitted in an archive listing before holding as a potential archive bomb. Default: `50000` (`0` disables, max `1000000`).
+- `max_decompression_ratio`: maximum unpacked-to-compressed ratio allowed for unpacked sizes exceeding `1 GiB` (computed from actual archive volume sizes on disk). Default: `100` (`0` disables, max `10000`).
 - `archive_extraction_loop_limit`: archive extraction loop bound. Default: `100`.
+- Unknown or removed config keys (such as `settle_minutes` or typos like `video_extnsions`) are surfaced with closest-match suggestions via config warnings and `unpackr-doctor`.
 
 ### Retry Settings
 

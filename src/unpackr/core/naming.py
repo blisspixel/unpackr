@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from unpackr.utils.filesystem_policy import sanitize_windows_reserved_name
+
 LAYOUT_PRESETS = {
     "flat": "{name}{ext}",
     "release": "{release}{ext}",
@@ -132,7 +134,9 @@ _UNSAFE_COMPONENT = re.compile(r'[<>:"|?*\x00-\x1f]')
 
 
 def _safe_component(text: str) -> str:
-    text = _UNSAFE_COMPONENT.sub("", text).strip().strip(".")
+    text = _UNSAFE_COMPONENT.sub("", text).strip(" .")
+    text = sanitize_windows_reserved_name(text)
+    text = text[:200].rstrip(" .")
     return text or "_"
 
 

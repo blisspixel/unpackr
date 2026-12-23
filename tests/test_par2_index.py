@@ -325,3 +325,55 @@ class TestPar2IndexAndSfv:
         analysis = inspect_par2_folder(folder)
         assert analysis.missing_by_set[b"8" * 16] == ("sublink/inner.rar",)
         assert all("secret.rar" not in e.name for e in analysis.sets[0].files)
+
+    def test_non_recovery_file_missing_does_not_inflate_needed_blocks(self, tmp_path: Path) -> None:
+        d1 = b"A" * 1024
+        d_extra = b"E" * 4096
+        (tmp_path / "Movie.rar").write_bytes(d1)
+        fid1, fb1 = _file_desc_body("Movie.rar", d1)
+        fid_nrec, fb_nrec = _file_desc_body("bonus.nfo", d_extra)
+        pkt = (
+            _pkt(b"9" * 16, _TYPE_MAIN, _main_body(1024, [fid1], [fid_nrec]))
+            + _pkt(b"9" * 16, _TYPE_FILEDESC, fb1)
+            + _pkt(b"9" * 16, _TYPE_FILEDESC, fb_nrec)
+            + _pkt(b"9" * 16, _TYPE_RECVSLIC, _recv_slic_body(0))
+        )
+        (tmp_path / "m.par2").write_bytes(pkt)
+        analysis = inspect_par2_folder(tmp_path)
+        assert analysis.missing_by_set[b"9" * 16] == ()
+        assert analysis.needed_blocks_by_set[b"9" * 16] == 0
+
+    def test_par2_runner_avoids_wildcard_when_symlink_present(self, tmp_path: Path) -> None:
+        outside = tmp_path / "outside.bin"
+        outside.write_bytes(b"Z" * 100)
+        folder = tmp_path / "rel"
+        folder.mkdir()
+        (folder / "m.par2").write_bytes(b"x")
+        (folder / "real.rar").write_bytes(b"r")
+        try:
+            (folder / "trap.rar").symlink_to(outside)
+        except OSError, NotImplementedError:
+            import pytest
+
+            pytest.skip("symlinks unavailable")
+        mock_sys = Mock()
+        mock_sys.get_tool_command.return_value = ["par2"]
+        proc = ArchiveProcessor(Config())
+        proc.system_check = mock_sys
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_k):
+            calls.append(cmd)
+            return True, "All files are correct", "", 0
+
+        with (
+            patch("unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", side_effect=fake_run),
+            patch(
+                "unpackr.core.archive_processor.SubprocessSafety.get_last_meta",
+                return_value=SubprocessMeta(end_reason="normal", duration_s=0.1, max_idle_s=0.0, returncode=0),
+            ),
+        ):
+            assert proc.process_par2_files(folder) is True
+        assert calls and "*" not in calls[0]
+        assert "trap.rar" not in calls[0]
+        assert "real.rar" in calls[0]

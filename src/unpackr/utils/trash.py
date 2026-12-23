@@ -12,6 +12,7 @@ Every function moves the path (file or directory) and returns where it went.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 from collections.abc import Callable
@@ -74,6 +75,7 @@ def _freedesktop_trash(path: Path) -> Path:
     uid = _posix_uid()
     use_home = os.stat(path, follow_symlinks=False).st_dev == home_trash.stat().st_dev
     if use_home:
+        _assert_safe_posix_trash_dir(home_trash, uid)
         trash_root = home_trash
         info_path_value = str(path)
     else:
@@ -87,16 +89,26 @@ def _freedesktop_trash(path: Path) -> Path:
     info_dir = trash_root / "info"
     files_dir.mkdir(exist_ok=True, mode=0o700)
     info_dir.mkdir(exist_ok=True, mode=0o700)
-    if not use_home:
-        _assert_safe_posix_trash_dir(files_dir, uid)
-        _assert_safe_posix_trash_dir(info_dir, uid)
+    _assert_safe_posix_trash_dir(files_dir, uid)
+    _assert_safe_posix_trash_dir(info_dir, uid)
 
-    name = _unique_name(files_dir, path.name)
-    info_file = info_dir / f"{name}.trashinfo"
     deletion_date = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     content = f"[Trash Info]\nPath={quote(info_path_value)}\nDeletionDate={deletion_date}\n"
-    # The spec requires the info file to be created atomically before the move.
-    fd = os.open(info_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # The spec requires the info file to be created atomically before the move; retry O_EXCL races.
+    name = ""
+    info_file: Path | None = None
+    fd = -1
+    for _ in range(32):
+        name = _unique_name(files_dir, path.name)
+        candidate_info = info_dir / f"{name}.trashinfo"
+        try:
+            fd = os.open(candidate_info, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            info_file = candidate_info
+            break
+        except FileExistsError:
+            continue
+    if fd < 0 or info_file is None:
+        raise TrashError(f"Could not allocate unique .trashinfo entry for {path}")
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(content)
     target = files_dir / name
@@ -110,11 +122,19 @@ def _freedesktop_trash(path: Path) -> Path:
 
 def _macos_trash(path: Path) -> Path:
     path = path.absolute()
+    uid = _posix_uid()
     home_trash = Path.home() / ".Trash"
-    if home_trash.exists() and os.stat(path, follow_symlinks=False).st_dev == home_trash.stat().st_dev:
+    if not home_trash.exists() and not home_trash.is_symlink():
+        with contextlib.suppress(OSError):
+            home_trash.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if (
+        home_trash.exists()
+        and not home_trash.is_symlink()
+        and os.stat(path, follow_symlinks=False).st_dev == home_trash.stat().st_dev
+    ):
+        _assert_safe_posix_trash_dir(home_trash, uid)
         trash_dir = home_trash
     else:
-        uid = _posix_uid()
         trash_dir = _mount_point(path.parent) / ".Trashes" / str(uid)
         trash_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         _assert_safe_posix_trash_dir(trash_dir, uid)
@@ -131,24 +151,52 @@ def _windows_recycle(path: Path) -> Path:
     import ctypes
     from ctypes import wintypes
 
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [
-            ("hwnd", wintypes.HWND),
-            ("wFunc", wintypes.UINT),
-            ("pFrom", wintypes.LPCWSTR),
-            ("pTo", wintypes.LPCWSTR),
-            ("fFlags", ctypes.c_uint16),
-            ("fAnyOperationsAborted", wintypes.BOOL),
-            ("hNameMappings", ctypes.c_void_p),
-            ("lpszProgressTitle", wintypes.LPCWSTR),
-        ]
+    shfileop_fields: list[tuple[str, Any]] = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", ctypes.c_uint16),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
+
+    class _SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = shfileop_fields
+
+    class _SHFILEOPSTRUCTW_PACK1(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = shfileop_fields
 
     abs_str = str(path.absolute())
     if any(ch in abs_str for ch in ("\x00", "*", "?")):
         raise TrashError(f"Refusing Recycle Bin call with NUL or wildcard in path: {path!r}")
+    if abs_str.startswith("\\\\"):
+        raise TrashError(f"Refusing Recycle Bin call on UNC/network path (would permanently delete): {path}")
+
+    windll = getattr(ctypes, "windll", None)
+    shell32 = cast(Any, getattr(windll, "shell32", None))
+    kernel32 = cast(Any, getattr(windll, "kernel32", None))
+    if shell32 is None:
+        raise TrashError("Recycle Bin is only available on Windows")
+
+    get_drive_type = cast(Callable[[str], int] | None, getattr(kernel32, "GetDriveTypeW", None))
+    anchor = path.absolute().anchor
+    if get_drive_type is not None and anchor:
+        drive_type = int(get_drive_type(anchor))
+        # 2=DRIVE_REMOVABLE, 4=DRIVE_REMOTE, 5=DRIVE_CDROM, 6=DRIVE_RAMDISK
+        if drive_type in (2, 4, 5, 6):
+            raise TrashError(
+                f"Refusing Recycle Bin on non-fixed drive ({anchor}, type {drive_type}); would permanently delete"
+            )
+
     fo_delete = 0x0003
     flags = 0x0040 | 0x0010 | 0x0400 | 0x0004  # ALLOWUNDO | NOCONFIRMATION | NOERRORUI | SILENT
-    operation = SHFILEOPSTRUCTW(
+    struct_cls: type[ctypes.Structure] = (
+        _SHFILEOPSTRUCTW_PACK1 if ctypes.sizeof(ctypes.c_void_p) == 4 else _SHFILEOPSTRUCTW
+    )
+    operation = struct_cls(
         hwnd=None,
         wFunc=fo_delete,
         pFrom=abs_str + "\0\0",
@@ -158,9 +206,6 @@ def _windows_recycle(path: Path) -> Path:
         hNameMappings=None,
         lpszProgressTitle=None,
     )
-    shell32 = cast(Any, getattr(getattr(ctypes, "windll", None), "shell32", None))
-    if shell32 is None:
-        raise TrashError("Recycle Bin is only available on Windows")
     result = shell32.SHFileOperationW(ctypes.byref(operation))
     if result != 0 or operation.fAnyOperationsAborted or os.path.lexists(path):
         raise TrashError(f"Recycle Bin refused {path} (code {result})")

@@ -214,3 +214,49 @@ def test_print_summary_and_run(monkeypatch, doc, capsys):
     assert doc.run() == 0
     assert ordered[0] == "print_header"
     assert ordered[-1] == "print_summary"
+
+
+def test_doctor_destination_probes_and_unknown_config_warnings(tmp_path, monkeypatch, capsys):
+    import sys
+
+    from unpackr import doctor as doctor_mod
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst_parent" / "new_dest"
+    src.mkdir()
+    dst.parent.mkdir()
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "tool_paths": {"7z": ["7z"], "par2": ["par2"], "ffmpeg": ["ffmpeg"]},
+                "video_extensions": [".mkv"],
+                "removable_extensions": [".nfo"],
+                "settle_minutes": 5,
+                "video_extnsions": [".mp4"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    doc = doctor_mod.UnpackrDoctor(config_path=cfg, source=src, destination=dst)
+    targets = doc._target_paths()
+    assert ("source", src) in targets
+    assert ("destination", dst.parent) in targets
+
+    doc.check_config_file()
+    doc.check_write_permissions()
+    assert any("settle_minutes" in w for w in doc.warnings)
+    assert any("video_extensions" in w for w in doc.warnings)
+    assert "Write permissions" in doc.passed
+    out = capsys.readouterr().out
+    assert "Can write to source, destination" in out
+
+    # Main --destination --json path should expose both source & destination checks.
+    monkeypatch.setattr(sys, "argv", ["unpackr-doctor", "-c", str(cfg), "-s", str(src), "-d", str(dst), "--json"])
+    monkeypatch.setattr(doctor_mod.UnpackrDoctor, "run", lambda self: self.check_config_file() or 0)
+    with pytest.raises(SystemExit) as exc:
+        doctor_mod.main()
+    assert exc.value.code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert any("settle_minutes" in w for w in payload["warnings"])

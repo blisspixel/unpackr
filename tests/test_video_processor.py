@@ -672,5 +672,61 @@ class TestConfigIntegration:
         assert processor.process_tracker is tracker
 
 
+class TestFalseDamageFixes:
+    """Regressions for false-positive corruption verdicts on healthy streams/names."""
+
+    @patch("unpackr.core.video_processor.SubprocessSafety.run_with_timeout")
+    def test_negative_progress_sentinel_does_not_trigger_truncation(self, mock_subprocess, tmp_path):
+        processor = VideoProcessor(Config())
+        video = tmp_path / "movie.mkv"
+        video.write_bytes(b"x" * (190 * 1024 * 1024))
+
+        metadata_stderr = "Duration: 00:10:00.00, bitrate: 2500 kb/s\nStream #0:0: Video: h264, yuv420p, 1920x1080\n"
+        demux_stdout = "out_time_us=600000000\nout_time_us=-9223372036854775808\nprogress=end\n"
+        mock_subprocess.side_effect = [
+            (True, "", metadata_stderr, 1),
+            (True, demux_stdout, "", 0),
+        ]
+
+        assert processor.check_video_health(video) is True
+        assert processor.last_verdict is not None
+        assert processor.last_verdict.reason_code == "video_ok"
+
+    @patch("unpackr.core.video_processor.SubprocessSafety.run_with_timeout")
+    def test_duration_na_stream_with_valid_video_demux_succeeds(self, mock_subprocess, tmp_path):
+        processor = VideoProcessor(Config())
+        video = tmp_path / "live_capture.webm"
+        video.write_bytes(b"x" * (4 * 1024 * 1024))
+
+        metadata_stderr = "Duration: N/A, start: 0.000000, bitrate: N/A\nStream #0:0: Video: vp9, yuv420p, 1280x720\n"
+        mock_subprocess.side_effect = [
+            (True, "", metadata_stderr, 1),
+            (True, "out_time_us=45000000\nprogress=end\n", "", 0),
+        ]
+
+        assert processor.check_video_health(video) is True
+        assert processor.last_verdict is not None
+        assert processor.last_verdict.reason_code == "video_ok"
+
+    @patch("unpackr.core.video_processor.SubprocessSafety.run_with_timeout")
+    def test_filename_containing_corruption_word_does_not_fail_clean_demux(self, mock_subprocess, tmp_path):
+        processor = VideoProcessor(Config())
+        video = tmp_path / "Corrupted.Memory.2024.mkv"
+        video.write_bytes(b"x" * (190 * 1024 * 1024))
+
+        metadata_stderr = (
+            f"Input #0, matroska,webm, from '{video}':\n"
+            "  Duration: 00:10:00.00, bitrate: 2500 kb/s\n"
+            "  Stream #0:0: Video: h264, yuv420p, 1920x1080\n"
+        )
+        demux_stderr = f"Input #0, matroska,webm, from '{video}':\n[matroska @ 0x1] Packet banner for {video.name}\n"
+        mock_subprocess.side_effect = [
+            (True, "", metadata_stderr, 1),
+            (True, "out_time_us=600000000\nprogress=end\n", demux_stderr, 0),
+        ]
+
+        assert processor.check_video_health(video) is True
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

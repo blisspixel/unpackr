@@ -374,6 +374,33 @@ class TestConfigValidation:
         assert config.file_lock_wait_delay == 3
         assert config.archive_extraction_loop_limit == 250
 
+    def test_validate_tool_paths_ignores_cwd_binary(self, tmp_path, monkeypatch):
+        (tmp_path / ("mytool.exe" if __import__("os").name == "nt" else "mytool")).write_text("hijack")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PATH", "")
+        config = Config()
+        config.set("tool_paths", {"ffmpeg": ["mytool"]})
+
+        valid, errors = config.validate_tool_paths()
+        assert valid is False
+        assert "not found" in errors[0]
+
+    def test_validate_output_layout_templates_and_unknown_key_warnings(self):
+        bad_syntax = Config.validate_dict({"output_layout": "{title"})
+        assert bad_syntax[0] is False
+        assert "invalid format template" in bad_syntax[1][0]
+
+        bad_field = Config.validate_dict({"output_layout": "{title}/{nonexistent_field}"})
+        assert bad_field[0] is False
+        assert "unknown template field(s): nonexistent_field" in bad_field[1][0]
+
+        good_template = Config.validate_dict({"output_layout": "{kind_folder}/{title}/{name}{ext}"})
+        assert good_template[0] is True
+
+        warnings = Config.unknown_key_warnings({"settle_minutes": 10, "video_extnsions": []})
+        assert any("settle_minutes" in w for w in warnings)
+        assert any("video_extensions" in w for w in warnings)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

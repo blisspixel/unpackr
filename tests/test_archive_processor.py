@@ -761,5 +761,117 @@ class TestEdgeCases:
         assert processor.config is not None
 
 
+class TestArchiveSecurityRegressions:
+    """Regressions for archive comment separator bypass, zip bombs, and staging cleanup."""
+
+    def test_archive_comment_dashes_before_header_do_not_bypass_member_validation(self, tmp_path):
+        processor = ArchiveProcessor(Config())
+        archive = tmp_path / "comment_bypass.rar"
+        archive.write_bytes(b"rar")
+        listing = (
+            "Comment =\n"
+            "-----\n"
+            "-----\n"
+            "   Date      Time    Attr         Size   Compressed  Name\n"
+            "------------------- ----- ------------ ------------  ------------------------\n"
+            "2026-01-01 00:00:00 ....A          100           50  ../outside.exe\n"
+            "------------------- ----- ------------ ------------  ------------------------\n"
+        )
+
+        def fake(*_args, **kwargs):
+            for line in listing.splitlines():
+                if kwargs["line_handler"](line) is False:
+                    return False, "", -2
+            return True, "", 0
+
+        with patch("unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler", side_effect=fake):
+            assert processor._validate_archive_paths(archive, tmp_path, ["7z"]) is False
+
+    def test_lowercase_l_attribute_rejected_as_symlink(self, tmp_path):
+        processor = ArchiveProcessor(Config())
+        archive = tmp_path / "sym.zip"
+        archive.write_bytes(b"zip")
+        listing = (
+            "   Date      Time    Attr         Size   Compressed  Name\n"
+            "------------------- ----- ------------ ------------  ------------------------\n"
+            "2026-01-01 00:00:00 l....          100           50  payload\n"
+            "------------------- ----- ------------ ------------  ------------------------\n"
+        )
+
+        def fake(*_args, **kwargs):
+            for line in listing.splitlines():
+                if kwargs["line_handler"](line) is False:
+                    return False, "", -2
+            return True, "", 0
+
+        with patch("unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler", side_effect=fake):
+            assert processor._validate_archive_paths(archive, tmp_path, ["7z"]) is False
+
+    def test_zip_bomb_entry_and_ratio_limits_block_archive(self, tmp_path):
+        cfg = Config()
+        cfg.set("max_archive_entries", 3)
+        processor = ArchiveProcessor(cfg)
+        archive = tmp_path / "many.zip"
+        archive.write_bytes(b"z" * 1024)
+        listing = "\n".join(f"2026-01-01 00:00:00 ....A 10 1 f{i}.txt" for i in range(4))
+
+        def fake(*_args, **kwargs):
+            for line in listing.splitlines():
+                if kwargs["line_handler"](line) is False:
+                    return False, "", -2
+            return True, "", 0
+
+        with patch("unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler", side_effect=fake):
+            assert processor._validate_archive_paths(archive, tmp_path, ["7z"]) is False
+            assert processor._last_path_check == "archive_bomb_limit"
+
+        cfg2 = Config()
+        cfg2.set("max_decompression_ratio", 50)
+        proc2 = ArchiveProcessor(cfg2)
+        small_arc = tmp_path / "bomb.rar"
+        small_arc.write_bytes(b"x" * 1024)
+        big_listing = f"2026-01-01 00:00:00 ....A {2 * 1024**3} 512 huge.mkv\n"
+
+        def fake_big(*_args, **kwargs):
+            for line in big_listing.splitlines():
+                if kwargs["line_handler"](line) is False:
+                    return False, "", -2
+            return True, "", 0
+
+        with patch("unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler", side_effect=fake_big):
+            assert proc2._validate_archive_paths(small_arc, tmp_path, ["7z"]) is False
+            assert proc2._last_path_check == "archive_bomb_limit"
+
+        # Multi-volume set with total compressed size keeps ratio under limit
+        with patch("unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler", side_effect=fake_big):
+            assert (
+                proc2._validate_archive_paths(small_arc, tmp_path, ["7z"], compressed_bytes=100 * 1024 * 1024) is True
+            )
+
+    def test_cleanup_stage_dir_removes_readonly_and_symlinks_without_following(self, tmp_path):
+        import os
+        from unpackr.core.archive_processor import _cleanup_stage_dir
+
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        keep_file = outside / "precious.mkv"
+        keep_file.write_text("keep")
+
+        stage = tmp_path / ".unpackr-x-test"
+        stage.mkdir()
+        ro_file = stage / "readonly.bin"
+        ro_file.write_text("ro")
+        os.chmod(ro_file, 0o444)
+
+        try:
+            (stage / "dir_link").symlink_to(outside, target_is_directory=True)
+        except OSError, NotImplementedError:
+            pass
+
+        _cleanup_stage_dir(stage)
+        assert not stage.exists()
+        assert keep_file.read_text() == "keep"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
