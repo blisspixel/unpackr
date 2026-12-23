@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -108,7 +109,7 @@ class TestVerificationLedger:
         assert ledger.record(vid, verdict="healthy") is True
         entry = ledger.lookup(vid)
         assert entry is not None and entry.verdict == "healthy"
-        with sqlite3.connect(str(db_path)) as conn:
+        with closing(sqlite3.connect(str(db_path))) as conn:
             assert conn.execute("SELECT COUNT(*) FROM verified_videos").fetchone()[0] == 1
 
     def test_refuses_symlinked_ledger(self, tmp_path: Path) -> None:

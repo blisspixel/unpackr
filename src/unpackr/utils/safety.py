@@ -279,39 +279,45 @@ def _sample_io_total(pid: int | None) -> int:
 def _drain_stream(stream: Any, chunks: list[str], byte_counter: list[int], lock: threading.Lock) -> None:
     if stream is None:
         return
-    raw = getattr(stream, "buffer", None)
-    if raw is not None and callable(getattr(raw, "read1", None)):
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    try:
+        raw = getattr(stream, "buffer", None)
+        if raw is not None and callable(getattr(raw, "read1", None)):
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            try:
+                while True:
+                    data = raw.read1(4096)
+                    if not data:
+                        tail = decoder.decode(b"", final=True)
+                        if tail:
+                            chunks.append(tail)
+                        break
+                    text = decoder.decode(data, final=False)
+                    if text:
+                        chunks.append(text)
+                    with lock:
+                        byte_counter[0] += len(data)
+            except Exception:
+                return
+            return
+
+        read_fn = getattr(stream, "readline", None) or getattr(stream, "read", None)
+        if not callable(read_fn):
+            return
         try:
             while True:
-                data = raw.read1(4096)
-                if not data:
-                    tail = decoder.decode(b"", final=True)
-                    if tail:
-                        chunks.append(tail)
+                chunk = read_fn()
+                if not chunk:
                     break
-                text = decoder.decode(data, final=False)
-                if text:
-                    chunks.append(text)
+                chunks.append(str(chunk))
                 with lock:
-                    byte_counter[0] += len(data)
+                    byte_counter[0] += len(str(chunk))
         except Exception:
             return
-        return
-
-    read_fn = getattr(stream, "readline", None) or getattr(stream, "read", None)
-    if not callable(read_fn):
-        return
-    try:
-        while True:
-            chunk = read_fn()
-            if not chunk:
-                break
-            chunks.append(str(chunk))
-            with lock:
-                byte_counter[0] += len(str(chunk))
-    except Exception:
-        return
+    finally:
+        close_fn = getattr(stream, "close", None)
+        if callable(close_fn):
+            with suppress(Exception):
+                close_fn()
 
 
 class SafetyLimits:
