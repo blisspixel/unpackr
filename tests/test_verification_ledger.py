@@ -296,3 +296,32 @@ class TestVHealthIncrementalAndHardlinks:
         summary2 = json.loads(capsys.readouterr().out)
         assert summary2["counts"]["reused_from_ledger"] == 2
         assert summary2["counts"]["checked_fresh"] == 0
+
+    def test_transient_operational_error_does_not_quarantine_healthy_ledger(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "ledger.sqlite3"
+        ledger = VerificationLedger(db_path)
+        vid = _make_fake_video(tmp_path / "lib" / "movie.mkv")
+        assert ledger.record(vid, verdict="healthy", resolution=(1920, 1080)) is True
+
+        def busy_open(_self):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(ledger, "_open_connection", lambda: busy_open(ledger))
+        assert ledger.lookup(vid) is None
+        assert db_path.exists()
+        assert list(tmp_path.glob("ledger.sqlite3.corrupt.*")) == []
+
+    def test_refuses_symlinked_wal_sidecar(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "ledger.sqlite3"
+        target = tmp_path / "outside.wal"
+        target.write_bytes(b"")
+        wal_link = Path(f"{db_path}-wal")
+        try:
+            wal_link.symlink_to(target)
+        except OSError, NotImplementedError:
+            pytest.skip("symlinks unavailable in this environment")
+        ledger = VerificationLedger(db_path)
+        vid = _make_fake_video(tmp_path / "vid.mkv")
+        assert ledger.record(vid, verdict="healthy") is False

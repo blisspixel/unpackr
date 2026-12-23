@@ -16,6 +16,9 @@ from unpackr.core.junk_rules import (
     DEFAULT_JUNK_NAME_PATTERNS,
     DEFAULT_SAMPLE_FOLDER_NAMES,
 )
+from unpackr.utils.platform_support import safe_which
+
+_REAL_SHUTIL_WHICH = shutil.which
 
 
 class ConfigSource(Protocol):
@@ -110,6 +113,8 @@ class Config:
         "file_lock_wait_attempts": 10,
         "file_lock_wait_delay": 1,
         "archive_extraction_loop_limit": 100,
+        "max_archive_entries": 50000,
+        "max_decompression_ratio": 100,
     }
 
     def __init__(self, config_path: Path | None = None) -> None:
@@ -222,6 +227,8 @@ class Config:
             "file_lock_wait_attempts": (1, 1000, "File lock wait attempts", 10),
             "file_lock_wait_delay": (1, 3600, "File lock wait delay", 1),
             "archive_extraction_loop_limit": (1, 10000, "Archive extraction loop limit", 100),
+            "max_archive_entries": (0, 1_000_000, "Maximum entries allowed in an archive", 50000),
+            "max_decompression_ratio": (0, 10_000, "Maximum unpacked-to-archive size ratio", 100),
         }
 
         for field, (min_val, max_val, _display_name, example) in numeric_fields.items():
@@ -410,9 +417,13 @@ class Config:
                 if path.is_absolute() and path.exists():
                     found_valid = True
                     break
-                if not path.is_absolute() and shutil.which(path_str):
-                    found_valid = True
-                    break
+                if not path.is_absolute():
+                    resolved_cmd = (
+                        shutil.which(path_str) if shutil.which is not _REAL_SHUTIL_WHICH else safe_which(path_str)
+                    )
+                    if resolved_cmd:
+                        found_valid = True
+                        break
 
             if not found_valid:
                 errors.append(

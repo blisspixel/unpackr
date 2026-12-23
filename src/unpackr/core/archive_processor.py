@@ -7,9 +7,11 @@ import logging
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,7 +32,6 @@ from unpackr.utils.defensive import StateValidator
 from unpackr.utils.error_messages import log_error
 from unpackr.utils.filesystem_policy import (
     containment_violation,
-    delete_tree_safely,
     is_linklike,
     normalize_member_path,
 )
@@ -311,9 +312,60 @@ _SEVENZIP_DIAGNOSTIC_PREFIXES = (
 _SEVENZIP_ENTRY_RE = re.compile(
     r"^(?:\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}|\s{19})\s+(?P<attr>[A-Za-z. ]{5})\s+(?P<rest>.*)$"
 )
+_SEVENZIP_HEADER_RE = re.compile(r"^\s*Date\s+Time\s+Attr\s+Size\s+(?:Compressed\s+)?Name\s*$")
 _SEVENZIP_SEPARATOR_RE = re.compile(r"^\s*-{5,}(?:\s+-{3,})*\s*$")
 _SEVENZIP_REST_RE = re.compile(r"^(?P<size>\d+)(?:\s+(?P<comp>\d+))?\s+(?P<name>.+)$")
 _LOOKS_LIKE_DRIVE_PATH = re.compile(r"^[a-zA-Z]:[\\/]")
+_BOMB_RATIO_MIN_UNPACKED_BYTES = 1024 * 1024 * 1024  # 1 GiB
+
+
+def _cleanup_stage_dir(stage_dir: Path) -> None:
+    """Remove a temporary extraction staging directory, unlinking links and clearing read-only flags."""
+    if not os.path.lexists(stage_dir):
+        return
+    if is_linklike(stage_dir):
+        with suppress(OSError):
+            os.unlink(stage_dir)
+        return
+    try:
+        with os.scandir(stage_dir) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                if is_linklike(child):
+                    try:
+                        os.unlink(child)
+                    except OSError:
+                        with suppress(OSError):
+                            os.rmdir(child)
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    _cleanup_stage_dir(child)
+                    continue
+                try:
+                    os.unlink(child)
+                except PermissionError:
+                    with suppress(OSError):
+                        os.chmod(child, stat.S_IWRITE | stat.S_IREAD)
+                        os.unlink(child)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    try:
+        os.rmdir(stage_dir)
+    except PermissionError:
+        with suppress(OSError):
+            os.chmod(stage_dir, 0o700)
+            os.rmdir(stage_dir)
+    except OSError:
+        pass
+
+
+def _int_config(config: ConfigSource, key: str, default: int) -> int:
+    value = config.get(key, default)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return default
 
 
 def _has_dangerous_segment(member_path: str, dangerous: set[str]) -> bool:
@@ -900,7 +952,11 @@ class ArchiveProcessor:
 
         # SECURITY: Check archive contents for path traversal before extraction
         self._reset_path_check()
-        if self._validate_archive_paths(archive_file, folder, sevenzip_cmd):
+        try:
+            compressed_bytes = sum(v.stat().st_size for v in archive_set.volumes) if archive_set.volumes else None
+        except OSError:
+            compressed_bytes = None
+        if self._validate_archive_paths(archive_file, folder, sevenzip_cmd, compressed_bytes=compressed_bytes):
             return None
         path_ev = self._last_path_evidence
         if self._last_path_check in ("archive_password", "archive_unlistable"):
@@ -952,6 +1008,19 @@ class ArchiveProcessor:
                 location=archive_file.parent,
             )
             return outcome("blocked", "archive_dangerous_member", "contains an executable, script or shortcut", path_ev)
+        if self._last_path_check == "archive_bomb_limit":
+            detail = (
+                path_ev.matched_line
+                if path_ev and path_ev.matched_line
+                else "archive exceeds entry or decompression-ratio safety limits"
+            )
+            log_error(
+                what_failed=f"SECURITY: Blocked {archive_file.name}",
+                reason=detail,
+                action="Archive exceeds extraction safety limits; inspect manually",
+                location=archive_file.parent,
+            )
+            return outcome("blocked", "archive_bomb_limit", detail, path_ev)
         log_error(
             what_failed=f"SECURITY: Blocked {archive_file.name}",
             reason="Archive contains unsafe paths (path traversal attempt)",
@@ -1048,11 +1117,7 @@ class ArchiveProcessor:
                     )
                     return outcome("extracted", "archive_extracted", f"{file_size_mb:.1f}MiB in {elapsed:.1f}s")
             finally:
-                if os.path.lexists(stage_dir):
-                    try:
-                        delete_tree_safely(stage_dir)
-                    except OSError:
-                        shutil.rmtree(stage_dir, ignore_errors=True)
+                _cleanup_stage_dir(stage_dir)
 
             end_reason = infer_end_reason(
                 self.process_tracker,
@@ -1369,7 +1434,14 @@ class ArchiveProcessor:
                 logging.error(f"Failed to remove file {file}: {e}")
                 return
 
-    def _validate_archive_paths(self, archive_file: Path, target_folder: Path, sevenzip_cmd: list[str]) -> bool:
+    def _validate_archive_paths(
+        self,
+        archive_file: Path,
+        target_folder: Path,
+        sevenzip_cmd: list[str],
+        *,
+        compressed_bytes: int | None = None,
+    ) -> bool:
         """
         Validate all paths in archive to prevent path traversal attacks.
 
@@ -1383,6 +1455,7 @@ class ArchiveProcessor:
             archive_file: Archive file to validate
             target_folder: Intended extraction directory
             sevenzip_cmd: 7z command to use for listing
+            compressed_bytes: Total compressed size across archive volumes for ratio checks
 
         Returns:
             True if archive is safe to extract, False if malicious paths detected
@@ -1400,6 +1473,12 @@ class ArchiveProcessor:
             name_col: list[int] = []
             sep_count = [0]
             unpacked_state: dict[str, int] = {"bytes": 0, "entries": 0}
+            max_entries = _int_config(self.config, "max_archive_entries", 50000)
+            max_ratio = _int_config(self.config, "max_decompression_ratio", 100)
+            archive_size_bytes = compressed_bytes if compressed_bytes is not None and compressed_bytes > 0 else 0
+            if archive_size_bytes <= 0:
+                with suppress(OSError):
+                    archive_size_bytes = archive_file.stat().st_size
 
             def check_line(line: str) -> bool:
                 stripped = line.strip()
@@ -1409,11 +1488,13 @@ class ArchiveProcessor:
                 # or "---" can never bypass containment or dangerous-extension validation.
                 entry_match = _SEVENZIP_ENTRY_RE.match(line)
                 if entry_match is None or sep_count[0] >= 2:
-                    if "Date" in line and "Name" in line and "Attr" in line:
+                    if _SEVENZIP_HEADER_RE.match(line) or ("Date" in line and "Name" in line and "Attr" in line):
                         name_col[:] = [line.index("Name")]
+                        sep_count[0] = 0
                         return True
                     if _SEVENZIP_SEPARATOR_RE.match(line):
-                        sep_count[0] += 1
+                        if name_col:
+                            sep_count[0] += 1
                         return True
                     # Only inspect non-entry diagnostic lines for password errors so a member
                     # filename containing "wrong password" cannot trigger a false positive.
@@ -1423,7 +1504,7 @@ class ArchiveProcessor:
                     return True
 
                 attr = entry_match.group("attr")
-                if "L" in attr:
+                if "l" in attr.lower():
                     unsafe["reason"] = f"symlink/reparse member in archive ({stripped[:120]})"
                     return False
 
@@ -1431,9 +1512,27 @@ class ArchiveProcessor:
                 rest_parts = rest.split()
                 if not rest_parts:
                     return True
+                unpacked_state["entries"] += 1
+                if max_entries > 0 and unpacked_state["entries"] > max_entries:
+                    unsafe["reason"] = (
+                        f"archive entry count exceeds safety limit ({unpacked_state['entries']} > {max_entries})"
+                    )
+                    unsafe["bomb"] = "1"
+                    return False
                 if rest_parts[0].isdigit():
                     unpacked_state["bytes"] += int(rest_parts[0])
-                    unpacked_state["entries"] += 1
+                    if (
+                        max_ratio > 0
+                        and archive_size_bytes > 0
+                        and unpacked_state["bytes"] > _BOMB_RATIO_MIN_UNPACKED_BYTES
+                        and (unpacked_state["bytes"] / archive_size_bytes) > max_ratio
+                    ):
+                        ratio = unpacked_state["bytes"] / archive_size_bytes
+                        unsafe["reason"] = (
+                            f"archive decompression ratio {ratio:.1f}x exceeds safety limit ({max_ratio}x)"
+                        )
+                        unsafe["bomb"] = "1"
+                        return False
 
                 # Use fixed Name column only when Size/Compressed did not overflow into it;
                 # otherwise parse Size/Compressed/Name from `rest` so >12-digit sizes cannot
@@ -1485,7 +1584,9 @@ class ArchiveProcessor:
 
             if unsafe:
                 logging.error(f"SECURITY: Archive contains {unsafe['reason']}")
-                if unsafe.get("dangerous"):
+                if unsafe.get("bomb"):
+                    self._last_path_check = "archive_bomb_limit"
+                elif unsafe.get("dangerous"):
                     self._last_path_check = "archive_dangerous_member"
                 self._last_path_evidence = ToolEvidence(
                     "7z", code, "exit", "not_judged", unsafe["reason"], list_elapsed

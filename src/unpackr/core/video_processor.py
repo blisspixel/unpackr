@@ -134,14 +134,27 @@ def parse_ffmpeg_duration(stderr: str) -> float | None:
     return None
 
 
+_INPUT_HEADER_LINE_RE = re.compile(r"(?im)^Input #\d+,.*?\bfrom\s+'[^']*':?\s*$")
+
+
+def _strip_input_path_from_stderr(stderr: str, video_file: Path) -> str:
+    """Remove echoed input paths/filenames from ffmpeg stderr before keyword checks."""
+    cleaned = _INPUT_HEADER_LINE_RE.sub("", stderr or "")
+    for token in (str(video_file), video_file.name):
+        if token:
+            cleaned = re.sub(re.escape(token), "<input>", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
 def parse_progress_seconds(stdout: str) -> float | None:
     """Return the last media position reported by ffmpeg -progress, in seconds."""
     last: float | None = None
     for line in stdout.splitlines():
         key, _, value = line.partition("=")
-        if key in ("out_time_us", "out_time_ms") and value.strip().lstrip("-").isdigit():
-            # ffmpeg reports both keys in microseconds.
-            last = int(value.strip()) / 1_000_000
+        raw = value.strip()
+        if key in ("out_time_us", "out_time_ms") and raw.isdigit():
+            # ffmpeg reports both keys in microseconds; negative sentinels (AV_NOPTS_VALUE) are ignored.
+            last = int(raw) / 1_000_000
     return last
 
 
@@ -408,21 +421,20 @@ class VideoProcessor:
             duration_seconds = parse_ffmpeg_duration(stderr)
             bitrate_kbps = None
             resolution: Resolution = None  # (width, height)
+            has_video_stream = False
             for line in stderr.split("\n"):
                 if "bitrate:" in line:
                     with contextlib.suppress(ValueError, IndexError):
                         bitrate_kbps = float(line.split("bitrate:")[1].strip().split()[0])
-                if (
-                    resolution is None
-                    and "Stream" in line
-                    and "Video:" in line
-                    and "(attached pic)" not in line.lower()
-                ):
-                    match = re.search(r"(\d{3,5})x(\d{3,5})", line)
-                    if match:
-                        resolution = (int(match.group(1)), int(match.group(2)))
+                if "Stream" in line and "Video:" in line and "(attached pic)" not in line.lower():
+                    has_video_stream = True
+                    if resolution is None:
+                        match = re.search(r"(\d{3,5})x(\d{3,5})", line)
+                        if match:
+                            resolution = (int(match.group(1)), int(match.group(2)))
 
-            if not duration_seconds:
+            allow_na_duration = (not duration_seconds) and has_video_stream and ("duration: n/a" in stderr.lower())
+            if not duration_seconds and not allow_na_duration:
                 stderr_summary = _summarize_ffmpeg_stderr(stderr)
                 if not stderr_summary:
                     ev = ToolEvidence("ffmpeg", meta_code, meta_end, "not_judged", "no ffmpeg metadata output")
@@ -450,10 +462,11 @@ class VideoProcessor:
                     resolution,
                 )
 
-            preview = self.classify_preview(duration_seconds)
-            if preview is not None:
-                logging.info(f"Preview or sample video: {video_file.name} ({preview.detail})")
-                return self._fail(preview, check_quality, resolution)
+            if duration_seconds:
+                preview = self.classify_preview(duration_seconds)
+                if preview is not None:
+                    logging.info(f"Preview or sample video: {video_file.name} ({preview.detail})")
+                    return self._fail(preview, check_quality, resolution)
 
             # Step 2: demux the first video stream to the end. -progress reports how far
             # the stream actually reaches, which exposes files cut short even when ffmpeg
@@ -517,7 +530,7 @@ class VideoProcessor:
                     resolution,
                 )
 
-            stderr_lower = (stderr or "").lower()
+            stderr_lower = _strip_input_path_from_stderr(stderr or "", video_file).lower()
             if not success or code != 0:
                 for keyword in CORRUPTION_INDICATORS:
                     if keyword in stderr_lower:
@@ -581,28 +594,45 @@ class VideoProcessor:
                         resolution,
                     )
 
-            declared_duration = duration_seconds
-            avi_duration = parse_avi_header_duration(video_file)
-            if avi_duration is not None and avi_duration > declared_duration:
-                declared_duration = avi_duration
-
             reached = parse_progress_seconds(stdout or "")
-            if (
-                reached is not None
-                and reached < declared_duration * TRUNCATION_MIN_RATIO
-                and declared_duration - reached > TRUNCATION_MIN_GAP_SECONDS
-            ):
-                detail = f"stream ends at {reached:.1f}s of a declared {declared_duration:.1f}s"
-                log_error(
-                    what_failed=f"Video appears truncated: {video_file.name}",
-                    reason=detail,
-                    action="Re-extract archive or re-download file",
-                    location=video_file.parent,
-                )
-                ev = ToolEvidence("ffmpeg", code, demux_end, "positive_damage", detail)
-                return self._fail(
-                    VideoVerdict(False, "truncated", "video_truncated", detail, evidence=ev), check_quality, resolution
-                )
+            if allow_na_duration or not duration_seconds:
+                if reached is None or reached <= 0:
+                    ev = ToolEvidence("ffmpeg", code, demux_end, "positive_damage", "no readable duration")
+                    return self._fail(
+                        VideoVerdict(False, "corrupt", "video_duration_missing", "no readable duration", evidence=ev),
+                        check_quality,
+                        resolution,
+                    )
+                preview = self.classify_preview(reached)
+                if preview is not None:
+                    logging.info(f"Preview or sample video: {video_file.name} ({preview.detail})")
+                    return self._fail(preview, check_quality, resolution)
+                effective_duration = reached
+            else:
+                declared_duration = duration_seconds
+                avi_duration = parse_avi_header_duration(video_file)
+                if avi_duration is not None and avi_duration > declared_duration:
+                    declared_duration = avi_duration
+
+                if (
+                    reached is not None
+                    and reached < declared_duration * TRUNCATION_MIN_RATIO
+                    and declared_duration - reached > TRUNCATION_MIN_GAP_SECONDS
+                ):
+                    detail = f"stream ends at {reached:.1f}s of a declared {declared_duration:.1f}s"
+                    log_error(
+                        what_failed=f"Video appears truncated: {video_file.name}",
+                        reason=detail,
+                        action="Re-extract archive or re-download file",
+                        location=video_file.parent,
+                    )
+                    ev = ToolEvidence("ffmpeg", code, demux_end, "positive_damage", detail)
+                    return self._fail(
+                        VideoVerdict(False, "truncated", "video_truncated", detail, evidence=ev),
+                        check_quality,
+                        resolution,
+                    )
+                effective_duration = duration_seconds
 
             is_low_quality = False
             quality_reason: str | None = None
@@ -628,18 +658,20 @@ class VideoProcessor:
             if ffmpeg_note:
                 logging.warning(f"Video passed demux with ffmpeg messages: {video_file.name} ({ffmpeg_note})")
             verdict_detail = (
-                f"{duration_seconds:.1f}s; ffmpeg stderr: {ffmpeg_note}" if ffmpeg_note else f"{duration_seconds:.1f}s"
+                f"{effective_duration:.1f}s; ffmpeg stderr: {ffmpeg_note}"
+                if ffmpeg_note
+                else f"{effective_duration:.1f}s"
             )
 
             quality_suffix = f" - {quality_reason}" if quality_reason else ""
             logging.info(
                 f"Video health check PASSED: {video_file.name} ({file_size_mb:.1f}MB, "
-                f"{duration_seconds:.1f}s){quality_suffix}"
+                f"{effective_duration:.1f}s){quality_suffix}"
             )
             self.last_verdict = VideoVerdict(True, "healthy", "video_ok", verdict_detail)
 
             # Register validated video with ValidationCache to prevent accidental deletion
-            metadata: dict[str, Any] = {"size_mb": file_size_mb, "duration_s": duration_seconds}
+            metadata: dict[str, Any] = {"size_mb": file_size_mb, "duration_s": effective_duration}
             if check_quality:
                 metadata["resolution"] = resolution
             decision = ValidationDecision.FAIL_LOW_QUALITY if is_low_quality else ValidationDecision.PASS

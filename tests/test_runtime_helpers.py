@@ -2,8 +2,8 @@
 
 import io
 import shutil
-import subprocess
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -223,7 +223,7 @@ def test_resolve_cli_presentation_handles_missing_arg_fields(monkeypatch):
 
 
 def test_configure_windows_console_utf8_uses_reconfigure_branch(monkeypatch):
-    calls = {"stdout": None, "stderr": None, "argv": None}
+    calls: dict[str, object] = {"stdout": None, "stderr": None, "output_cp": None, "input_cp": None}
 
     class DummyStream:
         def __init__(self, name):
@@ -233,20 +233,23 @@ def test_configure_windows_console_utf8_uses_reconfigure_branch(monkeypatch):
         def reconfigure(self, encoding=None):
             calls[self.name] = encoding
 
-    def fake_run(argv, **_kwargs):
-        calls["argv"] = list(argv)
-        return subprocess.CompletedProcess(argv, 0)
+    fake_kernel32 = SimpleNamespace(
+        SetConsoleOutputCP=lambda cp: calls.__setitem__("output_cp", cp) or 1,
+        SetConsoleCP=lambda cp: calls.__setitem__("input_cp", cp) or 1,
+    )
+    import ctypes
 
     monkeypatch.setattr(cli_runtime.sys, "platform", "win32")
     monkeypatch.setattr(cli_runtime.sys, "stdout", DummyStream("stdout"))
     monkeypatch.setattr(cli_runtime.sys, "stderr", DummyStream("stderr"))
-    monkeypatch.setattr(cli_runtime.subprocess, "run", fake_run)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=fake_kernel32), raising=False)
 
     cli_runtime.configure_windows_console_utf8()
 
     assert calls["stdout"] == "utf-8"
     assert calls["stderr"] == "utf-8"
-    assert calls["argv"] == ["chcp", "65001"]
+    assert calls["output_cp"] == 65001
+    assert calls["input_cp"] == 65001
 
 
 def test_configure_windows_console_utf8_swallow_errors(monkeypatch):
@@ -272,18 +275,19 @@ def test_configure_windows_console_utf8_codecs_writer_fallback(monkeypatch):
         def __init__(self):
             self.buffer = io.BytesIO()
 
-    calls = {"argv": None}
+    calls: list[tuple[str, int]] = []
+    fake_kernel32 = SimpleNamespace(
+        SetConsoleOutputCP=lambda cp: calls.append(("out", cp)) or 1,
+        SetConsoleCP=lambda cp: calls.append(("in", cp)) or 1,
+    )
+    import ctypes
+
     monkeypatch.setattr(cli_runtime.sys, "platform", "win32")
     monkeypatch.setattr(cli_runtime.sys, "stdout", StreamNoReconfigure())
     monkeypatch.setattr(cli_runtime.sys, "stderr", StreamNoReconfigure())
-
-    def fake_run(argv, **_kwargs):
-        calls["argv"] = list(argv)
-        return subprocess.CompletedProcess(argv, 0)
-
-    monkeypatch.setattr(cli_runtime.subprocess, "run", fake_run)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=fake_kernel32), raising=False)
 
     cli_runtime.configure_windows_console_utf8()
 
-    assert calls["argv"] == ["chcp", "65001"]
+    assert calls == [("out", 65001), ("in", 65001)]
     assert hasattr(cli_runtime.sys.stdout, "write")

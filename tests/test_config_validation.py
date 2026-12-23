@@ -374,6 +374,17 @@ class TestConfigValidation:
         assert config.file_lock_wait_delay == 3
         assert config.archive_extraction_loop_limit == 250
 
+    def test_validate_tool_paths_ignores_cwd_binary(self, tmp_path, monkeypatch):
+        (tmp_path / ("mytool.exe" if __import__("os").name == "nt" else "mytool")).write_text("hijack")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PATH", "")
+        config = Config()
+        config.set("tool_paths", {"ffmpeg": ["mytool"]})
+
+        valid, errors = config.validate_tool_paths()
+        assert valid is False
+        assert "not found" in errors[0]
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

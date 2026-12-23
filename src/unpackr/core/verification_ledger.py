@@ -23,6 +23,21 @@ from unpackr.utils.platform_support import user_state_dir
 
 RULES_VERSION = 1
 
+_CORRUPT_SQLITE_ERROR_CODES = frozenset({11, 26})  # SQLITE_CORRUPT, SQLITE_NOTADB
+_CORRUPTION_PHRASES = ("malformed", "not a database", "file is encrypted", "corrupt")
+
+
+def _is_corruption_error(exc: sqlite3.DatabaseError) -> bool:
+    """Distinguish database corruption from transient lock, busy, or I/O OperationalError."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return True
+    errcode = getattr(exc, "sqlite_errorcode", None)
+    if errcode in _CORRUPT_SQLITE_ERROR_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(phrase in msg for phrase in _CORRUPTION_PHRASES)
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS verified_videos (
     path TEXT PRIMARY KEY,
@@ -152,6 +167,11 @@ class VerificationLedger:
             if is_linklike(self.path.parent) or is_linklike(self.path):
                 logging.warning(f"Refusing verification ledger with symlink path: {self.path}")
                 return False
+            for sidecar_ext in ("-wal", "-shm"):
+                sidecar = Path(f"{self.path}{sidecar_ext}")
+                if is_linklike(sidecar):
+                    logging.warning(f"Refusing verification ledger with symlink sidecar: {sidecar}")
+                    return False
             if create_parent:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 if is_linklike(self.path.parent):
@@ -203,10 +223,12 @@ class VerificationLedger:
             try:
                 return self._open_connection()
             except sqlite3.DatabaseError as e:
-                if attempt == 0:
-                    logging.warning(f"Verification ledger database error ({e}); rebuilding clean database")
+                if _is_corruption_error(e) and attempt == 0:
+                    logging.warning(f"Verification ledger corrupt ({e}); rebuilding clean database")
                     self._quarantine_corrupt()
                     continue
+                if not _is_corruption_error(e):
+                    logging.warning(f"Verification ledger unavailable ({e}); skipping cache for this run")
                 return None
             except OSError as e:
                 logging.warning(f"Could not open verification ledger {self.path}: {e}")
@@ -248,10 +270,12 @@ class VerificationLedger:
                 ).fetchall()
             except sqlite3.DatabaseError as e:
                 conn.close()
-                if attempt == 0:
+                if _is_corruption_error(e) and attempt == 0:
                     logging.warning(f"Verification ledger read failed ({e}); rebuilding clean database")
                     self._quarantine_corrupt()
                     continue
+                if not _is_corruption_error(e):
+                    logging.warning(f"Verification ledger read skipped ({e}); continuing without cache")
                 return {}
             finally:
                 with suppress(sqlite3.Error):
@@ -336,10 +360,12 @@ class VerificationLedger:
                 return True
             except sqlite3.DatabaseError as e:
                 conn.close()
-                if attempt == 0:
+                if _is_corruption_error(e) and attempt == 0:
                     logging.warning(f"Verification ledger write failed ({e}); rebuilding clean database")
                     self._quarantine_corrupt()
                     continue
+                if not _is_corruption_error(e):
+                    logging.warning(f"Verification ledger write skipped ({e})")
                 return False
             finally:
                 with suppress(sqlite3.Error):

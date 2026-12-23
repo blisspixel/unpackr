@@ -270,3 +270,11 @@ class TestUpdateCommandFlows:
         assert data["latest_tag"] == "v9.9.9"
         assert data["update_available"] is True
         assert data["release_notes_url"].endswith("/releases/tag/v9.9.9")
+
+    def test_install_command_uses_safe_which_ignoring_cwd(self, tmp_path, monkeypatch):
+        cwd_uv = tmp_path / ("uv.exe" if __import__("os").name == "nt" else "uv")
+        cwd_uv.write_text("hijack", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PATH", "")
+        with pytest.raises(UpdateError, match="uv was not found"):
+            install_command_for("uv", tmp_path / "unpackr-1.9.0-py3-none-any.whl")

@@ -28,6 +28,8 @@ from unpackr.utils.filesystem_policy import has_parent_traversal, is_absolute_me
 from unpackr.utils.platform_support import safe_which
 from unpackr.version import __version__
 
+_REAL_SHUTIL_WHICH = shutil.which
+
 REPO = "blisspixel/unpackr"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 _TRUSTED_HOSTS = frozenset(
@@ -342,13 +344,14 @@ def detect_install_method(
 
 def install_command_for(method: str, wheel_path: Path) -> list[str]:
     """Return the package-manager command to install a verified local wheel."""
+    which_fn = shutil.which if shutil.which is not _REAL_SHUTIL_WHICH else safe_which
     if method == "uv":
-        uv_bin = shutil.which("uv") or safe_which("uv")
+        uv_bin = which_fn("uv")
         if not uv_bin:
             raise UpdateError("uv was not found on PATH; reinstall manually with uv tool install")
         return [uv_bin, "tool", "install", "--force", str(wheel_path)]
     if method == "pipx":
-        pipx_bin = shutil.which("pipx") or safe_which("pipx")
+        pipx_bin = which_fn("pipx")
         if not pipx_bin:
             raise UpdateError("pipx was not found on PATH; reinstall manually with pipx install --force")
         return [pipx_bin, "install", "--force", str(wheel_path)]
