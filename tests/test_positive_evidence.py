@@ -254,8 +254,9 @@ def test_end_to_end_path_shims_hold_machine_failures_and_surface_positive_eviden
 if len(sys.argv) <= 1:
     sys.stdout.write("7-Zip 26.06 (x64)\\n")
     sys.exit(0)
+subcmd = sys.argv[1]
 args = " ".join(sys.argv[1:])
-if "l " in args:
+if subcmd == "l":
     if "unreadable.7z" in args:
         sys.stderr.write("System ERROR:\\nerrno=13 : Permission denied\\nERROR: unreadable.7z : Cannot open the file as archive\\n")
         sys.exit(2)
@@ -264,7 +265,7 @@ if "l " in args:
     sys.stdout.write("2026-01-01 00:00:00 ....A      2097152      1000000  movie.mkv\\n")
     sys.stdout.write("------------------- ----- ------------ ------------  ------------------------\\n")
     sys.exit(0)
-if "x " in args:
+if subcmd == "x":
     sys.stderr.write("ERROR: CRC Failed : movie.mkv\\n")
     sys.exit(2)
 sys.exit(0)
@@ -328,12 +329,13 @@ sys.exit(1)
         [sys.executable, "-m", "unpackr", "--source", str(src2), "--destination", str(dst2), "--json"],
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
         env=env,
         check=False,
     )
     assert res2.returncode == 0, res2.stderr
     data2 = json.loads(res2.stdout)
-    assert len(data2["damaged"]) == 1
+    assert len(data2["damaged"]) == 1, f"unexpected data2: {data2!r}\nstderr={res2.stderr!r}"
     corrupt_items = [it for it in data2["items"] if it["reason_code"] == "archive_corrupt"]
     assert len(corrupt_items) == 1
     assert corrupt_items[0]["action"] == "deleted"

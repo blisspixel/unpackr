@@ -552,6 +552,8 @@ class SubprocessSafety:
         if not callable(poll_fn):
             try:
                 rc = process.wait(timeout=cap_seconds)
+                if managed.terminated or getattr(process_tracker, "cancellation_requested", False):
+                    return SubprocessMeta("cancel", time.monotonic() - start, 0.0, -1)
                 raw_rc = getattr(process, "returncode", None)
                 rc_int = raw_rc if isinstance(raw_rc, int) else (rc if isinstance(rc, int) else 0)
                 return SubprocessMeta("exit", time.monotonic() - start, 0.0, rc_int)
@@ -561,7 +563,7 @@ class SubprocessSafety:
                     process.wait(timeout=2)
                 return SubprocessMeta("cap", time.monotonic() - start, time.monotonic() - start, -1)
 
-        if getattr(process_tracker, "cancellation_requested", False):
+        if managed.terminated or getattr(process_tracker, "cancellation_requested", False):
             managed.terminate_group()
             with suppress(subprocess.TimeoutExpired, OSError):
                 process.wait(timeout=2)
@@ -571,6 +573,8 @@ class SubprocessSafety:
         quick_wait = min(0.05, max(0.001, cap_seconds))
         try:
             rc = process.wait(timeout=quick_wait)
+            if managed.terminated or getattr(process_tracker, "cancellation_requested", False):
+                return SubprocessMeta("cancel", time.monotonic() - start, 0.0, -1)
             rc_val = rc if isinstance(rc, int) else (getattr(process, "returncode", 0) or 0)
             rc_int = rc_val if isinstance(rc_val, int) else 0
             return SubprocessMeta("exit", time.monotonic() - start, 0.0, rc_int)
@@ -616,6 +620,8 @@ class SubprocessSafety:
             if rc_now is not None:
                 elapsed = time.monotonic() - start
                 max_idle = max(max_idle, time.monotonic() - last_progress)
+                if managed.terminated or getattr(process_tracker, "cancellation_requested", False):
+                    return SubprocessMeta("cancel", elapsed, max_idle, -1)
                 rc_now_int = rc_now if isinstance(rc_now, int) else 0
                 logging.debug(
                     f"[SAFETY] {operation} ended=exit code={rc_now_int} duration={elapsed:.2f}s max_idle={max_idle:.2f}s"

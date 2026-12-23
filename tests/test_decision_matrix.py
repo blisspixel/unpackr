@@ -306,12 +306,19 @@ class TestVideoHealthEarlyRejectMatrix:
     def processor(self):
         return VideoProcessor(Config())
 
-    def test_under_1mb_rejected(self, processor, tmp_path):
-        video = tmp_path / "tiny.mp4"
-        video.write_bytes(b"x" * (512 * 1024))
+    def test_empty_0_byte_rejected(self, processor, tmp_path):
+        video = tmp_path / "empty.mp4"
+        video.write_bytes(b"")
         assert processor.check_video_health(video) is False
 
-    def test_under_1mb_quality_tuple_rejected(self, processor, tmp_path):
-        video = tmp_path / "tiny.mp4"
-        video.write_bytes(b"x" * (512 * 1024))
+    def test_empty_0_byte_quality_tuple_rejected(self, processor, tmp_path):
+        video = tmp_path / "empty.mp4"
+        video.write_bytes(b"")
         assert processor.check_video_health(video, check_quality=True) == (False, False, None, None)
+
+    def test_under_1mb_not_rejected_for_size_alone(self, processor, tmp_path, monkeypatch):
+        video = tmp_path / "small_clip.mp4"
+        video.write_bytes(b"x" * (512 * 1024))
+        monkeypatch.setattr(processor, "_ffmpeg_cmd", lambda: ["__unpackr_absent_ffmpeg__"])
+        assert processor.check_video_health(video) is True
+        assert processor.check_video_health(video, check_quality=True) == (True, False, None, None)
