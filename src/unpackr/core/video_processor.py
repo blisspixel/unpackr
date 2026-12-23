@@ -282,16 +282,14 @@ class VideoProcessor:
         file_size_bytes = video_file.stat().st_size
         file_size_mb = file_size_bytes / (1024 * 1024)
 
-        if file_size_mb < 1:
+        if file_size_bytes == 0:
             log_error(
                 what_failed=f"Video file rejected: {video_file.name}",
-                reason=f"File too small ({file_size_mb:.2f}MB)",
+                reason="File is empty (0 bytes)",
                 action="Check if download completed or extraction failed",
                 location=video_file.parent,
             )
-            return self._fail(
-                VideoVerdict(False, "corrupt", "video_file_too_small", f"{file_size_mb:.2f}MB"), check_quality
-            )
+            return self._fail(VideoVerdict(False, "corrupt", "video_empty_file", "0 bytes (empty file)"), check_quality)
 
         try:
             ffmpeg_cmd = self._ffmpeg_cmd()

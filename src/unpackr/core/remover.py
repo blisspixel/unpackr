@@ -26,7 +26,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
-from unpackr.utils.filesystem_policy import delete_tree_safely, is_linklike
+from unpackr.utils.defensive import ErrorRecovery
+from unpackr.utils.filesystem_policy import delete_tree_safely, fsync_dir, is_linklike
 from unpackr.utils.presentation import format_bytes
 from unpackr.utils.trash import send_to_trash
 
@@ -136,6 +137,25 @@ class RunJournal:
         self.source_root = source_root
         # Test hook: names of the next operations that should raise OSError.
         self.failures: list[str] = []
+        self._synced_dirs: set[Path] = set()
+
+    def _ensure_dir_synced(self, directory: Path) -> None:
+        """Create ``directory`` if needed and sync newly created directory entries on POSIX."""
+        if directory in self._synced_dirs and directory.is_dir():
+            return
+        missing: list[Path] = []
+        cur = directory
+        while not os.path.lexists(cur) and cur != cur.parent:
+            missing.append(cur)
+            cur = cur.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        if missing:
+            fsync_dir(cur)
+            for created in reversed(missing):
+                fsync_dir(created)
+                self._synced_dirs.add(created)
+        else:
+            self._synced_dirs.add(directory)
 
     def _take(self, kind: str) -> bool:
         if self.failures and self.failures[0] == kind:
@@ -161,7 +181,7 @@ class RunJournal:
     def _atomic_write(self, path: Path, entry: dict[str, Any]) -> None:
         self._refuse_symlink(path.parent)
         self._refuse_symlink(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_dir_synced(path.parent)
         self._refuse_symlink(path.parent)
         temporary = path.with_name(path.name + ".tmp")
         self._refuse_symlink(temporary)
@@ -171,6 +191,7 @@ class RunJournal:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
+        fsync_dir(path.parent)
 
     def prepare(self, entry: dict[str, Any]) -> str:
         """Durably record an action before the bytes move. Raises if nothing was stored."""
@@ -183,7 +204,12 @@ class RunJournal:
             "id": action_id,
             "state": "prepared",
         }
-        self._atomic_write(self.pending_dir / f"{action_id}.json", record)
+        try:
+            self._atomic_write(self.pending_dir / f"{action_id}.json", record)
+        except RecoveryPrepareError:
+            raise
+        except OSError as exc:
+            raise RecoveryPrepareError(f"could not persist recovery record: {exc}") from exc
         return action_id
 
     def complete(self, action_id: str, entry: dict[str, Any]) -> None:
@@ -214,11 +240,14 @@ class RunJournal:
     def _append(self, entry: dict[str, Any]) -> None:
         self._refuse_symlink(self.path.parent)
         self._refuse_symlink(self.path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        existed = os.path.lexists(self.path)
+        self._ensure_dir_synced(self.path.parent)
         with open(self.path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        if not existed:
+            fsync_dir(self.path.parent)
 
     def write(self, entry: dict[str, Any]) -> None:
         """Append one completed record. Used by callers that already relocated nothing sensitive."""
@@ -427,6 +456,7 @@ class Remover:
                             raise
                 else:
                     shutil.move(str(path), str(target))
+                fsync_dir(target.parent)
             except Exception:
                 # Never discard target unless the source tree is proven intact (same file count).
                 if os.path.lexists(path) and os.path.lexists(target):
@@ -671,7 +701,13 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
                 continue
             if not dry_run:
                 src.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dst), str(src))
+                if dst.is_file() and not is_linklike(dst):
+                    if not ErrorRecovery.safe_move(dst, src):
+                        result.skipped.append(f"{label}: could not restore quarantined file from {dst}")
+                        continue
+                else:
+                    shutil.move(str(dst), str(src))
+                    fsync_dir(src.parent)
             result.restored.append(label)
         elif op == "moved" and dst is not None:
             if not _path_stays_within(src, source_resolved):
@@ -705,7 +741,9 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
                 continue
             if not dry_run:
                 src.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dst), str(src))
+                if not ErrorRecovery.safe_move(dst, src):
+                    result.skipped.append(f"{label}: could not restore moved file from {dst}")
+                    continue
             result.restored.append(label)
         elif op == "trashed":
             result.skipped.append(f"{label}: in the system trash; restore it from there")

@@ -39,20 +39,41 @@ class TestVideoHealthBasics:
         yield Path(temp)
         shutil.rmtree(temp, ignore_errors=True)
 
-    def test_file_too_small(self, processor, temp_dir):
-        """Test rejection of very small files (<1MB)."""
-        tiny_file = temp_dir / "tiny.mp4"
-        tiny_file.write_bytes(b"x" * 100)  # 100 bytes
+    def test_empty_file_rejected(self, processor, temp_dir):
+        """Test rejection of 0-byte empty files."""
+        empty_file = temp_dir / "empty.mp4"
+        empty_file.write_bytes(b"")
 
-        result = processor.check_video_health(tiny_file)
+        result = processor.check_video_health(empty_file)
         assert result is False
+        assert processor.last_verdict is not None
+        assert processor.last_verdict.reason_code == "video_empty_file"
 
-    def test_file_too_small_returns_quality_tuple(self, processor, temp_dir):
-        tiny_file = temp_dir / "tiny.mp4"
-        tiny_file.write_bytes(b"x" * 100)
+    def test_empty_file_returns_quality_tuple(self, processor, temp_dir):
+        empty_file = temp_dir / "empty.mp4"
+        empty_file.write_bytes(b"")
 
-        result = processor.check_video_health(tiny_file, check_quality=True)
+        result = processor.check_video_health(empty_file, check_quality=True)
         assert result == (False, False, None, None)
+
+    @patch("unpackr.core.video_processor.SubprocessSafety.run_with_timeout")
+    def test_small_valid_video_under_1mb_is_validated_and_accepted(self, mock_subprocess, processor, temp_dir):
+        """Valid videos under 1 MiB must be validated by ffmpeg instead of rejected on size."""
+        small_file = temp_dir / "small.mp4"
+        small_file.write_bytes(b"x" * (500 * 1024))  # ~488 KiB
+
+        metadata_stderr = """
+        Duration: 00:00:40.00, start: 0.000000, bitrate: 100 kb/s
+        Stream #0:0: Video: h264, yuv420p, 1280x720, 24 fps
+        """
+        mock_subprocess.side_effect = [
+            (True, "", metadata_stderr, 1),
+            (True, "out_time_us=40000000\n", "", 0),
+        ]
+
+        assert processor.check_video_health(small_file) is True
+        assert processor.last_verdict is not None
+        assert processor.last_verdict.reason_code == "video_ok"
 
     @patch("unpackr.core.video_processor.SubprocessSafety.run_with_timeout")
     def test_healthy_video(self, mock_subprocess, processor, temp_dir):

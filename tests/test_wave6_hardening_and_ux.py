@@ -155,12 +155,12 @@ class TestSecurityHardening:
         dst = tmp_path / "dst.mkv"
         src.write_bytes(b"video")
 
-        def move_then_crash(a: str, b: str) -> str:
+        def move_then_crash(a: Path, b: Path) -> bool:
             Path(b).write_bytes(Path(a).read_bytes())
             Path(a).unlink()
             raise OSError("simulated late error after move")
 
-        monkeypatch.setattr("shutil.move", move_then_crash)
+        monkeypatch.setattr(ErrorRecovery, "_relocate_to_temp", staticmethod(move_then_crash))
         ok = ErrorRecovery.safe_move(src, dst)
         assert ok is False
         # Data must survive either restored at src or preserved in the temp/dst file.
