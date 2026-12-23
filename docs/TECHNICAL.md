@@ -14,8 +14,11 @@ src/unpackr/
 |   |-- config.py
 |   |-- file_handler.py
 |   |-- logger.py
+|   |-- par2_index.py            # Pure-Python PAR 2.0 packet & SFV manifest parser
 |   |-- safety_invariants.py
 |   |-- structured_events.py
+|   |-- tool_evidence.py         # Positive damage evidence classification (I11)
+|   |-- verification_ledger.py   # SQLite WAL ledger for incremental vhealth
 |   |-- video_processor.py
 |   `-- write_activity.py
 |-- utils/
@@ -78,6 +81,9 @@ Why:
 - Fail-closed behavior for uncertain destructive operations
 - Three-state OS writer probes (`src/unpackr/core/write_activity.py`: Windows `CreateFileW`, Linux `/proc` fd/fdinfo scan, batched POSIX `psutil`) run unconditionally at preflight and mutation boundaries regardless of mtime age
 - Path and input validation before I/O operations
+- Positive damage evidence (Invariant I11 in `src/unpackr/core/tool_evidence.py` and `safety_invariants.py`)
+- Process-group / Job-Object supervision with stall detection and immediate first-`Ctrl+C` termination (`src/unpackr/utils/safety.py`)
+- Directory `fsync` and `EXDEV`-safe temp-copy durability (`filesystem_policy.py`, `defensive.py`)
 - Recursion/loop/runtime guards (`src/unpackr/utils/safety.py`)
 - Retry + backoff for transient lock/permission failures
 - Dry-run parity: decision logic is shared with live mode

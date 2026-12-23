@@ -4,7 +4,7 @@ Unpackr turns a messy downloads folder into a clean one: it keeps the good conte
 
 ## Version Focus
 
-- Current line: `1.9.x` (latest: `1.9.1`, December 2026) — first-class **Windows, Linux, and macOS**, Python `3.14` to `3.15`
+- Current line: `1.10.x` (latest: `1.10.0`, December 2026) — first-class **Windows, Linux, and macOS**, Python `3.14` to `3.15`
 - Primary objective: delete the junk decisively, never the good file, and make every removal reversible and explained
 
 ## Quality Baseline
@@ -128,6 +128,14 @@ Status:
 - Redesigned `write_activity.py` around explicit three-state writer probes (`active`, `no_writer`, `unknown`) with Windows `CreateFileW`, Linux `/proc` fd/fdinfo scanning, and batched POSIX `psutil` scanning; removed the stale-mtime bypass so paused writers with old modification times are never treated as settled.
 - Wired batched write-activity preflight and mutation-boundary rechecks across archive extraction, archive volume deletion, broken-set cleanup, sample-video removal, and video moves/deletes (`archive_still_writing` and `video_still_writing`).
 - Removed the Windows `psutil.process_iter()` fallback in `FileHandler.wait_for_file_release()`.
+
+### Done: Durability, Positive Evidence, Supervision, PAR2 Index, And Incremental `vhealth` (`1.10.0`)
+
+- Added directory `fsync` + atomic `EXDEV` temp-copy durability (`RunJournal`, `Remover`, `RunState`, `ErrorRecovery.safe_move`) and removed the hardcoded `< 1` MiB rejection cap on valid small videos (#67, #73, #74).
+- Added Invariant I11 positive damage evidence (`ToolEvidence`), `par2` exit 4 hold classification, and filename-safe diagnostic sanitization (#69).
+- Added process-group / Windows Job Object subprocess supervision, `tool_stall_seconds` progress monitoring, and immediate first-`Ctrl+C` helper termination (#70).
+- Added pure-Python PAR 2.0 index + `.sfv` parsing (`par2_index.py`) for missing final volume detection, 16 KiB MD5 obfuscated rename matching, dry-run `par2_repair_expected` parity, and per-set candidate narrowing (#68, #71).
+- Added opt-in SQLite verification ledger (`vhealth --incremental`, `--recheck`, `vhealth_reverify_percent`) and `(st_dev, st_ino)` hardlink deduplication exclusion (#72).
 
 ### Next
 

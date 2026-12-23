@@ -1,7 +1,7 @@
 # Unpackr
 
 [![CI](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml/badge.svg)](https://github.com/blisspixel/unpackr/actions/workflows/quality.yml)
-[![Release](https://img.shields.io/badge/release-v1.9.1-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.9.1)
+[![Release](https://img.shields.io/badge/release-v1.10.0-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.10.0)
 [![Python](https://img.shields.io/badge/python-3.14%E2%80%933.15-3776ab)](docs/BUILD.md)
 [![OS](https://img.shields.io/badge/os-Windows%20%7C%20Linux%20%7C%20macOS-4c566a)](docs/PLATFORMS.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20Commons%20Clause-lightgrey)](LICENSE)
@@ -40,7 +40,7 @@ Point it at a downloads folder — not hand-curated folders — and run it by ha
 ## What It Does
 
 - **Keeps what matters:** moves verified videos to your library with clean names, preserves music, photos, documents, unknown collections, and any final-name video (`video_still_writing`) or archive (`archive_still_writing`) still being written.
-- **Repairs & unpacks:** handles single and multi-volume RAR, 7z, and ZIP sets, using PAR2 to repair damaged or obfuscated volumes before extraction.
+- **Repairs & unpacks:** handles single and multi-volume RAR, 7z, and ZIP sets, inspecting PAR 2.0 indexes and `.sfv` manifests for missing final volumes and obfuscated names and using PAR2 to repair damaged sets before extraction.
 - **Cleans the mess:** removes samples, previews, trailers, corrupt/truncated videos, unfinished download markers, extracted archive volumes, `.par2`/`.nfo`/`.sfv` spam, bait executables, and empty folders.
 - **Undo in one command:** removals go to `<source>/.unpackr-quarantine/<run_id>/` for 14 days by default (`unpackr restore latest --source "~/Downloads"`).
 
@@ -50,8 +50,8 @@ Point it at a downloads folder — not hand-curated folders — and run it by ha
 
 ```bash
 # 1. Install into an isolated environment (uv auto-fetches Python 3.14+ on any OS)
-uv tool install git+https://github.com/blisspixel/unpackr@v1.9.1
-# or: pipx install git+https://github.com/blisspixel/unpackr@v1.9.1
+uv tool install git+https://github.com/blisspixel/unpackr@v1.10.0
+# or: pipx install git+https://github.com/blisspixel/unpackr@v1.10.0
 
 # 2. Verify environment and tools before live runs
 unpackr-doctor
@@ -72,7 +72,7 @@ Unpackr deletes junk by design; its safeguards ensure it never deletes the good 
 - **Reversible by default:** removals move to a 14-day quarantine folder (`delete_mode` also supports `trash` or `permanent`).
 - **Fail-closed on machine errors:** archive volumes are removed only after CRC-verified extraction; disk-full, timeout, or missing-tool failures keep the set under `NEEDS ATTENTION` (exit code `3`).
 - **Damaged vs. bait:** unextractable or corrupt downloads are removed and listed under `DAMAGED, RE-DOWNLOAD`; releases containing executables or shortcuts are treated as bait and nothing from them is moved.
-- **Clean interruption:** `Ctrl+C` finishes the active step and stops safely so you can continue later with `--resume`.
+- **Clean interruption:** first `Ctrl+C` terminates the active helper tool and stops safely (exit `0`) so you can continue later with `--resume`; a second `Ctrl+C` force-exits `1`.
 
 Full safety contract, limits, and preservation rules: [Safety](docs/SAFETY.md) · [Preservation](docs/PRESERVATION.md)
 
@@ -82,7 +82,7 @@ Full safety contract, limits, and preservation rules: [Safety](docs/SAFETY.md) �
 |---------|---------|-----------------------|
 | `unpackr` | Repair, unpack, validate, move, clean, `runs`, `restore`, `update` | `--json`, `--report FILE` · [Exit Codes](docs/EXIT_CODES.md) |
 | `unpackr-doctor` | 10-step runtime, external tool, config, filesystem, and disk check | `--json` (`0` ready / `1` blocked) · [Doctor JSON](docs/DOCTOR_JSON.md) |
-| `vhealth` | Post-run corruption, resolution, sample, and SHA-256 duplicate audit | `--json`, `--yes`/`--no` · [Platform Notes](docs/PLATFORMS.md#vhealth-notes) |
+| `vhealth` | Post-run corruption, resolution, sample, and hardlink-safe SHA-256 duplicate audit | `--incremental`, `--recheck`, `--json`, `--yes`/`--no` · [Platform Notes](docs/PLATFORMS.md#vhealth-notes) |
 
 ## Documentation
 

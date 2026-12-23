@@ -29,7 +29,9 @@ def test_wheel_exposes_only_the_unpackr_package(tmp_path):
     assert not any(name.endswith("/comments.json") or name == "comments.json" for name in names)
     forbidden = ("core/", "utils/", "doctor.py", "vhealth.py", "unpackr.py", "version.py")
     assert not any(name.startswith(forbidden) for name in names)
-    assert "Version: 1.9.1" in metadata
+    from unpackr.version import __version__
+
+    assert f"Version: {__version__}" in metadata
     assert "Requires-Python: >=3.14" in metadata
     assert "https://github.com/blisspixel/unpackr" in metadata
     assert "Apache 2.0 with Commons Clause" in metadata
