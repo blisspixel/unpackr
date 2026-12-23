@@ -4,9 +4,9 @@
 [![Release](https://img.shields.io/badge/release-v1.11.0-2ea043)](https://github.com/blisspixel/unpackr/releases/tag/v1.11.0)
 [![Python](https://img.shields.io/badge/python-3.14%E2%80%933.15-3776ab)](docs/BUILD.md)
 [![OS](https://img.shields.io/badge/os-Windows%20%7C%20Linux%20%7C%20macOS-4c566a)](docs/PLATFORMS.md)
-[![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20Commons%20Clause-lightgrey)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey)](LICENSE)
 
-> **License:** Apache 2.0 + Commons Clause ([`LICENSE`](LICENSE)) — personal, research, and sharing use is free; commercial or enterprise products require a separate license from Nick Seal.
+> **License:** Apache License 2.0 ([`LICENSE`](LICENSE)).
 
 **Unpackr** turns a messy downloads folder (Usenet, torrents, or mixed archives) into a clean media library on **Windows, Linux, and macOS**. It repairs and unpacks archives, validates every video, moves healthy files to your destination, preserves music/photos/documents, and **removes the junk into a 14-day reversible quarantine**.
 
