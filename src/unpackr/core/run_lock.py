@@ -32,7 +32,10 @@ class RunLock:
         if is_linklike(self.path):
             return False
         if sys.platform == "win32":
-            handle = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115 - kept open while the lock is held
+            try:
+                handle = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115 - kept open while the lock is held
+            except OSError:
+                return False
             try:
                 import msvcrt
 
@@ -63,6 +66,9 @@ class RunLock:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fd_stat = os.fstat(handle.fileno())
                 path_stat = os.lstat(self.path)
+            except FileNotFoundError:
+                handle.close()
+                continue
             except OSError:
                 handle.close()
                 return False

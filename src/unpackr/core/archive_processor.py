@@ -38,11 +38,11 @@ from unpackr.utils.filesystem_policy import (
 from unpackr.utils.safety import LoopSafety, ProcessTracker, SafetyLimits, SubprocessSafety
 from unpackr.utils.system_check import SystemCheck
 
-_SPLIT_7Z = re.compile(r"^(?P<base>.+\.7z)\.(?P<num>\d{3})$", re.IGNORECASE)
+_SPLIT_7Z = re.compile(r"^(?P<base>.+\.7z)\.(?P<num>\d{3,5})$", re.IGNORECASE)
 # Cap part digits to 5 (<= 99999) so a hostile filename like part999999999.rar cannot OOM.
 _RAR_PART = re.compile(r"^(?P<base>.+)\.part(?P<num>\d{1,5})\.rar$", re.IGNORECASE)
-_RAR_OLD_VOLUME = re.compile(r"^(?P<base>.+)\.r(?P<num>\d{2})$", re.IGNORECASE)
-_ZIP_VOLUME = re.compile(r"^(?P<base>.+)\.z(?P<num>\d{2})$", re.IGNORECASE)
+_RAR_OLD_VOLUME = re.compile(r"^(?P<base>.+)\.r(?P<num>\d{2,3})$", re.IGNORECASE)
+_ZIP_VOLUME = re.compile(r"^(?P<base>.+)\.z(?P<num>\d{2,3})$", re.IGNORECASE)
 _MAX_RECORDED_GAPS = 200
 
 # Outcomes that leave the archive volumes in place so the user can fix and retry.
@@ -180,8 +180,9 @@ def find_archive_sets(
         base = rar_parts_names[key]
         nums = sorted(parts)
         width = parts[nums[0]][1]
-        missing = [f"{base}.part{n:0{width}d}.rar" for n in _volume_gaps(nums, 1)]
-        first = parts[1][0] if 1 in parts else None
+        start_num = 0 if 0 in parts else 1
+        missing = [f"{base}.part{n:0{width}d}.rar" for n in _volume_gaps(nums, start_num)]
+        first = parts[start_num][0] if start_num in parts else None
         sets.append(
             ArchiveSet(
                 name=f"{base}.rar",
@@ -833,6 +834,16 @@ class ArchiveProcessor:
 
                 if not loop_guard.tick():
                     logging.error(f"Archive extraction loop safety triggered in {folder}")
+                    for remaining_set in archive_sets[idx - 1 :]:
+                        self.last_outcomes.append(
+                            ArchiveOutcome(
+                                remaining_set.name,
+                                "held",
+                                "archive_loop_limit",
+                                "archive extraction loop limit reached; held for manual review",
+                                list(remaining_set.volumes),
+                            )
+                        )
                     break
 
                 outcome = self._process_archive_set(archive_set, folder)
@@ -1335,6 +1346,10 @@ class ArchiveProcessor:
                 # PAR2 reads every protected target file (and recovery blocks), so timeout scales
                 # with the folder's data rather than the parity files alone.
                 protected_bytes = sum(f.stat().st_size for f in all_files)
+            if not use_candidates and any(is_linklike(entry) for entry in folder.iterdir()):
+                explicit = [f.name for f in sorted(all_files) if not is_linklike(f) and f.name != main.name]
+                if explicit:
+                    target_args = explicit
         except OSError:
             set_files, protected_bytes = [main], 0
         par2_timeout = SafetyLimits.calculate_par2_timeout(protected_bytes)

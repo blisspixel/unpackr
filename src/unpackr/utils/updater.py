@@ -6,12 +6,14 @@ Never checks automatically, never sends telemetry, and never writes a log file.
 
 from __future__ import annotations
 
+import email.parser
 import hashlib
 import hmac
 import importlib.metadata
 import json
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -45,6 +47,7 @@ _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _HTTP_TIMEOUT_SECONDS = 20
 _MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB hard ceiling for wheel download
 _MAX_WHEEL_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MiB ceiling against wheel ZIP bombs
+_MAX_METADATA_BYTES = 2 * 1024 * 1024  # 2 MiB ceiling for METADATA member read
 _MAX_CHECKSUM_BYTES = 1024 * 1024  # 1 MiB ceiling for checksum files
 _INSTALLER_TIMEOUT_SECONDS = 300
 
@@ -119,6 +122,9 @@ def _validate_https_url(url: str) -> str:
     host = (parsed.hostname or "").lower()
     if host not in _TRUSTED_HOSTS:
         raise UpdateError(f"Refusing untrusted host: {host or url}")
+    decoded_path = urllib.parse.unquote(parsed.path)
+    if "\\" in decoded_path or any(seg == ".." for seg in decoded_path.split("/")):
+        raise UpdateError(f"Refusing URL with path traversal: {url}")
     if host == "github.com" and not parsed.path.startswith(f"/{REPO}/"):
         raise UpdateError(f"Refusing github.com URL outside {REPO}: {url}")
     if host == "api.github.com" and not parsed.path.startswith(f"/repos/{REPO}/"):
@@ -271,26 +277,32 @@ def verify_wheel_archive(wheel_path: Path, expected_version: str) -> None:
             total_uncompressed = 0
             metadata_text: str | None = None
             for info in zf.infolist():
+                if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+                    raise UpdateError(f"Wheel contains symlink member: {info.filename!r}")
                 if is_absolute_member_path(info.filename) or has_parent_traversal(info.filename):
                     raise UpdateError(f"Wheel contains unsafe member path: {info.filename!r}")
                 total_uncompressed += max(0, info.file_size)
                 if total_uncompressed > _MAX_WHEEL_UNCOMPRESSED_BYTES:
                     raise UpdateError(f"Wheel exceeds {_MAX_WHEEL_UNCOMPRESSED_BYTES} byte uncompressed safety limit")
                 if info.filename.endswith(".dist-info/METADATA") and metadata_text is None:
-                    metadata_text = zf.read(info).decode("utf-8", errors="replace")
+                    if info.file_size > _MAX_METADATA_BYTES:
+                        raise UpdateError(f"Wheel METADATA exceeds {_MAX_METADATA_BYTES} byte limit")
+                    with zf.open(info) as member_fh:
+                        raw_meta = member_fh.read(_MAX_METADATA_BYTES + 1)
+                    if len(raw_meta) > _MAX_METADATA_BYTES:
+                        raise UpdateError(f"Wheel METADATA exceeds {_MAX_METADATA_BYTES} byte limit")
+                    metadata_text = raw_meta.decode("utf-8", errors="replace")
     except zipfile.BadZipFile as exc:
         raise UpdateError(f"Downloaded wheel {wheel_path.name} is not a valid wheel archive") from exc
     if not metadata_text:
         raise UpdateError(f"Downloaded wheel {wheel_path.name} is missing .dist-info/METADATA")
-    headers = {
-        line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip()
-        for line in metadata_text.splitlines()
-        if ":" in line
-    }
-    if headers.get("name", "").lower() != "unpackr":
-        raise UpdateError(f"Wheel package name mismatch: expected 'unpackr', got {headers.get('name')!r}")
-    if headers.get("version", "") != expected_version:
-        raise UpdateError(f"Wheel version mismatch: expected {expected_version!r}, got {headers.get('version')!r}")
+    msg = email.parser.Parser().parsestr(metadata_text, headersonly=True)
+    pkg_name = str(msg.get("Name") or "").strip()
+    pkg_version = str(msg.get("Version") or "").strip()
+    if pkg_name.lower() != "unpackr":
+        raise UpdateError(f"Wheel package name mismatch: expected 'unpackr', got {pkg_name!r}")
+    if pkg_version != expected_version:
+        raise UpdateError(f"Wheel version mismatch: expected {expected_version!r}, got {pkg_version!r}")
 
 
 def verify_sha256(file_path: Path, expected_hex: str) -> bool:

@@ -278,3 +278,74 @@ class TestUpdateCommandFlows:
         monkeypatch.setenv("PATH", "")
         with pytest.raises(UpdateError, match="uv was not found"):
             install_command_for("uv", tmp_path / "unpackr-1.9.0-py3-none-any.whl")
+
+    def test_url_traversal_and_wheel_security_checks(self, tmp_path, monkeypatch):
+        import io
+        import urllib.error
+        import zipfile
+        from unpackr.utils.updater import _TrustedRedirectHandler, _https_get_bytes, verify_wheel_archive
+
+        with pytest.raises(UpdateError, match="traversal"):
+            _validate_https_url("https://github.com/blisspixel/unpackr/releases/%2e%2e/other/evil.whl")
+        with pytest.raises(UpdateError, match="traversal"):
+            _validate_https_url("https://github.com/blisspixel/unpackr/releases/a\\b")
+
+        # Symlink member inside wheel is rejected
+        sym_whl = tmp_path / "sym-1.9.0-py3-none-any.whl"
+        with zipfile.ZipFile(sym_whl, "w") as zf:
+            zi = zipfile.ZipInfo("unpackr/evil.py")
+            zi.create_system = 3
+            zi.external_attr = 0o120777 << 16
+            zf.writestr(zi, "../outside")
+            zf.writestr("unpackr-1.9.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: unpackr\nVersion: 1.9.0\n")
+        with pytest.raises(UpdateError, match="symlink member"):
+            verify_wheel_archive(sym_whl, "1.9.0")
+
+        # Body lines inside METADATA description cannot spoof Version header
+        spoof_whl = tmp_path / "spoof-1.9.0-py3-none-any.whl"
+        with zipfile.ZipFile(spoof_whl, "w") as zf:
+            zf.writestr(
+                "unpackr-1.8.0.dist-info/METADATA",
+                "Metadata-Version: 2.1\nName: unpackr\nVersion: 1.8.0\n\nVersion: 1.9.0\n",
+            )
+        with pytest.raises(UpdateError, match="version mismatch"):
+            verify_wheel_archive(spoof_whl, "1.9.0")
+
+        # _TrustedRedirectHandler rejects redirects off trusted hosts
+        handler = _TrustedRedirectHandler()
+        import urllib.request
+
+        req = urllib.request.Request(LATEST_RELEASE_URL)
+        with pytest.raises(UpdateError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/a.whl")
+
+        # _https_get_bytes maps 403/404 and size ceiling
+        class _FakeResp:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+
+            def geturl(self):
+                return LATEST_RELEASE_URL
+
+            def read(self, n):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda *_a, **_k: _FakeResp(b"ok"))
+        assert _https_get_bytes(LATEST_RELEASE_URL) == b"ok"
+        monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda *_a, **_k: _FakeResp(b"0123456789"))
+        with pytest.raises(UpdateError, match="safety limit"):
+            _https_get_bytes(LATEST_RELEASE_URL, max_bytes=4)
+        monkeypatch.setattr(
+            "urllib.request.OpenerDirector.open",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                urllib.error.HTTPError(LATEST_RELEASE_URL, 403, "rate limit", {}, None)
+            ),
+        )
+        with pytest.raises(UpdateError, match="403"):
+            _https_get_bytes(LATEST_RELEASE_URL)

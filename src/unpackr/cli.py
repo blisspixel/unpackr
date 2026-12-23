@@ -760,7 +760,8 @@ class UnpackrApp:
         if not video_files:
             return video_files
 
-        sample_keywords = ["sample", "preview", "trailer", "promo"]
+        sample_word_re = re.compile(r"(?<![a-z0-9])(sample|preview|trailer|promo)(?![a-z0-9])")
+        sample_strip_re = re.compile(r"(?:^|[-_. ])(sample|preview|trailer|promo)(?=$|[-_. ])")
         to_delete: list[Path] = []
 
         # Group videos by folder for efficient comparison
@@ -776,21 +777,12 @@ class UnpackrApp:
             for video in videos:
                 video_name_lower = video.stem.lower()
 
-                # Check if this is a sample video
-                is_sample = any(keyword in video_name_lower for keyword in sample_keywords)
+                # Check if this is a sample video (word-boundary tokens only)
+                is_sample = sample_word_re.search(video_name_lower) is not None
 
                 if is_sample:
                     # Try to find the full version by removing sample keywords and normalizing
-                    base_name = video_name_lower
-                    for keyword in sample_keywords:
-                        # Remove keyword and surrounding separators
-                        base_name = base_name.replace(f"-{keyword}", "").replace(f"_{keyword}", "")
-                        base_name = base_name.replace(f".{keyword}", "").replace(f"{keyword}-", "")
-                        base_name = base_name.replace(f"{keyword}_", "").replace(f"{keyword}.", "")
-                        base_name = base_name.replace(keyword, "")
-
-                    # Clean up multiple separators and normalize
-                    base_name = base_name.replace("..", ".").replace("--", "-").replace("__", "_")
+                    base_name = sample_strip_re.sub(" ", video_name_lower)
                     base_name = base_name.replace(".", " ").replace("-", " ").replace("_", " ")
                     base_name = " ".join(base_name.split())  # Normalize whitespace
 
@@ -809,7 +801,7 @@ class UnpackrApp:
                             other_size = other_video.stat().st_size
 
                             # Check if other video is NOT a sample and is larger
-                            other_is_sample = any(keyword in other_name_lower for keyword in sample_keywords)
+                            other_is_sample = sample_word_re.search(other_name_lower) is not None
 
                             if not other_is_sample and other_size > sample_size:
                                 # Normalize other video name
@@ -1807,6 +1799,13 @@ class UnpackrApp:
         if getattr(self, "cancellation_requested", False):
             UnpackrApp._finish_par2(self, folder, par2, False, False)
             return 0
+        if (
+            getattr(par2, "status", "") == "repaired"
+            and hasattr(self, "_screen_release")
+            and not self._screen_release(folder)
+        ):
+            self.stats["folders_processed"] += 1
+            return 0
 
         par2_analysis = inspect_par2_folder(folder, unrecognised=UnpackrApp._unrecognised_files(self, folder))
         sfv_names = read_sfv_files(folder)
@@ -2253,6 +2252,12 @@ class UnpackrApp:
         try:
             # PAR2 first (never blocks extraction), then the archive sets in this subfolder
             par2 = UnpackrApp._verify_par2(self, subfolder)
+            if (
+                getattr(par2, "status", "") == "repaired"
+                and hasattr(self, "_screen_release")
+                and not self._screen_release(subfolder)
+            ):
+                return
             sub_par2_analysis = inspect_par2_folder(
                 subfolder, unrecognised=UnpackrApp._unrecognised_files(self, subfolder)
             )
@@ -2974,8 +2979,8 @@ def main() -> None:
             try:
                 locked = run_lock.acquire()
             except OSError as e:
-                logging.warning(f"Could not create lock {run_lock.path}: {e}")
-                locked = True
+                logging.error(f"Could not acquire lock {run_lock.path}: {e}")
+                locked = False
             if not locked:
                 holder = run_lock.holder()
                 message = (

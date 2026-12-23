@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 
 from unpackr.core.remover import list_runs, restore_run
+from unpackr.core.run_lock import RunLock
 from unpackr.utils.presentation import argument_parser_kwargs, format_bytes, quote_cli_path
 from unpackr.utils.updater import run_update
 
@@ -141,6 +142,21 @@ def run_subcommand(argv: list[str]) -> int:
                 write(msg)
             return 1
         run_id = infos[0].run_id
+    lock: RunLock | None = None
+    if not args.dry_run:
+        lock = RunLock(args.source)
+        if not lock.acquire():
+            holder = lock.holder()
+            msg = (
+                f"another unpackr run is working on {args.source}"
+                + (f" (pid {holder})" if holder else "")
+                + f" (lock: {lock.path})"
+            )
+            if args.json:
+                write(json.dumps({"run_id": run_id, "dry_run": args.dry_run, "error": msg}, indent=2))
+            else:
+                write(msg)
+            return 1
     try:
         result = restore_run(args.source, run_id, path_glob=args.path, dry_run=args.dry_run)
     except (FileNotFoundError, ValueError) as e:
@@ -150,6 +166,9 @@ def run_subcommand(argv: list[str]) -> int:
             write(str(e))
             write(f"Run `unpackr runs --source {quote_cli_path(args.source)}` to see recorded run IDs.")
         return 1
+    finally:
+        if lock is not None:
+            lock.release()
 
     if args.json:
         write(

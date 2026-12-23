@@ -4,6 +4,7 @@ Manages file operations, folder cleanup, and content classification.
 """
 
 import logging
+import os
 import re
 import stat
 import time
@@ -21,6 +22,7 @@ from unpackr.core.safety_invariants import InvariantEnforcer
 from unpackr.core.tool_evidence import ToolEvidence
 from unpackr.utils.defensive import ErrorRecovery, InputValidator, StateValidator, ValidationError
 from unpackr.utils.error_messages import log_error
+from unpackr.utils.filesystem_policy import sanitize_windows_reserved_name
 from unpackr.utils.platform_support import force_delete_directory, is_windows
 
 # Only real RAR part volumes (including leftovers such as .part033.rar.1); a bare
@@ -264,8 +266,10 @@ class FileHandler:
         name = "".join(char for char in name if 32 <= ord(char) < 127)
 
         # Normalize multiple separators
-        name = name.replace("..", ".").replace("--", "-").replace("__", "_")
-        name = name.replace("  ", " ")
+        name = re.sub(r"\.{2,}", ".", name)
+        name = re.sub(r"-{2,}", "-", name)
+        name = re.sub(r"_{2,}", "_", name)
+        name = re.sub(r" {2,}", " ", name)
 
         # Remove leading/trailing dots, spaces, underscores, dashes
         name = name.strip(". _-")
@@ -276,38 +280,13 @@ class FileHandler:
 
             name = f"file_{int(time.time())}"
 
-        # Windows reserved names (CON, PRN, AUX, etc.) - add underscore suffix
-        reserved_names = {
-            "CON",
-            "PRN",
-            "AUX",
-            "NUL",
-            "COM1",
-            "COM2",
-            "COM3",
-            "COM4",
-            "COM5",
-            "COM6",
-            "COM7",
-            "COM8",
-            "COM9",
-            "LPT1",
-            "LPT2",
-            "LPT3",
-            "LPT4",
-            "LPT5",
-            "LPT6",
-            "LPT7",
-            "LPT8",
-            "LPT9",
-        }
-        if name.upper() in reserved_names:
-            name = name + "_"
+        # Windows reserved names (CON, COM1, CON.part1, etc.) - suffix stem before extension.
+        name = sanitize_windows_reserved_name(name)
 
-        # Limit length (Windows MAX_PATH is 260, leave room for path)
+        # Limit length (Windows MAX_PATH is 260, leave room for path), then trim any dangling dot/space.
         max_name_length = 200
         if len(name) > max_name_length:
-            name = name[:max_name_length]
+            name = name[:max_name_length].rstrip(". _-") or "_"
 
         return name + ext
 
@@ -602,7 +581,7 @@ class FileHandler:
             if (
                 file_ext in removable_extensions
                 or file_ext == ""  # Files with no extension (e.g., "abusefile")
-                or (file_ext.startswith(".r") and len(file_ext) == 3 and file_ext[2:].isdigit())
+                or (file_ext.startswith(".r") and len(file_ext) >= 3 and file_ext[2:].isdigit())
                 or ".rar." in filename_lower
                 or ".7z." in filename_lower
                 or _RAR_PART_IN_NAME.search(filename_lower) is not None
@@ -611,11 +590,11 @@ class FileHandler:
                 or archive_error
                 and (
                     file_ext == ".zip"
-                    or (file_ext.startswith(".z") and len(file_ext) == 4 and file_ext[2:].isdigit())
+                    or (file_ext.startswith(".z") and len(file_ext) in (4, 5) and file_ext[2:].isdigit())
                     or file_ext == ".rar"
                     or file_ext == ".7z"
                     or file_ext.startswith(".7z.")
-                    or (file_ext.startswith(".r") and file_ext[2:].isdigit())
+                    or (file_ext.startswith(".r") and len(file_ext) >= 3 and file_ext[2:].isdigit())
                 )
             ):
                 continue
@@ -942,14 +921,14 @@ class FileHandler:
                 if self.stats:
                     self.stats["files_sanitized"] += 1
 
-            # Defensive: check if destination already exists
-            if destination_file.exists():
+            # Defensive: check if destination already exists (including dangling symlinks)
+            if os.path.lexists(destination_file):
                 logging.warning(f"Destination file already exists: {destination_file}")
                 # Create unique name
                 base = destination_file.stem
                 suffix = destination_file.suffix
                 counter = 1
-                while destination_file.exists():
+                while os.path.lexists(destination_file):
                     destination_file = destination_dir / f"{base}_{counter}{suffix}"
                     counter += 1
                 logging.info(f"Using unique name: {destination_file.name}")

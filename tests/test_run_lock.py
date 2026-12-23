@@ -59,3 +59,39 @@ def test_removed_service_command_explains_itself():
     )
     assert result.returncode == 2
     assert "removed in 1.6.0" in result.stderr
+
+
+def test_run_lock_win32_open_error_and_restore_respects_lock(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from unpackr.utils.cli_subcommands import run_subcommand
+
+    src = tmp_path / "src"
+    src.mkdir()
+    lock = RunLock(src)
+    with patch("builtins.open", side_effect=OSError("access denied")):
+        if sys.platform == "win32":
+            assert lock.acquire() is False
+
+    # POSIX unlink race (FileNotFoundError from os.lstat) retries cleanly.
+    if sys.platform != "win32":
+        orig_lstat = os.lstat
+        seen = {"n": 0}
+
+        def flaky_lstat(p):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                raise FileNotFoundError("unlinked")
+            return orig_lstat(p)
+
+        monkeypatch.setattr(os, "lstat", flaky_lstat)
+        assert lock.acquire() is True
+        lock.release()
+
+    # Live restore refuses when another run holds the source lock; --dry-run still works.
+    holder = RunLock(src)
+    assert holder.acquire()
+    try:
+        rc = run_subcommand(["restore", "r1", "--source", str(src), "--json"])
+        assert rc == 1
+    finally:
+        holder.release()

@@ -99,6 +99,16 @@ def normalize_unicode_name(name: str, *, form: NormalizationForm = "NFC") -> str
     return unicodedata.normalize(form, name)
 
 
+def sanitize_windows_reserved_name(name: str) -> str:
+    """Append an underscore to a Windows reserved device stem (CON, COM1, etc.)."""
+    if not name:
+        return name
+    stem, dot, rest = name.partition(".")
+    if stem.rstrip(". ").casefold() in _WINDOWS_RESERVED_NAMES:
+        return f"{stem}_{dot}{rest}" if dot else f"{stem}_"
+    return name
+
+
 def looks_like_case_collision(left: str, right: str) -> bool:
     """
     Return True when two names collide under case-insensitive comparison
