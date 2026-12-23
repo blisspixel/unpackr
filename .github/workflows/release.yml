@@ -67,6 +67,14 @@ jobs:
         run: |
           python -c "import glob, zipfile; from pathlib import PurePosixPath; wheel = glob.glob('dist/unpackr-*.whl')[0]; names = zipfile.ZipFile(wheel).namelist(); tops = {PurePosixPath(n).parts[0] for n in names}; assert tops and all(t == 'unpackr' or t.endswith('.dist-info') for t in tops), tops; assert any(n.endswith('unpackr/config_files/config.json') for n in names); assert any(n.endswith('unpackr/config_files/comments.sample.json') for n in names); assert not any(n.endswith('/comments.json') for n in names); print('Wheel verified:', wheel)"
 
+      - name: Clean venv wheel install smoke
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-smoke"
+          "$RUNNER_TEMP/wheel-smoke/bin/pip" install dist/unpackr-*.whl
+          "$RUNNER_TEMP/wheel-smoke/bin/unpackr" --help
+          "$RUNNER_TEMP/wheel-smoke/bin/unpackr-doctor" --help
+          "$RUNNER_TEMP/wheel-smoke/bin/vhealth" --version
+
       - name: Generate SHA-256 checksums
         id: checksums
         working-directory: dist

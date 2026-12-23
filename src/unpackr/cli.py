@@ -171,6 +171,20 @@ _NUMBERED_VIDEO_SUFFIX = re.compile(
 )
 
 
+def _plan_junk_file(dry_run_plan: Any, path: Path) -> None:
+    """Record a junk file deletion on a DryRunPlan when supported."""
+    add_junk = getattr(dry_run_plan, "add_junk_file", None)
+    if callable(add_junk):
+        add_junk(path)
+
+
+def _plan_folder_keep(dry_run_plan: Any, folder: Path, reason: str) -> None:
+    """Record a kept folder on a DryRunPlan when supported."""
+    add_keep = getattr(dry_run_plan, "add_folder_keep", None)
+    if callable(add_keep):
+        add_keep(folder, reason)
+
+
 class VideoFolderEntry(TypedDict):
     """A folder the run processes: videos, archive files and PAR2 files found in pre-scan."""
 
@@ -1402,6 +1416,7 @@ class UnpackrApp:
         if not files:
             return True
         config = getattr(self, "config", None)
+        dry_run_plan = getattr(self, "dry_run_plan", None)
 
         partial = [f for f in files if is_incomplete_marker(f, config)]
         if partial:
@@ -1410,6 +1425,8 @@ class UnpackrApp:
             for path in partial:
                 if self.dry_run or self.file_handler.remove_file(path, "download_incomplete"):
                     self._record(path, "deleted", "download_incomplete", "unfinished download")
+                    if self.dry_run:
+                        _plan_junk_file(dry_run_plan, path)
                 else:
                     self._record(path, "blocked", "download_incomplete", "unfinished download; could not be removed")
                     self._folder_incomplete = True
@@ -1424,6 +1441,8 @@ class UnpackrApp:
                 self._note("warning", folder, disc.name, "disc_structure_kept", "disc structure kept whole")
                 for path in files:
                     self._record(path, "kept", "disc_structure_kept")
+                if self.dry_run:
+                    _plan_folder_keep(dry_run_plan, folder, "disc structure kept whole")
                 return False
 
         video_exts = set(getattr(config, "video_extensions", []) or [])
@@ -1442,6 +1461,7 @@ class UnpackrApp:
                     self._record(path, "blocked", finding.reason_code, f"{finding.detail}; could not be removed")
             else:
                 self._record(path, "deleted", finding.reason_code, finding.detail)
+                _plan_junk_file(dry_run_plan, path)
             failed = failed or finding.fails_release
 
         if failed:
@@ -1456,6 +1476,8 @@ class UnpackrApp:
             hold = getattr(self.file_handler, "hold_paths", None)
             if callable(hold):
                 hold([p for p in files if p.exists()], "folder_failed_security")
+            if self.dry_run:
+                _plan_folder_keep(dry_run_plan, folder, "bait found; release failed security")
             return False
         return True
 
@@ -1978,6 +2000,8 @@ class UnpackrApp:
                     # Track failed deletion for retry
                     self.failed_deletions.append((folder, par2_error, archive_error))
                     logging.warning(f"Failed to delete folder {folder}, will retry later")
+        elif self.dry_run and self.dry_run_plan and folder != getattr(self, "source_root", None):
+            _plan_folder_keep(self.dry_run_plan, folder, "contains remaining or held files")
 
         self.stats["folders_processed"] += 1
         return moved_count
@@ -2409,6 +2433,12 @@ class UnpackrApp:
 
         # Track preserved folders
         self.stats["folders_preserved"] = len(self.work_plan.content_folders)
+        if self.dry_run and self.dry_run_plan:
+            for entry in cast(list[Path | ContentFolderEntry], self.work_plan.content_folders):
+                if isinstance(entry, Path):
+                    _plan_folder_keep(self.dry_run_plan, entry, "preserved content")
+                else:
+                    _plan_folder_keep(self.dry_run_plan, entry["path"], entry.get("reason") or "preserved content")
 
         # Initialize videos_found from pre-scan total
         self.stats["videos_found"] = self.work_plan.total_videos
@@ -2509,6 +2539,8 @@ class UnpackrApp:
                                     self.dry_run_plan.add_folder_delete(junk_folder)
                                 logging.info(f"[DRY-RUN] Would delete junk folder: {junk_folder}")
                                 self.stats["folders_deleted"] += 1
+                            elif self.dry_run_plan:
+                                _plan_folder_keep(self.dry_run_plan, junk_folder, "contains non-removable files")
                         else:
                             # Check if folder is still removable (contents might have changed)
                             if self.file_handler.is_folder_empty_or_removable(
@@ -2948,7 +2980,8 @@ def main() -> None:
         # Resolve presentation settings before any major console output.
         animation_mode, no_color = resolve_cli_presentation(args, config)
         if no_color:
-            init(strip=True)
+            os.environ.setdefault("NO_COLOR", "1")
+            init(autoreset=True, strip=True)
 
         tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
         print(opening_banner(__version__, is_tty=tty, width=terminal_width(), art=ASCII_ART))

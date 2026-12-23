@@ -844,7 +844,9 @@ class TestArchiveSecurityRegressions:
 
         # Multi-volume set with total compressed size keeps ratio under limit
         with patch("unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler", side_effect=fake_big):
-            assert proc2._validate_archive_paths(small_arc, tmp_path, ["7z"], compressed_bytes=100 * 1024 * 1024) is True
+            assert (
+                proc2._validate_archive_paths(small_arc, tmp_path, ["7z"], compressed_bytes=100 * 1024 * 1024) is True
+            )
 
     def test_cleanup_stage_dir_removes_readonly_and_symlinks_without_following(self, tmp_path):
         import os

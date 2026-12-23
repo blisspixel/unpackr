@@ -95,6 +95,7 @@ def build_unpackr_arg_parser() -> argparse.ArgumentParser:
         epilog="Commands:\n"
         "  unpackr runs --source DIR              List recent runs and quarantine size\n"
         "  unpackr restore RUN_ID --source DIR    Restore quarantined files and moved videos\n"
+        "  unpackr purge --source DIR ...         Purge resolved quarantined runs\n"
         "  unpackr update [--check] [--yes]       Check for or install a checksummed release\n"
         "\n"
         "Examples:\n"

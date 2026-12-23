@@ -114,7 +114,14 @@ class SystemCheck:
                 if tool_key == "ffmpeg":
                     command.append("-version")
 
-                subprocess.run(command, capture_output=True, timeout=2)
+                proc = subprocess.run(command, capture_output=True, timeout=2)
+                rc = getattr(proc, "returncode", None)
+                try:
+                    crashed = rc is not None and (rc < 0 or rc in (126, 127))
+                except TypeError:
+                    crashed = False
+                if crashed:
+                    continue
                 # If we get here, it worked - store the working path
                 self._working_paths[tool_key] = resolved_path
                 return True
@@ -179,6 +186,8 @@ class SystemCheck:
 
         if tool_key == "ffmpeg":
             command = [command[0], "-version"]
+        elif tool_key == "par2":
+            command = [command[0], "-V"]
 
         try:
             result = subprocess.run(

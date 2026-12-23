@@ -131,6 +131,10 @@ class VHealthSummary(TypedDict):
     samples: NotRequired[list[str]]
     low_quality: NotRequired[list[str]]
     duplicates: NotRequired[list[str]]
+    duplicate_pairs: NotRequired[list[dict[str, str]]]
+    potential_duplicate_pairs: NotRequired[list[dict[str, object]]]
+    deleted: NotRequired[list[str]]
+    removal: NotRequired[dict[str, str]]
     held: NotRequired[list[str]]
 
 
@@ -1572,6 +1576,7 @@ def main(argv: list[str] | None = None) -> None:
         or os.environ.get("NO_COLOR") is not None
         or os.environ.get("TERM", "").strip().lower() == "dumb"
     ):
+        os.environ.setdefault("NO_COLOR", "1")
         init(autoreset=True, strip=True)
     if getattr(args, "json", False):
         import io
@@ -1623,6 +1628,17 @@ def _json_summary(
         summary["samples"] = [str(video) for video in checker.sample_videos]
         summary["low_quality"] = [str(video) for video, _ in checker.low_res_videos]
         summary["duplicates"] = [str(video) for video, _, _ in checker.duplicate_videos]
+        summary["duplicate_pairs"] = [
+            {"duplicate": str(dup), "keeper": str(keeper), "reason": reason}
+            for dup, keeper, reason in checker.duplicate_videos
+        ]
+        summary["potential_duplicate_pairs"] = [
+            {"file1": str(a), "file2": str(b), "similarity": round(score, 3)}
+            for a, b, score in checker.potential_duplicates
+        ]
+        summary["deleted"] = [str(video) for video in checker.deleted_videos]
+        if checker.remover is not None:
+            summary["removal"] = {"mode": checker.remover.mode, "run_id": checker.remover.run_id}
         if checker.held_videos:
             summary["held"] = [str(video) for video in checker.held_videos]
     return summary

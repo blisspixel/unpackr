@@ -177,18 +177,30 @@ class DryRunPlan:
                     print(f"    Keep: {folder.name} - {reason}")
 
         # Disk Space Summary
+        def _safe_bytes(p: Path) -> int:
+            try:
+                return p.stat().st_size if p.is_file() else 0
+            except OSError:
+                return 0
+
         archives_freed = sum(size for _, size in self.archives_to_extract)
+        extras_freed = (
+            sum(_safe_bytes(f) for f in self.junk_files)
+            + sum(_safe_bytes(v) for v, _ in self.videos_to_delete)
+            + sum(_safe_bytes(a) for a, _ in self.archives_to_remove)
+        )
+        total_freed = archives_freed + extras_freed
         dest_used = sum(size for _, size, _ in self.videos_to_move)
 
-        if archives_freed > 0 or dest_used > 0:
+        if total_freed > 0 or dest_used > 0:
             print("\nDISK SPACE:")
-            if archives_freed > 0:
+            if total_freed > 0:
                 if delete_mode == "quarantine":
                     print(
-                        f"  Source archives moved to quarantine: {self.format_size(archives_freed)} (freed after retention)"
+                        f"  Source files moved to quarantine: {self.format_size(total_freed)} (freed after retention)"
                     )
                 else:
-                    print(f"  Source freed: {self.format_size(archives_freed)} (after cleanup)")
+                    print(f"  Source freed: {self.format_size(total_freed)} (after cleanup)")
             if dest_used > 0:
                 print(f"  Destination used: {self.format_size(dest_used)}")
 

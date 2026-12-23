@@ -91,16 +91,21 @@ def removal_past(mode: str) -> str:
     return {"quarantine": "quarantined", "trash": "trashed", "permanent": "deleted"}.get(mode, "quarantined")
 
 
+def _csi_end(text: str, start: int) -> int:
+    """Return index of ECMA-48 CSI final byte (0x40..0x7E) or last valid index."""
+    end = start + 2
+    while end < len(text) and not (0x40 <= ord(text[end]) <= 0x7E):
+        end += 1
+    return min(end, len(text) - 1)
+
+
 def visible_len(text: str) -> int:
     """Length of ``text`` once ANSI colour sequences are ignored."""
     width = 0
     index = 0
     while index < len(text):
         if text[index] == "\x1b" and index + 1 < len(text) and text[index + 1] == "[":
-            index += 2
-            while index < len(text) and text[index] not in "mK":
-                index += 1
-            index += 1
+            index = _csi_end(text, index) + 1
             continue
         width += 1
         index += 1
@@ -119,9 +124,7 @@ def truncate_visible(text: str, width: int) -> str:
     limit = width
     while index < len(text) and seen < limit:
         if text[index] == "\x1b" and index + 1 < len(text) and text[index + 1] == "[":
-            end = index + 2
-            while end < len(text) and text[end] not in "mK":
-                end += 1
+            end = _csi_end(text, index)
             kept.append(text[index : end + 1])
             index = end + 1
             continue

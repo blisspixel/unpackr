@@ -6,6 +6,7 @@ Loads and validates configuration settings.
 import difflib
 import json
 import shutil
+import string
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Protocol, TypeGuard, cast
@@ -16,9 +17,13 @@ from unpackr.core.junk_rules import (
     DEFAULT_JUNK_NAME_PATTERNS,
     DEFAULT_SAMPLE_FOLDER_NAMES,
 )
+from unpackr.core.naming import LAYOUT_PRESETS
 from unpackr.utils.platform_support import safe_which
 
 _REAL_SHUTIL_WHICH = shutil.which
+_KNOWN_LAYOUT_FIELDS = frozenset(
+    {"name", "ext", "release", "title", "year", "show", "season", "episode", "episode_suffix", "kind_folder"}
+)
 
 
 class ConfigSource(Protocol):
@@ -261,6 +266,29 @@ class Config:
                 '  Expected: a preset ("flat", "release", "movies", "tv", "auto") or a template string\n'
                 '  Example: "auto"'
             )
+        elif isinstance(layout, str) and layout.strip() and layout.strip() not in LAYOUT_PRESETS:
+            try:
+                parsed = list(string.Formatter().parse(layout))
+            except ValueError as exc:
+                errors.append(
+                    "ERROR: Invalid config value\n"
+                    "  Field: output_layout\n"
+                    f"  Value: {layout!r}\n"
+                    f"  Problem: invalid format template ({exc})"
+                )
+            else:
+                unknown_fields = [
+                    fname.split(".", 1)[0].split("[", 1)[0]
+                    for _, fname, _, _ in parsed
+                    if fname is not None and fname.split(".", 1)[0].split("[", 1)[0] not in _KNOWN_LAYOUT_FIELDS
+                ]
+                if unknown_fields:
+                    errors.append(
+                        "ERROR: Invalid config value\n"
+                        "  Field: output_layout\n"
+                        f"  Value: {layout!r}\n"
+                        f"  Problem: unknown template field(s): {', '.join(unknown_fields)}"
+                    )
         for flag in ("deobfuscate_names", "keep_subtitles", "dedupe_same_title"):
             if flag in config and not isinstance(config[flag], bool):
                 errors.append(
@@ -363,23 +391,31 @@ class Config:
         validator = cls.__new__(cls)
         return validator._validate_config(config)
 
-    def _warn_unknown_keys(self, config: dict[str, Any]) -> None:
-        """Warn about keys that are not in the defaults. Do not block loading."""
+    @classmethod
+    def unknown_key_warnings(cls, config: dict[str, Any]) -> list[str]:
+        """Return warning messages for unknown or removed config keys without printing."""
         removed = {
             "settle_minutes": "no longer used",
             "notify": "no longer used",
         }
         # tool_paths, animations, and no_color are supported optional keys without mandatory defaults.
-        known = set(self.DEFAULT_CONFIG) | {"tool_paths", "animations", "no_color"}
+        known = set(cls.DEFAULT_CONFIG) | {"tool_paths", "animations", "no_color"}
+        warnings: list[str] = []
         for key in sorted(config):
             if key in known:
                 continue
             if key in removed:
-                print(f"WARNING: Config key '{key}' is {removed[key]}.")
+                warnings.append(f"Config key '{key}' is {removed[key]}.")
                 continue
             matches = difflib.get_close_matches(key, sorted(known), n=1, cutoff=0.6)
             hint = f" Did you mean '{matches[0]}'?" if matches else ""
-            print(f"WARNING: Unknown config key '{key}'.{hint}")
+            warnings.append(f"Unknown config key '{key}'.{hint}")
+        return warnings
+
+    def _warn_unknown_keys(self, config: dict[str, Any]) -> None:
+        """Warn about keys that are not in the defaults. Do not block loading."""
+        for message in self.unknown_key_warnings(config):
+            print(f"WARNING: {message}")
 
     def validate_tool_paths(self) -> tuple[bool, list[str]]:
         """

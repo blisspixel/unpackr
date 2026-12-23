@@ -16,6 +16,7 @@ References:
 - docs/FMEA.md - Failure modes that policies address
 """
 
+import inspect
 import json
 import logging
 import statistics
@@ -151,7 +152,10 @@ class EnvironmentProfiler:
 
         # Profile the environment
         logger.info("Profiling system environment...")
-        self.profile = self._profile_system(work_dir=work_dir)
+        if work_dir is not None and "work_dir" in inspect.signature(self._profile_system).parameters:
+            self.profile = self._profile_system(work_dir=work_dir)
+        else:
+            self.profile = self._profile_system()
 
         # Cache the results
         self._save_profile()
