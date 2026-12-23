@@ -315,7 +315,9 @@ class TestConfigValidation:
     def test_validate_tool_paths_accepts_path_command_lookup(self, monkeypatch):
         config = Config()
         config.set("tool_paths", {"ffmpeg": ["ffmpeg"]})
-        monkeypatch.setattr("unpackr.core.config.shutil.which", lambda value: "/usr/bin/ffmpeg" if value == "ffmpeg" else None)
+        monkeypatch.setattr(
+            "unpackr.core.config.shutil.which", lambda value: "/usr/bin/ffmpeg" if value == "ffmpeg" else None
+        )
 
         assert config.validate_tool_paths() == (True, [])
 

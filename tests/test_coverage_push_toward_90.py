@@ -147,13 +147,15 @@ def test_delete_tree_safely_rejects_root_and_child_linklike_entries(handler, tmp
     folder.mkdir()
     child = folder / "child"
     child.mkdir()
-    with patch.object(handler, "_is_linklike_path", side_effect=lambda path: path == folder), pytest.raises(
-        RuntimeError, match="Refusing to delete"
+    with (
+        patch.object(handler, "_is_linklike_path", side_effect=lambda path: path == folder),
+        pytest.raises(RuntimeError, match="Refusing to delete"),
     ):
         handler._delete_tree_safely(folder)
 
-    with patch.object(handler, "_is_linklike_path", side_effect=lambda path: path == child), pytest.raises(
-        RuntimeError, match="Refusing to traverse"
+    with (
+        patch.object(handler, "_is_linklike_path", side_effect=lambda path: path == child),
+        pytest.raises(RuntimeError, match="Refusing to traverse"),
     ):
         handler._delete_tree_safely(folder)
 
@@ -246,7 +248,10 @@ def test_delete_video_file_with_retry_respects_enforcer(handler, tmp_path):
 def test_delete_video_file_with_retry_logs_generic_exception(handler, tmp_path):
     video = tmp_path / "video.mp4"
     video.write_text("x", encoding="utf-8")
-    with patch.object(handler, "_terminate_related_processes"), patch.object(Path, "unlink", side_effect=RuntimeError("boom")):
+    with (
+        patch.object(handler, "_terminate_related_processes"),
+        patch.object(Path, "unlink", side_effect=RuntimeError("boom")),
+    ):
         assert handler.delete_video_file_with_retry(video, max_attempts=1, retry_delay=1) is False
 
 
@@ -256,8 +261,9 @@ def test_wait_for_file_release_returns_true_after_access_denied_then_unlock(hand
     free_proc = Mock()
     free_proc.open_files.return_value = []
 
-    with patch("unpackr.core.file_handler.psutil.process_iter", side_effect=[[denied_proc], [free_proc]]), patch(
-        "unpackr.core.file_handler.time.sleep"
+    with (
+        patch("unpackr.core.file_handler.psutil.process_iter", side_effect=[[denied_proc], [free_proc]]),
+        patch("unpackr.core.file_handler.time.sleep"),
     ):
         assert handler.wait_for_file_release("video.mp4", max_attempts=2, delay=1) is True
 
@@ -365,10 +371,9 @@ def test_process_folder_still_extracts_after_par2_failure(tmp_path):
         ),
         file_handler=SimpleNamespace(
             find_video_files=lambda _folder: [],
-            is_folder_empty_or_removable=lambda _folder, par2_error, archive_error: remove_args.update(
-                {"par2_error": par2_error, "archive_error": archive_error}
-            )
-            or True,
+            is_folder_empty_or_removable=lambda _folder, par2_error, archive_error: (
+                remove_args.update({"par2_error": par2_error, "archive_error": archive_error}) or True
+            ),
             safe_delete_folder=lambda _folder, **kwargs: delete_args.update(kwargs) or True,
         ),
         _remove_sample_videos=lambda vids: vids,
@@ -417,8 +422,12 @@ def test_process_folder_handles_archive_stat_error_in_dry_run(tmp_path):
         stuck_detector=SimpleNamespace(mark_progress=lambda: None),
         dry_run=True,
         dry_run_plan=Plan(),
-        archive_processor=SimpleNamespace(process_par2_files=lambda *_a, **_k: True, process_rar_files=lambda *_a, **_k: True),
-        file_handler=SimpleNamespace(find_video_files=lambda _folder: [], is_folder_empty_or_removable=lambda *_a, **_k: False),
+        archive_processor=SimpleNamespace(
+            process_par2_files=lambda *_a, **_k: True, process_rar_files=lambda *_a, **_k: True
+        ),
+        file_handler=SimpleNamespace(
+            find_video_files=lambda _folder: [], is_folder_empty_or_removable=lambda *_a, **_k: False
+        ),
         _remove_sample_videos=lambda vids: vids,
         _process_subfolder=lambda *_a, **_k: None,
         stats={
@@ -462,13 +471,30 @@ def test_process_folder_live_branches_for_failed_move_and_locked_corrupt_video(t
     destination.mkdir()
     deleted = {"n": 0}
 
+    from unpackr.core.tool_evidence import ToolEvidence
+    from unpackr.core.video_processor import VideoVerdict
+
+    vp = SimpleNamespace(last_verdict=None)
+
+    def _check_video(path):
+        if path.name == "good.mp4":
+            vp.last_verdict = VideoVerdict(True, "healthy", "video_ok")
+            return True
+        ev = ToolEvidence("ffmpeg", 1, "exit", "positive_damage", "Invalid data found")
+        vp.last_verdict = VideoVerdict(False, "corrupt", "video_corrupt", "Invalid data found", evidence=ev)
+        return False
+
+    vp.check_video_health = _check_video
+
     app = SimpleNamespace(
         recursion_guard=SimpleNamespace(current_depth=0),
         _update_progress=lambda *_a, **_k: None,
         stuck_detector=SimpleNamespace(mark_progress=lambda: None),
         dry_run=False,
         dry_run_plan=None,
-        archive_processor=SimpleNamespace(process_par2_files=lambda *_a, **_k: True, process_rar_files=lambda *_a, **_k: True),
+        archive_processor=SimpleNamespace(
+            process_par2_files=lambda *_a, **_k: True, process_rar_files=lambda *_a, **_k: True
+        ),
         file_handler=SimpleNamespace(
             find_video_files=lambda _folder: [good, bad],
             move_file=lambda *_a, **_k: False,
@@ -489,7 +515,7 @@ def test_process_folder_live_branches_for_failed_move_and_locked_corrupt_video(t
             "videos_failed": 0,
         },
         failed_deletions=[],
-        video_processor=SimpleNamespace(check_video_health=lambda path: path.name == "good.mp4"),
+        video_processor=vp,
     )
 
     bind_app_helpers(app)

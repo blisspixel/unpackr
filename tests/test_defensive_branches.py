@@ -104,8 +104,9 @@ def test_error_recovery_safe_move_branches(tmp_path, monkeypatch):
     def bad_move(a, b):
         Path(b).write_text("x", encoding="utf-8")
         Path(a).unlink()
+        return False
 
-    monkeypatch.setattr("shutil.move", bad_move)
+    monkeypatch.setattr(ErrorRecovery, "_relocate_to_temp", staticmethod(bad_move))
     assert ErrorRecovery.safe_move(src2, dst2, atomic=True, verify_integrity=True) is False
 
 

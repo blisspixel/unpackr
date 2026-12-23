@@ -3,13 +3,19 @@ Defensive programming utilities for Unpackr.
 Input validation, state verification, and error recovery.
 """
 
+import errno
 import logging
+import os
+import shutil
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from functools import wraps
 from pathlib import Path
 from typing import Any, cast
+
+from unpackr.utils.filesystem_policy import fsync_dir
 
 
 class ValidationError(Exception):
@@ -376,21 +382,65 @@ class ErrorRecovery:
         return False
 
     @staticmethod
+    def _is_cross_device_error(exc: OSError) -> bool:
+        return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+
+    @staticmethod
+    def _relocate_to_temp(src: Path, temp_dst: Path) -> bool:
+        """Move ``src`` to ``temp_dst`` on the destination filesystem.
+
+        Returns ``False`` when an atomic same-filesystem ``os.rename`` moved the
+        file directly, or ``True`` when a cross-device copy was written and
+        ``os.fsync``-ed to ``temp_dst`` while ``src`` remains untouched until the
+        caller commits ``temp_dst`` to its final destination.
+        """
+        try:
+            os.rename(src, temp_dst)
+            return False
+        except OSError as exc:
+            if not ErrorRecovery._is_cross_device_error(exc):
+                raise
+        with src.open("rb") as src_fh, temp_dst.open("wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh, 1024 * 1024)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
+        with suppress(OSError):
+            shutil.copystat(src, temp_dst)
+        return True
+
+    @staticmethod
+    def _cleanup_failed_relocation(src: Path, temp_dst: Path | None, *, cross_device: bool) -> None:
+        if temp_dst is None or not os.path.lexists(temp_dst):
+            return
+        if cross_device or os.path.lexists(src):
+            with suppress(OSError):
+                temp_dst.unlink()
+            return
+        try:
+            os.rename(temp_dst, src)
+            logging.warning(f"Restored source after failed move attempt: {src}")
+        except OSError as restore_error:
+            logging.error(f"Failed to restore source {src} from temporary move file {temp_dst}: {restore_error}")
+
+    @staticmethod
     def safe_move(
         src: Path, dst: Path, max_attempts: int = 3, verify_integrity: bool = True, atomic: bool = True
     ) -> bool:
         """
-        Safely move file with retries, integrity verification, and atomic operation support.
+        Safely move a file with retries, integrity verification, and durable cross-device handling.
 
-        Atomic mode (default): Moves to temporary file first, then renames to final destination.
-        This ensures the destination file is never in a partial state.
+        Moves on the same filesystem use ``os.rename`` (via a sibling temporary name
+        when ``atomic=True``). Across filesystems (``EXDEV``), the bytes are copied
+        to a sibling temporary file, synced with ``os.fsync``, verified by size,
+        renamed into ``dst``, and directory-synced on POSIX before ``os.unlink(src)``
+        ever runs.
 
         Args:
             src: Source path
             dst: Destination path
             max_attempts: Maximum attempts
             verify_integrity: Verify file size after move
-            atomic: Use atomic rename operation (move to temp, then rename)
+            atomic: Stage through a temporary sibling file on the same filesystem too
 
         Returns:
             True if moved successfully, False otherwise
@@ -398,9 +448,6 @@ class ErrorRecovery:
         if not src.exists():
             logging.error(f"Source does not exist: {src}")
             return False
-
-        import shutil
-        import time
 
         # Get source file size before move
         try:
@@ -410,72 +457,82 @@ class ErrorRecovery:
             return False
 
         for attempt in range(max_attempts):
-            temp_dst = None
+            temp_dst: Path | None = None
+            cross_device = False
+            dst_existed = os.path.lexists(dst)
+            committed_dst = False
             try:
                 if atomic:
-                    # Atomic move: first move to temp file, then rename to final destination
-                    # This ensures destination is never partially written
                     temp_dst = dst.parent / f".tmp_{dst.name}_{uuid.uuid4().hex}"
+                    cross_device = ErrorRecovery._relocate_to_temp(src, temp_dst)
 
-                    # Use shutil.move to temp location
-                    shutil.move(str(src), str(temp_dst))
-
-                    # Verify integrity if requested
-                    if verify_integrity:
+                    if verify_integrity or cross_device:
                         dest_size = temp_dst.stat().st_size
                         if dest_size != source_size:
                             logging.error(f"Size mismatch after move: {source_size} != {dest_size}")
-                            if src.exists():
-                                with suppress(OSError):
-                                    temp_dst.unlink()
-                            else:
-                                with suppress(OSError):
-                                    shutil.move(str(temp_dst), str(src))
+                            ErrorRecovery._cleanup_failed_relocation(src, temp_dst, cross_device=cross_device)
                             return False
 
-                    # Atomic rename (this is atomic on most filesystems)
                     temp_dst.replace(dst)
+                    committed_dst = True
+                    fsync_dir(dst.parent)
+
+                    if cross_device:
+                        os.unlink(src)
+                        with suppress(OSError):
+                            fsync_dir(src.parent)
 
                     logging.info(f"Successfully moved (atomic) {src.name} ({source_size} bytes)")
                     return True
 
-                else:
-                    # Non-atomic move (original behavior)
-                    shutil.move(str(src), str(dst))
-
-                    # Verify integrity if requested
-                    if verify_integrity:
-                        try:
-                            dest_size = dst.stat().st_size
-                            if dest_size != source_size:
-                                logging.error(f"Size mismatch after move: {source_size} != {dest_size}")
-                                if src.exists():
-                                    with suppress(OSError):
-                                        dst.unlink()
-                                return False
-                        except Exception as e:
-                            logging.error(f"Cannot verify moved file {dst}: {e}")
-                            return False
-
-                    logging.info(f"Successfully moved {src.name} ({source_size} bytes)")
+                # Non-atomic path: direct rename on same filesystem; staged fsync copy on EXDEV.
+                try:
+                    os.rename(src, dst)
+                    committed_dst = True
+                except OSError as exc:
+                    if not ErrorRecovery._is_cross_device_error(exc):
+                        raise
+                    cross_device = True
+                    temp_dst = dst.parent / f".tmp_{dst.name}_{uuid.uuid4().hex}"
+                    ErrorRecovery._relocate_to_temp(src, temp_dst)
+                    dest_size = temp_dst.stat().st_size
+                    if dest_size != source_size:
+                        logging.error(f"Size mismatch after move: {source_size} != {dest_size}")
+                        ErrorRecovery._cleanup_failed_relocation(src, temp_dst, cross_device=True)
+                        return False
+                    temp_dst.replace(dst)
+                    committed_dst = True
+                    fsync_dir(dst.parent)
+                    os.unlink(src)
+                    with suppress(OSError):
+                        fsync_dir(src.parent)
+                    logging.info(f"Successfully moved (cross-device) {src.name} ({source_size} bytes)")
                     return True
+
+                if verify_integrity:
+                    try:
+                        dest_size = dst.stat().st_size
+                        if dest_size != source_size:
+                            logging.error(f"Size mismatch after move: {source_size} != {dest_size}")
+                            if src.exists():
+                                with suppress(OSError):
+                                    dst.unlink()
+                            return False
+                    except Exception as e:
+                        logging.error(f"Cannot verify moved file {dst}: {e}")
+                        return False
+
+                fsync_dir(dst.parent)
+                logging.info(f"Successfully moved {src.name} ({source_size} bytes)")
+                return True
 
             except Exception as e:
                 logging.warning(f"Move attempt {attempt + 1}/{max_attempts} failed: {e}")
 
-                # Cleanup temp file if it exists
-                if temp_dst and temp_dst.exists():
-                    if not src.exists():
-                        try:
-                            shutil.move(str(temp_dst), str(src))
-                            logging.warning(f"Restored source after failed move attempt: {src}")
-                        except Exception as restore_error:
-                            logging.error(
-                                f"Failed to restore source {src} from temporary move file {temp_dst}: {restore_error}"
-                            )
-                    else:
-                        with suppress(OSError):
-                            temp_dst.unlink()
+                ErrorRecovery._cleanup_failed_relocation(src, temp_dst, cross_device=cross_device)
+                if committed_dst and cross_device and not dst_existed and os.path.lexists(src) and os.path.lexists(dst):
+                    with suppress(OSError):
+                        dst.unlink()
 
                 if attempt < max_attempts - 1:
                     time.sleep(1)

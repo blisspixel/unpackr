@@ -101,6 +101,8 @@ class Config:
         "max_videos_per_folder": 500,
         "max_subfolder_depth": 20,
         "stuck_timeout_hours": 3,
+        "tool_stall_seconds": 120,
+        "vhealth_reverify_percent": 5,
         "file_delete_max_attempts": 5,
         "file_delete_retry_delay": 1,
         "folder_delete_max_attempts": 2,
@@ -211,6 +213,8 @@ class Config:
             "max_videos_per_folder": (1, 10000, "Maximum videos per folder", 500),
             "max_subfolder_depth": (1, 50, "Maximum subfolder depth", 20),
             "stuck_timeout_hours": (1, 24, "Stuck timeout hours", 3),
+            "tool_stall_seconds": (10, 86400, "Tool stall timeout seconds", 120),
+            "vhealth_reverify_percent": (0, 100, "vhealth incremental re-verify percent", 5),
             "file_delete_max_attempts": (1, 100, "File deletion attempts", 5),
             "file_delete_retry_delay": (1, 3600, "File deletion retry delay", 1),
             "folder_delete_max_attempts": (1, 100, "Folder deletion attempts", 2),
@@ -508,6 +512,16 @@ class Config:
     def stuck_timeout_hours(self) -> int:
         """Get stuck detection timeout in hours."""
         return self._get_int("stuck_timeout_hours", 3)
+
+    @property
+    def tool_stall_seconds(self) -> int:
+        """Seconds without tool progress before declaring a subprocess stalled."""
+        return self._get_int("tool_stall_seconds", 120)
+
+    @property
+    def vhealth_reverify_percent(self) -> int:
+        """Percentage of ledger-cached videos to re-verify on each incremental vhealth scan."""
+        return self._get_int("vhealth_reverify_percent", 5)
 
     @property
     def file_delete_max_attempts(self) -> int:

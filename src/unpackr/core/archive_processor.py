@@ -15,8 +15,16 @@ from pathlib import Path
 
 from unpackr.core.config import ConfigSource
 from unpackr.core.junk_rules import dangerous_extensions
+from unpackr.core.par2_index import (
+    Par2FolderAnalysis,
+    Par2SetInfo,
+    inspect_par2_folder,
+    read_sfv_files,
+    set_key_for_archive_member,
+)
 from unpackr.core.remover import Remover, is_internal
 from unpackr.core.safety_invariants import InvariantEnforcer
+from unpackr.core.tool_evidence import EndReason, ToolEvidence, infer_end_reason
 from unpackr.core.write_activity import Activity, FileStamp, file_stamp, observe_many, probe_writer, recheck_many
 from unpackr.utils.defensive import StateValidator
 from unpackr.utils.error_messages import log_error
@@ -69,6 +77,7 @@ class ArchiveOutcome:
     reason_code: str
     detail: str
     volumes: list[Path] = field(default_factory=list[Path])
+    evidence: ToolEvidence | None = None
 
 
 def _volume_gaps(numbers: list[int], start: int) -> list[int]:
@@ -85,13 +94,20 @@ def _volume_gaps(numbers: list[int], start: int) -> list[int]:
     return gaps
 
 
-def find_archive_sets(folder: Path) -> list[ArchiveSet]:
+def find_archive_sets(
+    folder: Path,
+    *,
+    par2_analysis: Par2FolderAnalysis | None = None,
+    sfv_names: set[str] | None = None,
+) -> list[ArchiveSet]:
     """Group the archive files in a folder into sets and report missing volumes.
 
-    Recognizes plain ``.7z`` and ``.rar`` files, split 7z sets (``.7z.001``),
-    RAR part sets (``.part01.rar``) and old-style RAR sets (``.rar`` + ``.r00``).
-    Missing volumes are reported for gaps in the numbering and for a missing
-    first volume; a missing final volume cannot be seen from names alone.
+    Recognizes plain ``.7z``, ``.rar``, and ``.zip`` files, split 7z sets
+    (``.7z.001``), RAR part sets (``.part01.rar``), old-style RAR sets
+    (``.rar`` + ``.r00``), and spanned ZIP sets (``.z01`` + ``.zip``). When
+    ``par2_analysis`` or ``sfv_names`` is provided, missing volumes—including a
+    missing final volume—are also discovered from PAR 2.0 FileDesc packets and
+    ``.sfv`` manifests.
     """
     try:
         files = sorted(f for f in folder.iterdir() if f.is_file() and not is_linklike(f))
@@ -222,6 +238,36 @@ def find_archive_sets(folder: Path) -> list[ArchiveSet]:
             ArchiveSet(name=f"{base}.rar", kind="rar-volumes", volumes=[vols[n] for n in nums], missing=missing)
         )
 
+    if par2_analysis is not None or sfv_names:
+        disk_names_lower = {f.name.lower() for f in files}
+        planned_target_lowers = {
+            Path(target).name.lower() for target, _ in (par2_analysis.planned_renames.values() if par2_analysis else ())
+        }
+        expected_by_key: dict[str, list[str]] = {}
+        if par2_analysis is not None:
+            for missing_list in par2_analysis.missing_by_set.values():
+                for raw_name in missing_list:
+                    leaf = Path(raw_name).name
+                    key = set_key_for_archive_member(leaf)
+                    if key is not None:
+                        expected_by_key.setdefault(key, []).append(leaf)
+        if sfv_names:
+            for raw_name in sorted(sfv_names):
+                leaf = Path(raw_name).name
+                leaf_lower = leaf.lower()
+                if leaf_lower in disk_names_lower or leaf_lower in planned_target_lowers:
+                    continue
+                key = set_key_for_archive_member(leaf)
+                if key is not None:
+                    expected_by_key.setdefault(key, []).append(leaf)
+        for aset in sets:
+            aset_key = aset.name.lower()
+            known_lower = {v.name.lower() for v in aset.volumes} | {m.lower() for m in aset.missing}
+            for cand_name in expected_by_key.get(aset_key, ()):
+                if cand_name.lower() not in known_lower:
+                    aset.missing.append(cand_name)
+                    known_lower.add(cand_name.lower())
+
     return sorted(sets, key=lambda s: s.name.lower())
 
 
@@ -346,53 +392,128 @@ def _extract_7z_diagnostics(stdout: str, stderr: str) -> list[str]:
     return diagnostics
 
 
-def classify_extract_failure(
-    stdout: str, stderr: str, code: int, timeout: int, *, success: bool = False
-) -> tuple[str, str, str]:
-    """Map a failed 7z extraction to (status, reason_code, detail).
+def _extract_7z_system_error(stdout: str, stderr: str) -> str | None:
+    """Return a matching 7-Zip OS/machine error line (e.g. System ERROR / errno= / EACCES) if present."""
+    combined_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        low = stripped.lower()
+        if stripped and (low.startswith("system error:") or "errno=" in low):
+            combined_lines.append(stripped)
 
-    Timeout is decided strictly from the subprocess result (``not success and code == -1``),
-    never from words in the archive or member path. Keyword matching runs only on 7-Zip
-    diagnostic phrases with paths stripped; ambiguous failures stay held.
+    prev_system_error = False
+    for line in combined_lines:
+        low = line.lower()
+        if low.startswith(_SEVENZIP_PATH_ECHO_PREFIXES) or low.startswith("- "):
+            prev_system_error = False
+            continue
+        if low.startswith("system error:"):
+            prev_system_error = True
+            rest = line[len("system error:") :].strip()
+            if rest:
+                return line
+            continue
+        if "errno=" in low:
+            return line
+        if prev_system_error:
+            return line
+    return None
+
+
+def classify_extract_evidence(
+    stdout: str,
+    stderr: str,
+    code: int,
+    timeout: int,
+    *,
+    success: bool = False,
+    end_reason: EndReason = "exit",
+    duration_s: float = 0.0,
+) -> tuple[str, str, str, ToolEvidence]:
+    """Map a failed 7z extraction to (status, reason_code, detail, evidence).
+
+    Timeout/cancel/machine failures always return ``held`` with non-damage
+    evidence. Only positive 7-Zip diagnostics with paths stripped classify as
+    damage (or broken incomplete/password sets).
     """
-    if not success and code == -1:
-        return "held", "archive_timeout", f"Operation timed out after {timeout}s"
+    combined_low = f"{stdout}\n{stderr}".lower()
+    if end_reason == "cancel" or code == 255 or "break signaled" in combined_low:
+        ev = ToolEvidence("7z", code, "cancel", "cancelled", "7-Zip stopped on cancel", duration_s)
+        return "held", "archive_cancelled", "7-Zip was stopped by user (exit 255)", ev
+    if end_reason in ("stall", "cap") or (not success and code == -1):
+        matched = "stalled with no progress" if end_reason == "stall" else f"timed out after {timeout}s"
+        ev = ToolEvidence("7z", code, end_reason, "machine_failure", matched, duration_s)
+        return "held", "archive_timeout", f"Operation timed out after {timeout}s", ev
     if code == 8:
-        return "held", "archive_extract_failed", "7-Zip ran out of memory (exit 8)"
-    if code == 255:
-        return "held", "archive_extract_failed", "7-Zip was stopped by user (exit 255)"
+        ev = ToolEvidence("7z", code, end_reason, "machine_failure", "7-Zip ran out of memory (exit 8)", duration_s)
+        return "held", "archive_extract_failed", "7-Zip ran out of memory (exit 8)", ev
 
     diagnostics = _extract_7z_diagnostics(stdout, stderr)
     joined = "\n".join(diagnostics)
 
-    if any(k in joined for k in ("no space left on device", "not enough space", "disk full")):
-        return "held", "disk_space_low", "Disk full during extraction"
-    if any(k in joined for k in ("wrong password", "encrypted archive", "enter password")):
-        return "held", "archive_password", "Archive is password-protected"
-    if any(
-        k in joined
-        for k in (
-            "missing volume",
-            "unexpected end of archive",
-            "unavailable data",
-            "is not archive",
-            "can not open the file as archive",
-            "cannot open the file as archive",
-        )
+    for marker in ("no space left on device", "not enough space", "disk full"):
+        if marker in joined:
+            ev = ToolEvidence("7z", code, end_reason, "machine_failure", marker, duration_s)
+            return "held", "disk_space_low", "Disk full during extraction", ev
+
+    # OS-level permission/I/O errors (System ERROR: / errno=13 / Permission denied) must win
+    # over "cannot open the file as archive", which 7-Zip emits alongside EACCES.
+    sys_err = _extract_7z_system_error(stdout, stderr)
+    if sys_err is not None:
+        ev = ToolEvidence("7z", code, end_reason, "machine_failure", sys_err, duration_s)
+        return "held", "archive_unreadable", f"Archive file not accessible ({sys_err})", ev
+
+    for marker in ("permission denied", "access is denied", "input/output error", "i/o error"):
+        if marker in joined:
+            ev = ToolEvidence("7z", code, end_reason, "machine_failure", marker, duration_s)
+            return "held", "archive_extract_failed", f"Archive access error ({marker})", ev
+
+    for marker in ("wrong password", "encrypted archive", "enter password"):
+        if marker in joined:
+            ev = ToolEvidence("7z", code, end_reason, "positive_damage", marker, duration_s)
+            return "held", "archive_password", "Archive is password-protected", ev
+
+    for marker in (
+        "missing volume",
+        "unexpected end of archive",
+        "unavailable data",
+        "is not archive",
+        "can not open the file as archive",
+        "cannot open the file as archive",
     ):
-        return "held", "archive_incomplete", "Archive is incomplete (a volume is missing or cut short)"
-    if any(k in joined for k in ("crc failed", "data error", "headers error")):
-        return "failed", "archive_corrupt", "Archive data is damaged (CRC or data error)"
-    if any(k in joined for k in ("cannot find", "can not open file", "cannot open file", "the system cannot find")):
-        return "held", "archive_unreadable", "Archive file not accessible"
-    return "held", "archive_extract_failed", f"7z returned error code {code}"
+        if marker in joined:
+            ev = ToolEvidence("7z", code, end_reason, "positive_damage", marker, duration_s)
+            return "held", "archive_incomplete", "Archive is incomplete (a volume is missing or cut short)", ev
+
+    for marker in ("crc failed", "data error", "headers error"):
+        if marker in joined:
+            line = next((d for d in diagnostics if marker in d), marker)
+            ev = ToolEvidence("7z", code, end_reason, "positive_damage", line, duration_s)
+            return "failed", "archive_corrupt", "Archive data is damaged (CRC or data error)", ev
+
+    for marker in ("cannot find", "can not open file", "cannot open file", "the system cannot find"):
+        if marker in joined:
+            ev = ToolEvidence("7z", code, end_reason, "machine_failure", marker, duration_s)
+            return "held", "archive_unreadable", "Archive file not accessible", ev
+
+    ev = ToolEvidence("7z", code, end_reason, "machine_failure", f"7z returned error code {code}", duration_s)
+    return "held", "archive_extract_failed", f"7z returned error code {code}", ev
+
+
+def classify_extract_failure(
+    stdout: str, stderr: str, code: int, timeout: int, *, success: bool = False
+) -> tuple[str, str, str]:
+    """Map a failed 7z extraction to (status, reason_code, detail)."""
+    status, reason_code, detail, _evidence = classify_extract_evidence(stdout, stderr, code, timeout, success=success)
+    return status, reason_code, detail
 
 
 _PAR2_VOLUME = re.compile(r"\.vol\d+[+-]\d+\.par2$", re.IGNORECASE)
-# par2cmdline exit codes that say something about the data (1 repair possible,
-# 2 repair not possible, 4 insufficient critical data, 5 repair failed); the
-# others (3 bad arguments, 6 file I/O, 7 logic, 8 memory, ...) are tool errors.
-_PAR2_DAMAGE_CODES = {1, 2, 4, 5}
+# par2cmdline exit codes that indicate missing/damaged data (1 repair possible,
+# 2 repair not possible, 5 repair failed). Exit 4 ("insufficient critical data")
+# is classified as not_judged rather than positive damage; 3, 6, 7, 8 are tool errors
+# and 9 is cancelled.
+_PAR2_DAMAGE_CODES = {1, 2, 5}
 _PAR2_FAILURE_TEXT = (
     "repair failed",
     "repair is not possible",
@@ -402,15 +523,25 @@ _PAR2_FAILURE_TEXT = (
     "damaged beyond repair",
     "insufficient",
 )
+_PAR2_QUOTED_PATH_RE = re.compile(r'"[^"]*"')
+_PAR2_FILENAME_ECHO_RE = re.compile(
+    r"^((?:loading|opening|target|scanning|file)\s*:?\s*)(.+?)(\s+-\s+.*)?$",
+    re.IGNORECASE,
+)
+_PAR2_MACHINE_ERROR_RE = re.compile(
+    r"(could not open\b|permission denied|access is denied|input/output error|i/o error|errno\s*=)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
 class Par2Outcome:
-    """What PAR2 said about a folder: verified, repaired, damaged, error, unavailable or none."""
+    """What PAR2 said about a folder: verified, repaired, damaged, error, cancelled, unavailable or none."""
 
     status: str
     reason_code: str
     detail: str
+    evidence: ToolEvidence | None = None
 
     @property
     def ok(self) -> bool:
@@ -440,21 +571,97 @@ def par2_set_heads(par2_files: list[Path]) -> list[Path]:
     return sorted(heads)
 
 
+def _strip_par2_diagnostic_lines(stdout: str, stderr: str) -> tuple[list[str], str | None]:
+    """Return (sanitized lowercased diagnostic lines, machine_error_line or None)."""
+    clean_lines: list[str] = []
+    machine_error: str | None = None
+    for raw in f"{stdout}\n{stderr}".splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if _PAR2_MACHINE_ERROR_RE.search(stripped):
+            if machine_error is None:
+                machine_error = stripped
+            continue
+        # Strip quoted file paths before matching diagnostic phrases so filenames
+        # like "Insufficient.Evidence.2025.mkv" never trigger failure keywords.
+        no_quotes = _PAR2_QUOTED_PATH_RE.sub('""', stripped)
+        echo_match = _PAR2_FILENAME_ECHO_RE.match(no_quotes)
+        if echo_match:
+            prefix = echo_match.group(1)
+            suffix = echo_match.group(3) or ""
+            no_quotes = f'{prefix}""{suffix}'
+        clean_lines.append(no_quotes.lower())
+    return clean_lines, machine_error
+
+
+def classify_par2_evidence(
+    stdout: str,
+    stderr: str,
+    code: int,
+    success: bool,
+    *,
+    end_reason: EndReason = "exit",
+    duration_s: float = 0.0,
+) -> tuple[str, str, str, ToolEvidence]:
+    """Map one ``par2 r`` run to (status, reason_code, detail, evidence)."""
+    clean_lines, machine_error = _strip_par2_diagnostic_lines(stdout, stderr)
+    clean_text = "\n".join(clean_lines)
+
+    if end_reason == "cancel" or code == 9 or code == 255 or "cancelled." in clean_text:
+        ev = ToolEvidence("par2", code, "cancel", "cancelled", "par2 was cancelled", duration_s)
+        return "cancelled", "par2_cancelled", "par2 was cancelled", ev
+
+    if end_reason in ("stall", "cap") or (not success and (code == -1 or "timeout" in clean_text)):
+        if end_reason in ("stall", "cap") or "timeout" in clean_text or (code == -1 and not clean_text.strip()):
+            ev = ToolEvidence("par2", code, end_reason, "machine_failure", "par2 timed out", duration_s)
+            return "error", "par2_timeout", "par2 timed out", ev
+        detail = f"par2 failed to run: {stderr.strip()[:120]}"
+        ev = ToolEvidence("par2", code, "error", "machine_failure", detail, duration_s)
+        return "error", "par2_tool_error", detail, ev
+
+    if machine_error is not None:
+        ev = ToolEvidence("par2", code, end_reason, "machine_failure", machine_error, duration_s)
+        return "error", "par2_tool_error", f"par2 could not read file ({machine_error})", ev
+
+    if code == 4:
+        ev = ToolEvidence(
+            "par2",
+            code,
+            end_reason,
+            "not_judged",
+            "PAR2 files lack sufficient critical data (par2 exit 4)",
+            duration_s,
+        )
+        return "error", "par2_tool_error", "par2 lacked sufficient critical index data (par2 exit 4)", ev
+
+    if code in (3, 6, 7, 8):
+        ev = ToolEvidence("par2", code, end_reason, "machine_failure", f"par2 tool error exit {code}", duration_s)
+        return "error", "par2_tool_error", f"par2 failed (exit {code}); the data was not judged", ev
+
+    matched_phrase = next((k for k in _PAR2_FAILURE_TEXT if k in clean_text), "")
+    if code in _PAR2_DAMAGE_CODES or matched_phrase:
+        line = next((ln for ln in clean_lines if matched_phrase and matched_phrase in ln), matched_phrase)
+        matched_desc = line or f"par2 damage exit {code}"
+        ev = ToolEvidence("par2", code, end_reason, "positive_damage", matched_desc, duration_s)
+        return "damaged", "par2_damaged", f"damaged and PAR2 cannot repair it (par2 exit {code})", ev
+
+    if not success or code != 0:
+        ev = ToolEvidence("par2", code, end_reason, "machine_failure", f"par2 exit {code}", duration_s)
+        return "error", "par2_tool_error", f"par2 failed (exit {code}); the data was not judged", ev
+
+    if "repair complete" in clean_text or "repaired successfully" in clean_text:
+        ev = ToolEvidence("par2", code, end_reason, "repairable", "repair complete", duration_s)
+        return "repaired", "par2_repaired", "repaired", ev
+
+    ev = ToolEvidence("par2", code, end_reason, "not_judged", "all files correct", duration_s)
+    return "verified", "par2_verified", "all files correct", ev
+
+
 def classify_par2_result(stdout: str, stderr: str, code: int, success: bool) -> tuple[str, str, str]:
     """Map one ``par2 r`` run to (status, reason_code, detail)."""
-    text = f"{stdout}\n{stderr}".lower()
-    if not success and (code == -1 or "timeout" in text):
-        if "timeout" in text or (code == -1 and not text.strip()):
-            return "error", "par2_timeout", "par2 timed out"
-        if code == -1:
-            return "error", "par2_tool_error", f"par2 failed to run: {stderr.strip()[:120]}"
-    if code in _PAR2_DAMAGE_CODES or any(k in text for k in _PAR2_FAILURE_TEXT):
-        return "damaged", "par2_damaged", f"damaged and PAR2 cannot repair it (par2 exit {code})"
-    if not success or code != 0:
-        return "error", "par2_tool_error", f"par2 failed (exit {code}); the data was not judged"
-    if "repair complete" in text or "repaired successfully" in text:
-        return "repaired", "par2_repaired", "repaired"
-    return "verified", "par2_verified", "all files correct"
+    status, reason_code, detail, _evidence = classify_par2_evidence(stdout, stderr, code, success)
+    return status, reason_code, detail
 
 
 def is_archive_related(path: Path) -> bool:
@@ -508,14 +715,28 @@ class ArchiveProcessor:
         self.last_volume_stamps: dict[Path, FileStamp | None] = {}
         self.last_par2 = Par2Outcome("none", "", "")
         self._last_path_check: str = "archive_unsafe_paths"
+        self._last_path_evidence: ToolEvidence | None = None
         self._last_unpacked_bytes: int | None = None
         # Remover (quarantine, trash or permanent delete); nothing is removed without one.
         self.remover: Remover | None = None
+
+    def _stall_seconds(self) -> float:
+        getter = getattr(self.config, "get", None)
+        raw = getter("tool_stall_seconds", 120) if callable(getter) else getattr(self.config, "tool_stall_seconds", 120)
+        if isinstance(raw, bool):
+            return 120.0
+        if isinstance(raw, (int, float, str)):
+            try:
+                return max(0.05, float(raw))
+            except ValueError:
+                return 120.0
+        return 120.0
 
     def _reset_path_check(self) -> None:
         # A method (not an inline assignment) so the type checker does not pin
         # the attribute to this literal across the _validate_archive_paths call.
         self._last_path_check = "archive_unsafe_paths"
+        self._last_path_evidence = None
         self._last_unpacked_bytes = None
 
     @staticmethod
@@ -542,7 +763,9 @@ class ArchiveProcessor:
         self.last_outcomes = []
         self.last_volume_stamps = {}
         try:
-            archive_sets = find_archive_sets(folder)
+            par2_analysis = inspect_par2_folder(folder)
+            sfv_names = read_sfv_files(folder)
+            archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
             if not archive_sets:
                 return True  # No archive files to process
 
@@ -612,7 +835,13 @@ class ArchiveProcessor:
         )
         return ArchiveOutcome(archive_set.name, "held", "archive_still_writing", detail, list(archive_set.volumes))
 
-    def preflight_set(self, archive_set: ArchiveSet, folder: Path) -> ArchiveOutcome | None:
+    def preflight_set(
+        self,
+        archive_set: ArchiveSet,
+        folder: Path,
+        *,
+        par2_analysis: Par2FolderAnalysis | None = None,
+    ) -> ArchiveOutcome | None:
         """Read-only checks that decide whether a set can be extracted.
 
         Returns the outcome for a set that must not be extracted (still being
@@ -621,8 +850,8 @@ class ArchiveProcessor:
         this too, so the plan holds and blocks the same sets the live run will.
         """
 
-        def outcome(status: str, code: str, detail: str) -> ArchiveOutcome:
-            return ArchiveOutcome(archive_set.name, status, code, detail, list(archive_set.volumes))
+        def outcome(status: str, code: str, detail: str, evidence: ToolEvidence | None = None) -> ArchiveOutcome:
+            return ArchiveOutcome(archive_set.name, status, code, detail, list(archive_set.volumes), evidence=evidence)
 
         volume_stamps: dict[Path, FileStamp | None] = {}
         if archive_set.volumes:
@@ -642,6 +871,15 @@ class ArchiveProcessor:
 
         if archive_set.missing or archive_set.first is None:
             missing = self.describe_missing(archive_set.missing)
+            if par2_analysis is not None and self.system_check.get_tool_command("par2"):
+                ref_names = {v.name for v in archive_set.volumes} | set(archive_set.missing)
+                pset = par2_analysis.set_for_filenames(ref_names)
+                if pset is not None and par2_analysis.can_repair_by_set.get(pset.set_id, False):
+                    detail = f"missing {missing}; PAR2 has {pset.recovery_blocks} recovery block(s) to repair it"
+                    ev = ToolEvidence(
+                        "par2", None, "exit", "repairable", f"missing {missing}; repairable by {pset.head_file.name}"
+                    )
+                    return outcome("held", "par2_repair_expected", detail, ev)
             if archive_set.kind == "7z-split":
                 logging.warning(f"Incomplete 7z archive detected in {folder}: {archive_set.name} (missing {missing})")
             log_error(
@@ -650,22 +888,46 @@ class ArchiveProcessor:
                 action="Re-download the missing volume. The volumes already here will be removed",
                 location=folder,
             )
-            return outcome("held", "archive_volume_missing", f"missing {missing}")
+            ev = ToolEvidence("preflight", None, "exit", "positive_damage", f"missing {missing}")
+            return outcome("held", "archive_volume_missing", f"missing {missing}", ev)
 
         archive_file = archive_set.first
         sevenzip_cmd = self.system_check.get_tool_command("7z")
         if not sevenzip_cmd:
             logging.error("7-Zip executable unavailable or configured with an unsafe relative path")
-            return outcome("held", "tool_missing", "7-Zip unavailable")
+            ev = ToolEvidence("7z", None, "error", "machine_failure", "7-Zip unavailable")
+            return outcome("held", "tool_missing", "7-Zip unavailable", ev)
 
         # SECURITY: Check archive contents for path traversal before extraction
         self._reset_path_check()
         if self._validate_archive_paths(archive_file, folder, sevenzip_cmd):
             return None
+        path_ev = self._last_path_evidence
         if self._last_path_check in ("archive_password", "archive_unlistable"):
             held_after = self._recheck_volumes_held(archive_set, folder, volume_stamps)
             if held_after is not None:
                 return held_after
+        if self._last_path_check == "archive_cancelled":
+            return outcome("held", "archive_cancelled", "Archive listing cancelled by user", path_ev)
+        if self._last_path_check == "archive_list_timeout":
+            log_error(
+                what_failed=f"Archive listing timed out: {archive_file.name}",
+                reason="7-Zip listing did not finish before timeout",
+                action="File kept for retry; check disk/NAS throughput",
+                location=archive_file.parent,
+            )
+            return outcome("held", "archive_list_timeout", "7-Zip listing timed out", path_ev)
+        if self._last_path_check in ("archive_unreadable", "archive_list_error"):
+            reason_detail = (
+                path_ev.matched_line if path_ev and path_ev.matched_line else "7-Zip could not access archive"
+            )
+            log_error(
+                what_failed=f"Could not read {archive_file.name}",
+                reason=reason_detail,
+                action="Kept for retry; check file permissions or storage health",
+                location=archive_file.parent,
+            )
+            return outcome("held", self._last_path_check, reason_detail, path_ev)
         if self._last_path_check == "archive_password":
             log_error(
                 what_failed=f"Could not open {archive_file.name}",
@@ -673,7 +935,7 @@ class ArchiveProcessor:
                 action="Re-download an unprotected copy. These volumes will be removed",
                 location=archive_file.parent,
             )
-            return outcome("held", "archive_password", "Archive is password-protected")
+            return outcome("held", "archive_password", "Archive is password-protected", path_ev)
         if self._last_path_check == "archive_unlistable":
             log_error(
                 what_failed=f"Could not read {archive_file.name}",
@@ -681,7 +943,7 @@ class ArchiveProcessor:
                 action="Re-download the set. These volumes will be removed",
                 location=archive_file.parent,
             )
-            return outcome("held", "archive_unlistable", "7-Zip could not list the archive")
+            return outcome("held", "archive_unlistable", "7-Zip could not list the archive", path_ev)
         if self._last_path_check == "archive_dangerous_member":
             log_error(
                 what_failed=f"SECURITY: Blocked {archive_file.name}",
@@ -689,20 +951,20 @@ class ArchiveProcessor:
                 action="Treat the release as fake; do not extract or run anything from it",
                 location=archive_file.parent,
             )
-            return outcome("blocked", "archive_dangerous_member", "contains an executable, script or shortcut")
+            return outcome("blocked", "archive_dangerous_member", "contains an executable, script or shortcut", path_ev)
         log_error(
             what_failed=f"SECURITY: Blocked {archive_file.name}",
             reason="Archive contains unsafe paths (path traversal attempt)",
             action="Do not extract this archive - it may be malicious",
             location=archive_file.parent,
         )
-        return outcome("blocked", "archive_unsafe_paths", "entries would extract outside the folder")
+        return outcome("blocked", "archive_unsafe_paths", "entries would extract outside the folder", path_ev)
 
     def _process_archive_set(self, archive_set: ArchiveSet, folder: Path) -> ArchiveOutcome:
         """Extract one archive set and report what happened to it."""
 
-        def outcome(status: str, code: str, detail: str) -> ArchiveOutcome:
-            return ArchiveOutcome(archive_set.name, status, code, detail, list(archive_set.volumes))
+        def outcome(status: str, code: str, detail: str, evidence: ToolEvidence | None = None) -> ArchiveOutcome:
+            return ArchiveOutcome(archive_set.name, status, code, detail, list(archive_set.volumes), evidence=evidence)
 
         archive_file = archive_set.first or folder / archive_set.name
         try:
@@ -747,15 +1009,21 @@ class ArchiveProcessor:
             # from a failed extraction is never validated, moved, or left clobbering files.
             stage_dir = Path(tempfile.mkdtemp(prefix=".unpackr-x-", dir=folder))
             try:
+                stall_seconds = self._stall_seconds()
+                SubprocessSafety.clear_last_meta()
                 success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
-                    sevenzip_cmd + ["x", f"-o{stage_dir}", "-aoa", "-p-", "-y", "--", str(archive_file.resolve())],
+                    sevenzip_cmd
+                    + ["x", f"-o{stage_dir}", "-aoa", "-p-", "-y", "-bsp1", "--", str(archive_file.resolve())],
                     timeout=extraction_timeout,
                     cwd=folder,
                     operation=f"Archive extraction: {archive_file.name}",
                     use_temp_files=True,
                     process_tracker=self.process_tracker,
+                    stall_seconds=stall_seconds,
+                    watch_dir=stage_dir,
                 )
                 elapsed = time.time() - start_time
+                meta = SubprocessSafety.get_last_meta()
 
                 if success:
                     stage_issue = self._inspect_staged_tree(stage_dir, folder)
@@ -786,8 +1054,21 @@ class ArchiveProcessor:
                     except OSError:
                         shutil.rmtree(stage_dir, ignore_errors=True)
 
-            status, reason_code, reason = classify_extract_failure(
-                stdout or "", stderr or "", code, extraction_timeout, success=success
+            end_reason = infer_end_reason(
+                self.process_tracker,
+                code=code,
+                success=success,
+                meta_end_reason=meta.end_reason if meta is not None else None,
+            )
+            call_duration = meta.duration_s if meta is not None and meta.duration_s > 0 else elapsed
+            status, reason_code, reason, evidence = classify_extract_evidence(
+                stdout or "",
+                stderr or "",
+                code,
+                extraction_timeout,
+                success=success,
+                end_reason=end_reason,
+                duration_s=call_duration,
             )
             if status == "failed" or reason_code in BROKEN_SET_REASONS:
                 held_after = self._recheck_volumes_held(archive_set, folder, volume_stamps)
@@ -800,7 +1081,7 @@ class ArchiveProcessor:
                 location=archive_file.parent,
                 details=stderr[:300] if stderr else None,
             )
-            return outcome(status, reason_code, reason)
+            return outcome(status, reason_code, reason, evidence)
 
         except Exception as e:
             log_error(
@@ -913,7 +1194,20 @@ class ArchiveProcessor:
             self.last_par2 = Par2Outcome("unavailable", "par2_unavailable", "par2 not installed; not verified")
             return False
 
-        results = [self._run_par2_set(main, par2_cmd, folder) for main in par2_set_heads(par2_files)]
+        analysis = inspect_par2_folder(folder)
+        work_items: list[tuple[Path, Par2SetInfo | None]] = []
+        covered_par2: set[Path] = set()
+        for set_info in analysis.sets:
+            work_items.append((set_info.head_file, set_info))
+            covered_par2.update(set_info.par2_files)
+        uncovered_par2 = [f for f in par2_files if f not in covered_par2]
+        for head in par2_set_heads(uncovered_par2):
+            work_items.append((head, None))
+
+        results = [
+            self._run_par2_set(main, par2_cmd, folder, set_info=set_info, analysis=analysis)
+            for main, set_info in work_items
+        ]
         repaired = any(r.status == "repaired" for r in results)
         bad = [r for r in results if r.status not in ("verified", "repaired")]
         if bad:
@@ -928,18 +1222,54 @@ class ArchiveProcessor:
         )
         return True
 
-    def _run_par2_set(self, main: Path, par2_cmd: list[str], folder: Path) -> Par2Outcome:
-        """Run ``par2 r <main> *`` for one set and classify the result."""
+    def _run_par2_set(
+        self,
+        main: Path,
+        par2_cmd: list[str],
+        folder: Path,
+        *,
+        set_info: Par2SetInfo | None = None,
+        analysis: Par2FolderAnalysis | None = None,
+    ) -> Par2Outcome:
+        """Run ``par2 r <main> <targets>`` for one set and classify the result."""
+        use_candidates = False
+        target_args: list[str] = ["*"]
         try:
             all_files = [f for f in folder.iterdir() if f.is_file() and not is_internal(Path(f.name))]
-            set_files = [
-                f
-                for f in all_files
-                if f.suffix.lower() == ".par2" and par2_set_name(f.name) == par2_set_name(main.name)
-            ]
-            # PAR2 reads every protected target file (and recovery blocks), so timeout scales
-            # with the folder's data rather than the parity files alone.
-            protected_bytes = sum(f.stat().st_size for f in all_files)
+            if set_info is not None:
+                set_files = [f for f in set_info.par2_files if f.exists()]
+                cands = analysis.candidates_by_set.get(set_info.set_id, ()) if analysis is not None else ()
+                existing_cands = [f for f in cands if f.exists()]
+                if analysis is not None and analysis.all_unidentified_accounted and existing_cands:
+                    main_stem = par2_set_name(main.name)
+                    extra_names: list[str] = []
+                    seen_names: set[str] = {main.name}
+                    for pf in set_files:
+                        if pf.name not in seen_names and par2_set_name(pf.name) != main_stem:
+                            seen_names.add(pf.name)
+                            extra_names.append(pf.name)
+                    for cand in existing_cands:
+                        if cand.name not in seen_names:
+                            seen_names.add(cand.name)
+                            extra_names.append(cand.name)
+                    if extra_names:
+                        target_args = extra_names
+                        use_candidates = True
+                if use_candidates:
+                    protected_bytes = sum(f.stat().st_size for f in set_files) + sum(
+                        f.stat().st_size for f in existing_cands
+                    )
+                else:
+                    protected_bytes = sum(f.stat().st_size for f in all_files)
+            else:
+                set_files = [
+                    f
+                    for f in all_files
+                    if f.suffix.lower() == ".par2" and par2_set_name(f.name) == par2_set_name(main.name)
+                ]
+                # PAR2 reads every protected target file (and recovery blocks), so timeout scales
+                # with the folder's data rather than the parity files alone.
+                protected_bytes = sum(f.stat().st_size for f in all_files)
         except OSError:
             set_files, protected_bytes = [main], 0
         par2_timeout = SafetyLimits.calculate_par2_timeout(protected_bytes)
@@ -948,16 +1278,33 @@ class ArchiveProcessor:
         )
 
         start_time = time.time()
+        SubprocessSafety.clear_last_meta()
         success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
-            par2_cmd + ["r", "--", main.name, "*"],
+            par2_cmd + ["r", "--", main.name, *target_args],
             timeout=par2_timeout,
             cwd=folder,
             operation=f"PAR2 repair: {main.name}",
             use_temp_files=True,  # PAR2 can output large amounts of data
             process_tracker=self.process_tracker,
+            stall_seconds=self._stall_seconds(),
         )
         elapsed = time.time() - start_time
-        status, reason_code, detail = classify_par2_result(stdout or "", stderr or "", code, success)
+        meta = SubprocessSafety.get_last_meta()
+        end_reason = infer_end_reason(
+            self.process_tracker,
+            code=code,
+            success=success,
+            meta_end_reason=meta.end_reason if meta is not None else None,
+        )
+        call_duration = meta.duration_s if meta is not None and meta.duration_s > 0 else elapsed
+        status, reason_code, detail, evidence = classify_par2_evidence(
+            stdout or "",
+            stderr or "",
+            code,
+            success,
+            end_reason=end_reason,
+            duration_s=call_duration,
+        )
         if status in ("verified", "repaired"):
             logging.info(f"PAR2 {status} {main.name} in {elapsed:.1f}s")
         else:
@@ -968,7 +1315,7 @@ class ArchiveProcessor:
                 location=folder,
                 details=f"Exit code: {code}\nStdout: {(stdout or '')[-300:]}\nStderr: {(stderr or '')[:300]}",
             )
-        return Par2Outcome(status, reason_code, f"{main.name}: {detail}")
+        return Par2Outcome(status, reason_code, f"{main.name}: {detail}", evidence=evidence)
 
     def remove_par2_files(self, folder: Path) -> None:
         """Remove a folder's ``.par2`` files once its content has been verified and extracted."""
@@ -1123,29 +1470,104 @@ class ArchiveProcessor:
                     return False
                 return True
 
+            list_start = time.time()
+            SubprocessSafety.clear_last_meta()
             success, stderr_sample, code = SubprocessSafety.run_with_line_handler(
                 sevenzip_cmd + ["l", "-p-", "--", str(archive_file.resolve())],
                 timeout=30,  # Listing should be fast
                 line_handler=check_line,
                 operation=f"Archive path validation: {archive_file.name}",
+                process_tracker=self.process_tracker,
+                stall_seconds=min(30.0, self._stall_seconds()),
             )
+            list_elapsed = time.time() - list_start
+            meta = SubprocessSafety.get_last_meta()
 
             if unsafe:
                 logging.error(f"SECURITY: Archive contains {unsafe['reason']}")
                 if unsafe.get("dangerous"):
                     self._last_path_check = "archive_dangerous_member"
+                self._last_path_evidence = ToolEvidence(
+                    "7z", code, "exit", "not_judged", unsafe["reason"], list_elapsed
+                )
                 return False
 
-            if any(k in (stderr_sample or "").lower() for k in ("wrong password", "encrypted archive")):
+            end_reason = infer_end_reason(
+                self.process_tracker,
+                code=code,
+                success=success,
+                meta_end_reason=meta.end_reason if meta is not None else None,
+            )
+            stderr_text = stderr_sample or ""
+            stderr_lower = stderr_text.lower()
+
+            if end_reason == "cancel" or code == 255 or "break signaled" in stderr_lower:
+                logging.warning(f"Archive listing cancelled for {archive_file.name}")
+                self._last_path_check = "archive_cancelled"
+                self._last_path_evidence = ToolEvidence(
+                    "7z", code, "cancel", "cancelled", "7-Zip listing stopped on cancel", list_elapsed
+                )
+                return False
+
+            if end_reason in ("stall", "cap") or (not success and code == -1):
+                logging.warning(f"Archive listing timed out for {archive_file.name}")
+                self._last_path_check = "archive_list_timeout"
+                self._last_path_evidence = ToolEvidence(
+                    "7z", code, end_reason, "machine_failure", "7-Zip listing timed out", list_elapsed
+                )
+                return False
+
+            sys_err = _extract_7z_system_error("", stderr_text)
+            if sys_err is not None or any(
+                m in stderr_lower for m in ("permission denied", "access is denied", "input/output error")
+            ):
+                detail = sys_err or stderr_text.strip()[:160]
+                logging.warning(f"Archive listing hit OS/permission error for {archive_file.name}: {detail}")
+                self._last_path_check = "archive_unreadable"
+                self._last_path_evidence = ToolEvidence("7z", code, end_reason, "machine_failure", detail, list_elapsed)
+                return False
+
+            if any(k in stderr_lower for k in ("wrong password", "encrypted archive", "enter password")):
                 unsafe_password["seen"] = "1"
             if unsafe_password:
                 logging.warning(f"{archive_file.name} is password-protected (encrypted headers) - not extracting")
                 self._last_path_check = "archive_password"
+                self._last_path_evidence = ToolEvidence(
+                    "7z", code, end_reason, "positive_damage", "Archive is password-protected", list_elapsed
+                )
                 return False
 
             if not success or code != 0:
-                logging.warning(f"Could not list archive contents for {archive_file.name} - not extracting")
-                self._last_path_check = "archive_unlistable"
+                list_diags = _extract_7z_diagnostics("", stderr_text)
+                list_joined = "\n".join(list_diags)
+                damage_marker = next(
+                    (
+                        m
+                        for m in (
+                            "can not open the file as archive",
+                            "cannot open the file as archive",
+                            "is not archive",
+                            "unexpected end of archive",
+                            "headers error",
+                            "missing volume",
+                            "data error",
+                            "crc failed",
+                        )
+                        if m in list_joined or m in stderr_lower
+                    ),
+                    "",
+                )
+                if damage_marker:
+                    logging.warning(f"Could not list archive contents for {archive_file.name} - not extracting")
+                    self._last_path_check = "archive_unlistable"
+                    self._last_path_evidence = ToolEvidence(
+                        "7z", code, end_reason, "positive_damage", damage_marker, list_elapsed
+                    )
+                else:
+                    detail = stderr_text.strip()[:160] or f"7z listing exited {code} without archive error"
+                    logging.warning(f"Archive listing failed without damage evidence for {archive_file.name}: {detail}")
+                    self._last_path_check = "archive_list_error"
+                    self._last_path_evidence = ToolEvidence("7z", code, end_reason, "not_judged", detail, list_elapsed)
                 return False
 
             if unpacked_state["entries"] > 0:
@@ -1156,5 +1578,6 @@ class ArchiveProcessor:
 
         except Exception as e:
             logging.error(f"Error validating archive paths for {archive_file.name}: {e}")
-            self._last_path_check = "archive_unlistable"
+            self._last_path_check = "archive_list_error"
+            self._last_path_evidence = ToolEvidence("7z", None, "error", "machine_failure", str(e)[:160])
             return False  # Fail closed on errors

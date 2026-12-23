@@ -55,7 +55,9 @@ class TestRemover:
         assert (qdir / "A" / "x.nfo").read_bytes() == b"hello"
         assert (qdir / "A" / "sub" / "y.sfv").read_bytes() == b"crc"
         assert (remover.quarantined_files, remover.quarantined_bytes) == (2, 8)
-        entries = [json.loads(line) for line in (tmp_path / RUNS_DIR / "20261010-120000.jsonl").read_text().splitlines()]
+        entries = [
+            json.loads(line) for line in (tmp_path / RUNS_DIR / "20261010-120000.jsonl").read_text().splitlines()
+        ]
         assert [e["op"] for e in entries] == ["quarantined", "quarantined"]
         assert entries[0]["reason"] == "junk_extension"
 

@@ -88,3 +88,16 @@ Parallel extraction/validation remains deferred until:
 3. At least one real multi-archive operator workload is measured with and without concurrency (still required for any concurrency PR).
 
 Until then, reliability beats speculative parallelism.
+
+## `vhealth` Incremental Verification Ledger (`v1.10.0`)
+
+Measured on Windows (Python `3.15.2`, `ffmpeg` on PATH) over a temporary corpus of `10` distinct-size healthy `1280x720` H.264 MKV videos (`305s`–`916s` each, `> 1000 kb/s`, `vhealth_reverify_percent=0`, `--skip-samples`):
+
+| Mode | Checked fresh | Reused from ledger | Median wall time | Speedup |
+|------|---------------|--------------------|------------------|---------|
+| Full `vhealth` scan | `10` | `0` | `4.037s` | `1.0x` |
+| Warm `vhealth --incremental` | `0` | `10` | `0.0152s` (`[0.0152, 0.0143, 0.0156]`) | `265.0x` |
+
+Notes:
+- By default (`vhealth_reverify_percent = 5`), `--incremental` still re-verifies up to the oldest `5%` of entries verified at least 1 hour earlier on each pass while trusting newly moved/verified files immediately.
+- When multiple files fall within the `+/-10%` Strategy 2 similarity window, duration probing still runs in `_detect_duplicates` independently of the health ledger.

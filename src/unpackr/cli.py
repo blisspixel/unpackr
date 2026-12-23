@@ -46,10 +46,13 @@ from unpackr.core.junk_rules import (
     is_incomplete_marker,
 )
 from unpackr.core.naming import DEFAULT_LAYOUT, SUBTITLE_EXTENSIONS, pick_base_name, render_layout, subtitle_suffix
+from unpackr.core.par2_index import Par2FolderAnalysis, inspect_par2_folder, read_sfv_files
 from unpackr.core.remover import Remover, is_internal, new_run_id, purge_quarantine
 from unpackr.core.run_lock import RunLock
 from unpackr.core.run_report import ReportItem, RunReport
 from unpackr.core.safety_invariants import InvariantEnforcer
+from unpackr.core.tool_evidence import DAMAGE_REASON_CODES
+from unpackr.core.verification_ledger import VerificationLedger
 from unpackr.core.video_processor import VideoProcessor
 from unpackr.core.write_activity import Activity, FileStamp, drifted, observe, probe_writers, recheck, recheck_many
 from unpackr.core.write_activity import drifted as _default_drifted
@@ -84,7 +87,7 @@ from unpackr.utils.presentation import (
 )
 from unpackr.utils.run_state import RunState, default_state_path
 from unpackr.utils.run_summary import build_unpackr_run_summary, dumps_run_summary
-from unpackr.utils.safety import LoopSafety, OperationTimer, RecursionSafety, StuckDetector
+from unpackr.utils.safety import LoopSafety, OperationTimer, RecursionSafety, StuckDetector, SubprocessSafety
 from unpackr.utils.system_check import SystemCheck
 from unpackr.version import __version__
 
@@ -930,6 +933,9 @@ class UnpackrApp:
         progress_callback: Callable[[int, int, str], None] | None = None,
         archive_sets: list[ArchiveSet] | None = None,
         par2: Par2Outcome | None = None,
+        *,
+        par2_analysis: Par2FolderAnalysis | None = None,
+        sfv_names: set[str] | None = None,
     ) -> tuple[bool, int]:
         """Extract the archive sets in one folder.
 
@@ -939,7 +945,11 @@ class UnpackrApp:
         missing) stays in place.
         """
         if archive_sets is None:
-            archive_sets = find_archive_sets(folder)
+            if par2_analysis is None:
+                par2_analysis = inspect_par2_folder(folder, unrecognised=UnpackrApp._unrecognised_files(self, folder))
+            if sfv_names is None:
+                sfv_names = read_sfv_files(folder)
+            archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
         if not archive_sets:
             return False, 0
 
@@ -948,7 +958,10 @@ class UnpackrApp:
             # unsafe contents), so the plan keeps and blocks the same sets.
             outcomes: list[ArchiveOutcome] = []
             for archive_set in archive_sets:
-                outcome = self.archive_processor.preflight_set(archive_set, folder)
+                if par2_analysis is not None:
+                    outcome = self.archive_processor.preflight_set(archive_set, folder, par2_analysis=par2_analysis)
+                else:
+                    outcome = self.archive_processor.preflight_set(archive_set, folder)
                 if outcome is None:
                     outcome = ArchiveOutcome(
                         archive_set.name, "extracted", "archive_extracted", "", list(archive_set.volumes)
@@ -983,8 +996,24 @@ class UnpackrApp:
     ) -> None:
         """Record each set's outcome, hold what must stay and note what needs a look."""
         hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
-        par2_unjudged = par2 is not None and par2.status == "error"
+        cancelled = bool(getattr(self, "cancellation_requested", False))
+        par2_unjudged = par2 is not None and par2.status in ("error", "cancelled")
         for outcome in outcomes:
+            if cancelled or outcome.reason_code == "archive_cancelled":
+                detail = outcome.detail or "cancelled before archive verdict"
+                for volume in outcome.volumes:
+                    self._record(
+                        volume,
+                        "kept",
+                        "archive_cancelled",
+                        detail,
+                        evidence=outcome.evidence.summary() if outcome.evidence else None,
+                    )
+                if callable(hold):
+                    hold(outcome.volumes, "archive_cancelled")
+                self._note("error", folder, outcome.name, "archive_cancelled", f"{detail} (kept for retry)")
+                continue
+
             if (
                 par2_unjudged
                 and par2 is not None
@@ -994,22 +1023,24 @@ class UnpackrApp:
                         and outcome.reason_code in ("archive_corrupt", "archive_unlistable", "archive_incomplete")
                     )
                     or (
-                        outcome.status == "held" and outcome.reason_code in ("archive_incomplete", "archive_unlistable")
+                        outcome.status == "held"
+                        and outcome.reason_code
+                        in ("archive_incomplete", "archive_unlistable", "archive_volume_missing")
                     )
                 )
             ):
-                # PAR2 timed out or hit a tool error, so a repairable or renamed set may not have
-                # been repaired yet. Hold both the archive volumes and the .par2 files for retry
-                # instead of discarding the set as broken.
+                # PAR2 timed out, was cancelled, or hit a tool error, so a repairable or renamed
+                # set may not have been repaired yet. Hold both volumes and .par2 files for retry.
                 held_detail = f"{par2.detail}; extraction did not complete ({outcome.reason_code})"
+                par2_ev = par2.evidence.summary() if par2.evidence else None
                 for volume in outcome.volumes:
-                    self._record(volume, "kept", par2.reason_code, held_detail)
+                    self._record(volume, "kept", par2.reason_code, held_detail, evidence=par2_ev)
                 try:
                     par2_files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".par2"]
                 except OSError:
                     par2_files = []
                 for par2_file in par2_files:
-                    self._record(par2_file, "kept", par2.reason_code, held_detail)
+                    self._record(par2_file, "kept", par2.reason_code, held_detail, evidence=par2_ev)
                 if callable(hold):
                     hold(outcome.volumes + par2_files, par2.reason_code)
                 self._note("error", folder, outcome.name, par2.reason_code, f"{held_detail} (kept for retry)")
@@ -1019,16 +1050,39 @@ class UnpackrApp:
                 outcome.status == "held" and outcome.reason_code in BROKEN_SET_REASONS
             )
             if broken:
-                # A manual run means "clean now": a set that cannot be unpacked is junk.
+                ev = outcome.evidence
+                if outcome.reason_code in DAMAGE_REASON_CODES and (ev is None or not ev.is_positive_damage):
+                    held_detail = f"held by safety rule I11: {outcome.reason_code} lacks positive tool evidence"
+                    for volume in outcome.volumes:
+                        self._record(
+                            volume,
+                            "kept",
+                            "evidence_missing",
+                            held_detail,
+                            evidence=ev.summary() if ev else None,
+                        )
+                    if callable(hold):
+                        hold(outcome.volumes, "evidence_missing")
+                    self._note("error", folder, outcome.name, "evidence_missing", f"{held_detail} (kept for retry)")
+                    logging.warning(f"Invariant I11 held {outcome.name}: {held_detail}")
+                    continue
+                # A manual run means "clean now": a set with positive damage evidence is junk.
                 UnpackrApp._remove_broken_set(self, folder, outcome)
                 continue
             action = {"extracted": "extracted", "held": "kept", "blocked": "blocked"}.get(outcome.status, "skipped")
+            ev_summary = outcome.evidence.summary() if outcome.evidence else None
             for volume in outcome.volumes:
-                self._record(volume, action, outcome.reason_code, outcome.detail)
+                self._record(volume, action, outcome.reason_code, outcome.detail, evidence=ev_summary)
             if outcome.status == "held":
                 if callable(hold):
                     hold(outcome.volumes, outcome.reason_code)
-                self._note("error", folder, outcome.name, outcome.reason_code, f"{outcome.detail} (kept for retry)")
+                level = "warning" if outcome.reason_code == "par2_repair_expected" else "error"
+                detail = (
+                    outcome.detail
+                    if outcome.reason_code == "par2_repair_expected"
+                    else f"{outcome.detail} (kept for retry)"
+                )
+                self._note(level, folder, outcome.name, outcome.reason_code, detail)
             elif outcome.status == "blocked":
                 if callable(hold):
                     hold(outcome.volumes, outcome.reason_code)
@@ -1036,6 +1090,15 @@ class UnpackrApp:
 
     def _remove_broken_set(self, folder: Path, outcome: ArchiveOutcome) -> None:
         """Remove the volumes of a set that cannot be unpacked and list it for re-download."""
+        hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
+        if getattr(self, "cancellation_requested", False):
+            for volume in outcome.volumes:
+                self._record(volume, "kept", "archive_cancelled", "cancelled before broken-set removal")
+            if callable(hold):
+                hold(outcome.volumes, "archive_cancelled")
+            self._note("error", folder, outcome.name, "archive_cancelled", "cancelled before removal (kept for retry)")
+            return
+
         existing_volumes = [volume for volume in outcome.volumes if volume.exists()]
         if existing_volumes:
             ap = getattr(self, "archive_processor", None)
@@ -1077,19 +1140,40 @@ class UnpackrApp:
                 detail += ". This check is point-in-time, not a guarantee that every writer was seen"
                 for volume in outcome.volumes:
                     self._record(volume, "kept", "archive_still_writing", detail)
-                hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
                 if callable(hold):
                     hold(outcome.volumes, "archive_still_writing")
                 self._note("error", folder, outcome.name, "archive_still_writing", f"{detail} (kept for retry)")
                 logging.info(f"Holding {outcome.name}: write activity observed before broken-set removal")
                 return
 
+        ev = outcome.evidence
+        if outcome.reason_code in DAMAGE_REASON_CODES and (ev is None or not ev.is_positive_damage):
+            held_detail = f"held by safety rule I11: {outcome.reason_code} lacks positive tool evidence"
+            for volume in outcome.volumes:
+                self._record(volume, "kept", "evidence_missing", held_detail)
+            if callable(hold):
+                hold(outcome.volumes, "evidence_missing")
+            self._note("error", folder, outcome.name, "evidence_missing", f"{held_detail} (kept for retry)")
+            logging.warning(f"Invariant I11 blocked removal of {outcome.name}: {held_detail}")
+            return
+
+        ev_summary = ev.summary() if ev else None
         remove = getattr(getattr(self, "file_handler", None), "remove_file", None)
         for volume in outcome.volumes:
-            if getattr(self, "dry_run", False) or (callable(remove) and remove(volume, outcome.reason_code)):
-                self._record(volume, "deleted", outcome.reason_code, outcome.detail)
+            removed_ok = False
+            if getattr(self, "dry_run", False):
+                removed_ok = True
+            elif callable(remove):
+                try:
+                    removed_ok = bool(remove(volume, outcome.reason_code, damage_evidence=ev))
+                except TypeError:
+                    removed_ok = bool(remove(volume, outcome.reason_code))
+            if removed_ok:
+                self._record(volume, "deleted", outcome.reason_code, outcome.detail, evidence=ev_summary)
             else:
-                self._record(volume, "kept", outcome.reason_code, f"{outcome.detail}; could not be removed")
+                self._record(
+                    volume, "kept", outcome.reason_code, f"{outcome.detail}; could not be removed", evidence=ev_summary
+                )
                 self._folder_incomplete = True
         self._note("warning", folder, outcome.name, outcome.reason_code, f"{outcome.detail}; removed, re-download it")
         damaged: list[str] | None = getattr(self, "damaged", None)
@@ -1120,7 +1204,15 @@ class UnpackrApp:
             self.stats["par2s_repaired"] += 1
         return outcome
 
-    def _finish_par2(self, folder: Path, par2: Par2Outcome | None, archive_error: bool, had_sets: bool) -> bool:
+    def _finish_par2(
+        self,
+        folder: Path,
+        par2: Par2Outcome | None,
+        archive_error: bool,
+        had_sets: bool,
+        *,
+        par2_analysis: Par2FolderAnalysis | None = None,
+    ) -> bool:
         """Settle a folder's .par2 files after extraction; return True when PAR2 did not clear the folder.
 
         - With archives, 7-Zip's CRC check decides: a set PAR2 could not verify but that
@@ -1137,6 +1229,8 @@ class UnpackrApp:
             # a dry run cannot know, so it keeps them in the plan instead of calling them junk.
             suspects = UnpackrApp._unrecognised_files(self, folder)
             if suspects:
+                if par2_analysis is None:
+                    par2_analysis = inspect_par2_folder(folder, unrecognised=suspects)
                 try:
                     par2_files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".par2"]
                 except OSError:
@@ -1144,18 +1238,63 @@ class UnpackrApp:
                 hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
                 if callable(hold):
                     hold(par2_files + suspects, "par2_rename_pending")
-                detail = "PAR2 will try to match renamed volumes; decided during the live run"
-                for path in par2_files + suspects:
-                    self._record(path, "kept", "par2_rename_pending", detail)
+                matched_details: list[str] = []
+                for path in suspects:
+                    if path in par2_analysis.planned_renames:
+                        target, _pset = par2_analysis.planned_renames[path]
+                        item_detail = f"PAR2 index matches {path.name} -> {target}; decided during the live run"
+                        matched_details.append(f"{path.name}->{target}")
+                    else:
+                        item_detail = "PAR2 will try to match renamed volumes; decided during the live run"
+                    self._record(path, "kept", "par2_rename_pending", item_detail)
+                par2_detail = (
+                    f"PAR2 index matches {', '.join(matched_details[:3])}; decided during the live run"
+                    if matched_details
+                    else "PAR2 will try to match renamed volumes; decided during the live run"
+                )
+                for path in par2_files:
+                    self._record(path, "kept", "par2_rename_pending", par2_detail)
                 self._note(
-                    "warning", folder, "", "par2_rename_pending", f"{len(suspects)} unrecognised file(s): {detail}"
+                    "warning", folder, "", "par2_rename_pending", f"{len(suspects)} unrecognised file(s): {par2_detail}"
                 )
                 return True
         if had_sets:
             content_ok = not archive_error
         elif par2.ok:
             content_ok = True
+        elif par2.status == "cancelled" or getattr(self, "cancellation_requested", False):
+            try:
+                par2_files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".par2"]
+            except OSError:
+                par2_files = []
+            hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
+            if callable(hold):
+                hold(par2_files, "par2_cancelled")
+            for path in par2_files:
+                self._record(
+                    path,
+                    "kept",
+                    "par2_cancelled",
+                    par2.detail,
+                    evidence=par2.evidence.summary() if par2.evidence else None,
+                )
+            self._note("error", folder, "", "par2_cancelled", f"{par2.detail} (kept for retry)")
+            return True
         elif par2.status == "damaged":
+            par2_ev = par2.evidence
+            if par2_ev is None or not par2_ev.is_positive_damage:
+                try:
+                    par2_files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".par2"]
+                except OSError:
+                    par2_files = []
+                held_detail = "held by safety rule I11: par2_damaged lacks positive tool evidence"
+                hold = getattr(getattr(self, "file_handler", None), "hold_paths", None)
+                if callable(hold):
+                    hold(par2_files, "evidence_missing")
+                for path in par2_files:
+                    self._record(path, "kept", "evidence_missing", held_detail)
+                self._note("error", folder, "", "evidence_missing", f"{held_detail} (kept for retry)")
+                return True
             message = f"{folder.name}: {par2.detail}"
             if hasattr(self, "damaged"):
                 self.damaged.append(message)
@@ -1489,7 +1628,21 @@ class UnpackrApp:
             self.stats["videos_moved"] += 1
             return True
 
-        activity, healthy = observe(video_file, probe=lambda: self.video_processor.check_video_health(video_file))
+        probe_resolution: tuple[int, int] | None = None
+
+        def _probe_health() -> bool:
+            nonlocal probe_resolution
+            res: bool | tuple[bool, bool, str | None, tuple[int, int] | None]
+            try:
+                res = self.video_processor.check_video_health(video_file, check_quality=True)
+            except TypeError:
+                res = self.video_processor.check_video_health(video_file)
+            if isinstance(res, tuple):
+                probe_resolution = res[3]
+                return bool(res[0])
+            return bool(res)
+
+        activity, healthy = observe(video_file, probe=_probe_health)
         if activity.held:
             return self._hold_still_writing(video_file, activity, size_bytes)
 
@@ -1521,6 +1674,16 @@ class UnpackrApp:
                 )
                 final_path = getattr(self.file_handler, "last_moved_to", None) or target_dir / target_name
                 if isinstance(final_path, Path):
+                    with suppress(Exception):
+                        ledger = getattr(self, "verification_ledger", None)
+                        if not isinstance(ledger, VerificationLedger):
+                            ledger = VerificationLedger()
+                        ledger.record(
+                            final_path,
+                            verdict="healthy",
+                            resolution=probe_resolution,
+                            tool_version=__version__,
+                        )
                     self._move_subtitles(video_file, final_path, single_video=single_video)
                 return True
             self._note(
@@ -1531,19 +1694,52 @@ class UnpackrApp:
             return False
 
         verdict = self.video_processor.last_verdict
+        if getattr(self, "cancellation_requested", False) or (
+            verdict is not None and verdict.reason_code == "video_cancelled"
+        ):
+            ev_summary = verdict.evidence.summary() if verdict and verdict.evidence else None
+            detail = (verdict.detail if verdict else "") or "cancelled during video check"
+            self._record(video_file, "kept", "video_cancelled", detail, size=size_bytes, evidence=ev_summary)
+            self._note("error", video_file.parent, video_file.name, "video_cancelled", f"{detail} (kept for retry)")
+            hold = getattr(self.file_handler, "hold_paths", None)
+            if callable(hold):
+                hold([video_file], "video_cancelled")
+            logging.info(f"Holding {video_file.name}: cancelled during validation")
+            return False
         if verdict is not None and verdict.category == "held":
             detail = verdict.detail or "video check did not finish"
-            self._record(video_file, "kept", verdict.reason_code, detail, size=size_bytes)
+            ev_summary = verdict.evidence.summary() if verdict.evidence else None
+            self._record(video_file, "kept", verdict.reason_code, detail, size=size_bytes, evidence=ev_summary)
             self._note("error", video_file.parent, video_file.name, verdict.reason_code, f"{detail} (kept for retry)")
             hold = getattr(self.file_handler, "hold_paths", None)
             if callable(hold):
                 hold([video_file], verdict.reason_code)
             logging.info(f"Holding {video_file.name}: {detail}")
             return False
+        reason_code = verdict.reason_code if verdict else "video_corrupt"
+        verdict_ev = verdict.evidence if verdict else None
         if verdict is not None and verdict.category == "preview":
             self.stats["videos_sample"] += 1
             logging.info(f"Removing preview/sample video: {video_file.name} ({verdict.detail})")
         else:
+            if reason_code in DAMAGE_REASON_CODES and (verdict_ev is None or not verdict_ev.is_positive_damage):
+                held_detail = f"held by safety rule I11: {reason_code} lacks positive tool evidence"
+                self._record(
+                    video_file,
+                    "kept",
+                    "evidence_missing",
+                    held_detail,
+                    size=size_bytes,
+                    evidence=verdict_ev.summary() if verdict_ev else None,
+                )
+                self._note(
+                    "error", video_file.parent, video_file.name, "evidence_missing", f"{held_detail} (kept for retry)"
+                )
+                hold = getattr(self.file_handler, "hold_paths", None)
+                if callable(hold):
+                    hold([video_file], "evidence_missing")
+                logging.warning(f"Invariant I11 held {video_file.name}: {held_detail}")
+                return False
             self.stats["videos_corrupt"] += 1
             self.stats["videos_failed"] += 1
             category = verdict.category if verdict else "corrupt"
@@ -1551,15 +1747,22 @@ class UnpackrApp:
             logging.info(f"Removing {category} video: {video_file.name}{detail}")
             if hasattr(self, "damaged"):
                 self.damaged.append(f"{video_file.parent.name}/{video_file.name}: {category}{detail}")
-        reason_code = verdict.reason_code if verdict else "video_corrupt"
         detail = verdict.detail if verdict else ""
+        ev_summary = verdict_ev.summary() if verdict_ev else None
         boundary = _recheck_at_boundary(video_file, activity.stamp)
         if boundary.held:
             return self._hold_still_writing(video_file, boundary, size_bytes)
-        if self.file_handler.wait_for_file_release(str(video_file)) and self.file_handler.delete_video_file_with_retry(
-            video_file, reason_code=reason_code
-        ):
-            self._record(video_file, "deleted", reason_code, detail, size=size_bytes)
+        delete_fn = self.file_handler.delete_video_file_with_retry
+        try:
+            deleted_ok = self.file_handler.wait_for_file_release(str(video_file)) and delete_fn(
+                video_file, reason_code=reason_code, damage_evidence=verdict_ev
+            )
+        except TypeError:
+            deleted_ok = self.file_handler.wait_for_file_release(str(video_file)) and delete_fn(
+                video_file, reason_code=reason_code
+            )
+        if deleted_ok:
+            self._record(video_file, "deleted", reason_code, detail, size=size_bytes, evidence=ev_summary)
         else:
             self._record(video_file, "kept", "video_delete_failed", f"{reason_code}: {detail}", size=size_bytes)
             self._folder_incomplete = True
@@ -1601,8 +1804,13 @@ class UnpackrApp:
         # anything and never stops extraction; 7-Zip checks every file's CRC either way.
         self._update_progress(current, total, f"PAR2 verify/repair: {folder.name[:50]}")
         par2 = UnpackrApp._verify_par2(self, folder)
+        if getattr(self, "cancellation_requested", False):
+            UnpackrApp._finish_par2(self, folder, par2, False, False)
+            return 0
 
-        archive_sets = find_archive_sets(folder)
+        par2_analysis = inspect_par2_folder(folder, unrecognised=UnpackrApp._unrecognised_files(self, folder))
+        sfv_names = read_sfv_files(folder)
+        archive_sets = find_archive_sets(folder, par2_analysis=par2_analysis, sfv_names=sfv_names)
         if archive_sets:
             self._update_progress(current, total, f"Extract {len(archive_sets)} archive set(s): {folder.name[:40]}")
         self.stuck_detector.mark_progress()
@@ -1613,10 +1821,19 @@ class UnpackrApp:
             self.stuck_detector.mark_progress()
 
         archive_error, _ = self._process_archives(
-            folder, progress_callback=extraction_progress, archive_sets=archive_sets, par2=par2
+            folder,
+            progress_callback=extraction_progress,
+            archive_sets=archive_sets,
+            par2=par2,
+            par2_analysis=par2_analysis,
+            sfv_names=sfv_names,
         )
         self.stuck_detector.mark_progress()
-        par2_error = UnpackrApp._finish_par2(self, folder, par2, archive_error, bool(archive_sets))
+        par2_error = UnpackrApp._finish_par2(
+            self, folder, par2, archive_error, bool(archive_sets), par2_analysis=par2_analysis
+        )
+        if getattr(self, "cancellation_requested", False):
+            return 0
 
         # Decide samples across the whole release (Sample/ and Proof/ folders included).
         self._decide_release_samples(folder)
@@ -1644,6 +1861,8 @@ class UnpackrApp:
             release_single_video = (len(non_sample_videos) == 1) if non_sample_videos else None
 
         for idx, video_file in enumerate(video_files, 1):
+            if getattr(self, "cancellation_requested", False):
+                break
             folder_context = f"[{folder.name[:30]}]" if len(folder.name) > 30 else f"[{folder.name}]"
             self._update_progress(
                 current, total, f"{folder_context} Validate {idx}/{len(video_files)}: {video_file.name[:40]}"
@@ -1655,6 +1874,9 @@ class UnpackrApp:
             )
             if moved:
                 moved_count += 1
+
+        if getattr(self, "cancellation_requested", False):
+            return moved_count
 
         # Count images across the whole release tree before subfolder cleanup so a photo
         # collection split across subdirectories is never misclassified as cover art.
@@ -1669,6 +1891,8 @@ class UnpackrApp:
         # subfolders are releases of their own and are processed as separate work items.
         if folder != getattr(self, "source_root", None):
             for subfolder in folder.iterdir():
+                if getattr(self, "cancellation_requested", False):
+                    return moved_count
                 if subfolder.is_dir() and not is_internal(Path(subfolder.name)) and not is_linklike(subfolder):
                     if preserve_images:
                         self._process_subfolder(
@@ -1676,6 +1900,9 @@ class UnpackrApp:
                         )
                     else:
                         self._process_subfolder(subfolder, destination_dir, single_video=release_single_video)
+
+        if getattr(self, "cancellation_requested", False):
+            return moved_count
 
         # Clean up folder if possible (never delete the source root directory itself)
         removable = (
@@ -2026,11 +2253,19 @@ class UnpackrApp:
         try:
             # PAR2 first (never blocks extraction), then the archive sets in this subfolder
             par2 = UnpackrApp._verify_par2(self, subfolder)
-            archive_error, sets_here = self._process_archives(subfolder, par2=par2)
+            sub_par2_analysis = inspect_par2_folder(
+                subfolder, unrecognised=UnpackrApp._unrecognised_files(self, subfolder)
+            )
+            sub_sfv = read_sfv_files(subfolder)
+            archive_error, sets_here = self._process_archives(
+                subfolder, par2=par2, par2_analysis=sub_par2_analysis, sfv_names=sub_sfv
+            )
             if sets_here:
                 logging.info(f"Processed {sets_here} archive set(s) in subfolder {subfolder.name}")
                 self._decide_release_samples(subfolder)
-            par2_error = UnpackrApp._finish_par2(self, subfolder, par2, archive_error, bool(sets_here))
+            par2_error = UnpackrApp._finish_par2(
+                self, subfolder, par2, archive_error, bool(sets_here), par2_analysis=sub_par2_analysis
+            )
 
             # Find and process videos in this subfolder
             video_files = self.file_handler.find_video_files(subfolder)
@@ -2808,18 +3043,15 @@ def main() -> None:
             if runtime_app.cancellation_requested:
                 # Second Ctrl+C = force exit
                 print(f"\n{Fore.RED}Force exit...{Style.RESET_ALL}")
+                SubprocessSafety.terminate_active(runtime_app, force=True)
                 runtime_app.stop_spinner_thread()
                 sys.exit(1)
             runtime_app.cancellation_requested = True
-            print(f"\n{Fore.YELLOW}Cancellation requested - finishing current operation...{Style.RESET_ALL}")
+            print(f"\n{Fore.YELLOW}Cancellation requested - stopping active operation...{Style.RESET_ALL}")
             logging.info("User requested cancellation (Ctrl+C)")
-            # Terminate active subprocess if any
-            if runtime_app.active_process:
-                try:
-                    runtime_app.active_process.terminate()
-                    logging.info("Terminated active subprocess")
-                except Exception:
-                    logging.debug("Failed to terminate active subprocess cleanly", exc_info=True)
+            # Terminate active subprocess group / Job Object immediately
+            if SubprocessSafety.terminate_active(runtime_app):
+                logging.info("Terminated active subprocess group")
 
         signal.signal(signal.SIGINT, handle_cancel)
 

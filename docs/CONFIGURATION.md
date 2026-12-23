@@ -169,6 +169,8 @@ Number of log files to retain. Oldest logs are removed first. Default: `3`.
 - `max_videos_per_folder`: processing-loop safety bound. Default: `500`.
 - `max_subfolder_depth`: recursion safety bound. Default: `20`.
 - `stuck_timeout_hours`: time without progress before stuck detection. Default: `3`.
+- `tool_stall_seconds`: seconds without child tool output, staging growth, or I/O activity before treating a subprocess (`7z`, `par2`, `ffmpeg`) as stalled and holding items for retry. Default: `120` (range `10`–`86400`).
+- `vhealth_reverify_percent`: percentage of oldest-verified ledger entries (verified at least 1 hour earlier) re-verified freshly on each `vhealth --incremental` run. Default: `5` (range `0`–`100`).
 - `archive_extraction_loop_limit`: archive extraction loop bound. Default: `100`.
 
 ### Retry Settings

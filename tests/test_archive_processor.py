@@ -52,7 +52,9 @@ class TestArchiveDetection:
         # Processor should find RAR files
         # Note: This tests the glob logic indirectly through process_rar_files
         with patch.object(processor, "_validate_archive_paths", return_value=True):
-            with patch("unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)):
+            with patch(
+                "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)
+            ):
                 result = processor.process_rar_files(temp_dir)
                 assert result is True
 
@@ -63,9 +65,12 @@ class TestArchiveDetection:
         (temp_dir / "archive.part003.rar").write_text("test")
 
         # Only part001 should be processed
-        with patch.object(processor, "_validate_archive_paths", return_value=True), patch(
-            "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)
-        ) as mock_run:
+        with (
+            patch.object(processor, "_validate_archive_paths", return_value=True),
+            patch(
+                "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)
+            ) as mock_run,
+        ):
             processor.process_rar_files(temp_dir)
             # Should only call 7z once (for part001)
             assert mock_run.call_count == 1
@@ -75,9 +80,12 @@ class TestArchiveDetection:
         (temp_dir / "archive.7z").write_text("test")
         (temp_dir / "archive2.7z.001").write_text("test")
 
-        with patch.object(processor, "_validate_archive_paths", return_value=True), patch(
-            "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)
-        ) as mock_run:
+        with (
+            patch.object(processor, "_validate_archive_paths", return_value=True),
+            patch(
+                "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)
+            ) as mock_run,
+        ):
             processor.process_rar_files(temp_dir)
             # Should process both 7z files
             assert mock_run.call_count == 2
@@ -89,7 +97,9 @@ class TestArchiveDetection:
 
         with patch("unpackr.core.archive_processor.logging.warning") as mock_warn:
             with patch.object(processor, "_validate_archive_paths", return_value=True):
-                with patch("unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)):
+                with patch(
+                    "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)
+                ):
                     processor.process_rar_files(temp_dir)
                     # Should log warning about incomplete archive
                     assert any("Incomplete 7z archive" in str(call) for call in mock_warn.call_args_list)
@@ -192,8 +202,9 @@ class TestExtractionProcess:
 
         mock_disk_space.return_value = False  # Not enough space
 
-        with patch("unpackr.core.archive_processor.logging.error") as mock_error, patch.object(
-            processor, "_validate_archive_paths", return_value=True
+        with (
+            patch("unpackr.core.archive_processor.logging.error") as mock_error,
+            patch.object(processor, "_validate_archive_paths", return_value=True),
         ):
             processor.process_rar_files(temp_dir)
             # Should log error about disk space (new multi-line format)
@@ -577,10 +588,13 @@ class TestArchivePathValidation:
         archive.write_text("test")
         stdout = "2024-01-01 00:00:00 ....A 1 1 safe.txt\n"
 
-        with patch(
-            "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
-            side_effect=self._fake_listing(stdout),
-        ), patch.object(Path, "resolve", side_effect=RuntimeError("boom")):
+        with (
+            patch(
+                "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
+                side_effect=self._fake_listing(stdout),
+            ),
+            patch.object(Path, "resolve", side_effect=RuntimeError("boom")),
+        ):
             assert processor._validate_archive_paths(archive, temp_dir, ["7z"]) is False
 
     def test_validate_archive_paths_streams_full_listing_no_truncation_bypass(self, processor, temp_dir):
@@ -643,7 +657,9 @@ class TestPar2ErrorHandling:
     def test_par2_success_with_unclear_output_still_returns_true(self, processor, temp_dir):
         (temp_dir / "file.par2").write_text("test")
 
-        with patch("unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "done", "", 0)):
+        with patch(
+            "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "done", "", 0)
+        ):
             assert processor.process_par2_files(temp_dir) is True
 
         assert processor.last_par2.status == "verified"
@@ -676,7 +692,7 @@ class TestPar2ErrorHandling:
 
         assert all(f.exists() for f in files)
         assert not processor.remover.remove.called
-        expected = "damaged" if code in (1, 2, 4, 5) else "error"
+        expected = "damaged" if code in (1, 2, 5) else ("cancelled" if code == 9 else "error")
         assert processor.last_par2.status == expected
 
     def test_each_par2_set_is_checked(self, processor, temp_dir):

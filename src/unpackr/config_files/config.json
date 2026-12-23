@@ -88,6 +88,8 @@
     "max_videos_per_folder": 500,
     "max_subfolder_depth": 20,
     "stuck_timeout_hours": 3,
+    "tool_stall_seconds": 120,
+    "vhealth_reverify_percent": 5,
     "tool_paths": {
         "7z": [
             "7z",

@@ -81,6 +81,7 @@ class TestSecurityHardening:
                 f"2026-01-01 00:00:00 {attr}          100           50  {malicious_name}\n"
                 "------------------- ----- ------------ ------------  ------------------------\n"
             )
+
             def fake_line_handler(cmd, timeout, line_handler, **kw):
                 for line in listing.splitlines():
                     if not line_handler(line):
@@ -155,12 +156,12 @@ class TestSecurityHardening:
         dst = tmp_path / "dst.mkv"
         src.write_bytes(b"video")
 
-        def move_then_crash(a: str, b: str) -> str:
+        def move_then_crash(a: Path, b: Path) -> bool:
             Path(b).write_bytes(Path(a).read_bytes())
             Path(a).unlink()
             raise OSError("simulated late error after move")
 
-        monkeypatch.setattr("shutil.move", move_then_crash)
+        monkeypatch.setattr(ErrorRecovery, "_relocate_to_temp", staticmethod(move_then_crash))
         ok = ErrorRecovery.safe_move(src, dst)
         assert ok is False
         # Data must survive either restored at src or preserved in the temp/dst file.
@@ -358,10 +359,7 @@ class TestBugFixes:
         video.write_bytes(b"x")
         checker = VideoHealthChecker(Config())
         monkeypatch.setattr(checker, "resolve_ffmpeg_command", lambda: ["ffmpeg"])
-        stderr = (
-            "  Stream #0:0: Video: mjpeg, 300x450 (attached pic)\n"
-            "  Stream #0:1: Video: h264, yuv420p, 1920x1080\n"
-        )
+        stderr = "  Stream #0:0: Video: mjpeg, 300x450 (attached pic)\n  Stream #0:1: Video: h264, yuv420p, 1920x1080\n"
         monkeypatch.setattr(
             "unpackr.vhealth.SubprocessSafety.run_with_timeout",
             lambda *a, **kw: (True, "", stderr, 1),
@@ -623,7 +621,9 @@ class TestRound2HardeningAndFixes:
         monkeypatch.setattr(fake_stdout, "write", capture)
         r = DashboardRenderer()
         r.start(2)
-        r.update(current=1, total=2, action="a", verb="scanning", target="t", stats_line="s", time_line="tm", comment_line="")
+        r.update(
+            current=1, total=2, action="a", verb="scanning", target="t", stats_line="s", time_line="tm", comment_line=""
+        )
         r.stop()
         count_after_first = len(writes)
         r.stop()
@@ -642,4 +642,3 @@ class TestRound2HardeningAndFixes:
         (ancestor / "readme.nfo").write_text("junk", encoding="utf-8")
         fh = FileHandler(Config())
         assert fh.is_folder_empty_or_removable(ancestor) is True
-

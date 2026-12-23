@@ -12,9 +12,9 @@ On externally managed Pythons (Arch, Debian, Ubuntu, and PEP 668), install into 
 
 ```bash
 # Pinned release tag (recommended; uv auto-fetches Python 3.14+ if your OS ships older Python)
-uv tool install git+https://github.com/blisspixel/unpackr@v1.9.1
+uv tool install git+https://github.com/blisspixel/unpackr@v1.10.0
 # or, from a checkout: uv tool install .
-# pipx install git+https://github.com/blisspixel/unpackr@v1.9.1
+# pipx install git+https://github.com/blisspixel/unpackr@v1.10.0
 unpackr --help
 unpackr-doctor
 ```

@@ -26,7 +26,9 @@ from unpackr.utils.updater import (
 def _make_wheel_bytes(version: str = "1.9.0", name: str = "unpackr") -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr(f"{name}-{version}.dist-info/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        zf.writestr(
+            f"{name}-{version}.dist-info/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+        )
         zf.writestr(f"{name}/__init__.py", "")
     return buf.getvalue()
 
@@ -80,7 +82,10 @@ class TestUpdaterCore:
         h = "a" * 64
         assert parse_sha256_for_file(f"{h}  unpackr-1.8.0-py3-none-any.whl\n", "unpackr-1.8.0-py3-none-any.whl") == h
         assert parse_sha256_for_file(f"{h}\n", "unpackr-1.8.0-py3-none-any.whl") == h
-        assert parse_sha256_for_file("not-a-hash  unpackr-1.8.0-py3-none-any.whl\n", "unpackr-1.8.0-py3-none-any.whl") is None
+        assert (
+            parse_sha256_for_file("not-a-hash  unpackr-1.8.0-py3-none-any.whl\n", "unpackr-1.8.0-py3-none-any.whl")
+            is None
+        )
 
     def test_url_validation_rejects_non_https_and_untrusted_hosts(self):
         assert _validate_https_url(LATEST_RELEASE_URL) == LATEST_RELEASE_URL
@@ -98,9 +103,7 @@ class TestUpdaterCore:
         # Simulate non-editable installed wheel in uv, pipx, and standard venv prefixes.
         monkeypatch.setattr(
             "unpackr.utils.updater.importlib.metadata.distribution",
-            lambda _n: (_ for _ in ()).throw(
-                __import__("importlib.metadata").metadata.PackageNotFoundError("unpackr")
-            ),
+            lambda _n: (_ for _ in ()).throw(__import__("importlib.metadata").metadata.PackageNotFoundError("unpackr")),
         )
         fake_mod = tmp_path / "site-packages" / "unpackr" / "utils" / "updater.py"
         fake_mod.parent.mkdir(parents=True)

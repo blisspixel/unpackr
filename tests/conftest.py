@@ -127,13 +127,18 @@ def bind_app_helpers(app):
             ap.remove_par2_files = lambda *_a, **_k: None
         if not hasattr(ap, "last_par2"):
             from unpackr.core.archive_processor import Par2Outcome
+            from unpackr.core.tool_evidence import ToolEvidence
 
             # Mirror what the fake's process_par2_files returns (True = verified).
             par2 = getattr(ap, "process_par2_files", None)
 
             def _par2_outcome(folder, _par2=par2, _ap=ap):
                 ok = _par2(folder) if callable(_par2) else True
-                _ap.last_par2 = Par2Outcome(*(("verified", "par2_verified", "") if ok else ("damaged", "par2_damaged", "x")))
+                if ok:
+                    _ap.last_par2 = Par2Outcome("verified", "par2_verified", "")
+                else:
+                    ev = ToolEvidence("par2", 2, "exit", "positive_damage", "repair is not possible")
+                    _ap.last_par2 = Par2Outcome("damaged", "par2_damaged", "x", evidence=ev)
                 return ok
 
             ap.process_par2_files = _par2_outcome

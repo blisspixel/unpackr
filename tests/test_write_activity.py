@@ -191,7 +191,7 @@ def _install_zip_backed_7z_mocks(monkeypatch: pytest.MonkeyPatch, processor: Arc
     """Stub 7z listing/extraction with stdlib zipfile so end-to-end tests work without external binaries."""
     monkeypatch.setattr(processor.system_check, "get_tool_command", lambda key: ["fake-7z"] if key == "7z" else None)
 
-    def fake_line_handler(cmd: list[str], timeout: int, line_handler, operation: str = ""):
+    def fake_line_handler(cmd: list[str], timeout: int, line_handler, operation: str = "", **_kwargs):
         del timeout, operation
         archive_path = Path(cmd[-1])
         with zipfile.ZipFile(archive_path, "r") as zf:
@@ -516,7 +516,9 @@ def test_midflight_and_post_extract_delete_boundaries_refuse_deletion(tmp_path: 
     _install_zip_backed_7z_mocks(monkeypatch, processor)
 
     producer = _PausedFileProducer(archive, age_seconds=0.0, mode="hold_existing")
-    real_run = __import__("unpackr.core.archive_processor", fromlist=["SubprocessSafety"]).SubprocessSafety.run_with_timeout
+    real_run = __import__(
+        "unpackr.core.archive_processor", fromlist=["SubprocessSafety"]
+    ).SubprocessSafety.run_with_timeout
 
     def run_and_open_writer(cmd: list[str], **kwargs):
         result = real_run(cmd, **kwargs)
@@ -986,7 +988,9 @@ def test_macos_psutil_probe_permission_limited_budget_no_writer_and_realpath(
         assert res.denied_processes == 1
 
     # 2. Permission-limited: inspected == 0, denied > 0
-    with patch("psutil.process_iter", return_value=[proc_with(psutil.AccessDenied()), proc_with(psutil.AccessDenied())]):
+    with patch(
+        "psutil.process_iter", return_value=[proc_with(psutil.AccessDenied()), proc_with(psutil.AccessDenied())]
+    ):
         res = probe_writer(target)
         assert res.status == "unknown"
         assert res.reason == "permission_limited"
@@ -1018,7 +1022,10 @@ def test_macos_psutil_probe_permission_limited_budget_no_writer_and_realpath(
         return real_realpath(p, strict=strict)
 
     with (
-        patch("psutil.process_iter", return_value=[proc_with([""]), proc_with(psutil.NoSuchProcess(999)), proc_with([alias_path])]),
+        patch(
+            "psutil.process_iter",
+            return_value=[proc_with([""]), proc_with(psutil.NoSuchProcess(999)), proc_with([alias_path])],
+        ),
         patch("unpackr.core.write_activity.os.path.realpath", side_effect=fake_realpath),
     ):
         res_match = probe_writer(target)

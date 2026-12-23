@@ -87,9 +87,20 @@ def test_process_folder_live_path_with_corrupt_and_failed_delete(tmp_path):
     destination.mkdir()
 
     deleted = {"count": 0}
+    from unpackr.core.tool_evidence import ToolEvidence
+    from unpackr.core.video_processor import VideoVerdict
+
+    vp = types.SimpleNamespace(last_verdict=None)
 
     def check_video(v):
-        return v.name == "good.mp4"
+        if v.name == "good.mp4":
+            vp.last_verdict = VideoVerdict(True, "healthy", "video_ok")
+            return True
+        ev = ToolEvidence("ffmpeg", 1, "exit", "positive_damage", "Invalid data found")
+        vp.last_verdict = VideoVerdict(False, "corrupt", "video_corrupt", "Invalid data found", evidence=ev)
+        return False
+
+    vp.check_video_health = check_video
 
     app = types.SimpleNamespace(
         recursion_guard=types.SimpleNamespace(current_depth=99),
@@ -122,7 +133,7 @@ def test_process_folder_live_path_with_corrupt_and_failed_delete(tmp_path):
             "videos_failed": 0,
         },
         failed_deletions=[],
-        video_processor=types.SimpleNamespace(check_video_health=check_video),
+        video_processor=vp,
     )
 
     bind_app_helpers(app)

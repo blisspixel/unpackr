@@ -4,6 +4,29 @@ Release dates are included where recorded.
 
 ## Unreleased
 
+## v1.10.0 (2026-12-23)
+
+Durability, positive damage evidence, process-tree supervision, pure-Python PAR 2.0 index/SFV awareness, and incremental `vhealth` ledger (#67–#74).
+
+**Durability and small-video support**
+- Added parent-directory `fsync_dir()` and explicit `flush()` + `os.fsync()` + directory `fsync` to `RunJournal`, `Remover`, and `RunState`; replaced cross-filesystem `shutil.move` in `ErrorRecovery.safe_move()` with `EXDEV`-safe temp-file copy, `fsync`, stat preservation, atomic replace, and directory `fsync` before removing the source (#73, #74).
+- Removed the hardcoded `< 1` MiB rejection threshold in `VideoProcessor.check_video_health()` so valid small videos are checked normally while `0`-byte files still fail with `video_empty_file` (#67).
+
+**Positive damage evidence (Invariant I11) and PAR2 exit 4 handling**
+- Added `ToolEvidence` (`src/unpackr/core/tool_evidence.py`) and Invariant I11 (`require_positive_damage_evidence`) so damaged-download removals and `damaged` reports require explicit tool/preflight positive evidence; unknown/unjudged exits are held for retry (`evidence_missing`) instead of removed (#69).
+- Classified `par2` exit code `4` ("insufficient critical data") as `par2_tool_error` / held rather than permanent damage, hardened PAR2/7-Zip/ffmpeg diagnostic line parsing against filename-keyword false positives, and added an optional `evidence` summary string to `RunReport` items (#69).
+
+**Process-tree supervision, stall detection, and Ctrl+C handling**
+- Added `SubprocessMeta` and `_ManagedProcess` in `src/unpackr/utils/safety.py` with POSIX process-group isolation (`killpg`) and Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) containment plus `tool_stall_seconds` (default `120`) progress tracking across pipes, temp output, staging growth, and `psutil` child `io_counters()` (#70).
+- Wired `-bsp1` progress streaming for `7z`, temp-file progress monitoring for `ffmpeg` demux, and immediate child-process cancellation on first `Ctrl+C` (exit `0`, keeping held items; second `Ctrl+C` force-exits `1`) (#70).
+
+**Pure-Python PAR 2.0 index, SFV detection, and dry-run parity**
+- Added `src/unpackr/core/par2_index.py` to parse PAR 2.0 `Main`, `FileDesc`, `UniFileN`, and streamed `RecvSlic` packets (plus `.sfv` manifests), detect missing final archive volumes, match obfuscated files by 16 KiB MD5 during dry-run/live preflight, predict repairability (`par2_repair_expected`), and narrow multi-set `par2` candidate lists without `*` cross-contamination (#68, #71).
+
+**`vhealth` incremental ledger and hardlink fix**
+- Added `src/unpackr/core/verification_ledger.py` (SQLite WAL ledger keyed by OS file identity + `RULES_VERSION`, symlink refusal, corrupt DB quarantine/rebuild) alongside opt-in `vhealth --incremental`, `--recheck`, configurable rolling `vhealth_reverify_percent` (default `5`), and ledger population from live `unpackr` video moves (#72).
+- Fixed `_detect_duplicates()` to collapse same-inode hard links `(st_dev, st_ino)` so hardlinked library copies are never flagged or removed as duplicates (#72).
+
 ## v1.9.1 (2026-12-15)
 
 Paused-writer detection for archives and videos, explicit three-state writer probing, and mutation-boundary cleanup guards (#65).

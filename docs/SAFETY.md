@@ -110,9 +110,10 @@ A manual run means "clean now". Human text and `--json` use the same reason. Dry
 - Partial extractions are isolated in a staging directory and cleaned up on failure
 
 ### Process Safety
-- Subprocesses killed on timeout
-- Thread-safe progress and stats
-- Graceful shutdown on `Ctrl+C`
+- Subprocesses run isolated in POSIX process groups (`killpg`) or Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and are terminated on stall (`tool_stall_seconds`), total cap timeout, or immediate `Ctrl+C`
+- Activity-monitored waits track output pipes, temp files, extraction staging folders, and child `io_counters()`
+- Positive damage evidence (Invariant I11): damage deletions and `damaged` reports require explicit `ToolEvidence` classified as `positive_damage`; ambiguous tool failures, `par2` exit 4, and cancellations hold items for retry
+- Directory `fsync()` and `EXDEV`-safe temp-file moves preserve durability across crashes and cross-filesystem relocations
 
 ## Dry-Run Mode
 
@@ -154,7 +155,8 @@ Large operations use temp files instead of pipes.
 
 ## PAR2 And Archives
 
-- PAR2 runs first, once per set, and is offered every file in the folder (`par2 r <set>.par2 *`), so volumes renamed by an obfuscated post are matched and renamed back. par2 expands the `*` itself on every OS.
-- PAR2 never removes anything. Whatever it reports, extraction still runs and 7-Zip checks every file's CRC; that check decides whether a set is good. Without par2 installed, archives still extract.
+- Pure-Python PAR 2.0 index inspection (`src/unpackr/core/par2_index.py`) and `.sfv` manifest parsing detect missing final volumes, match obfuscated volumes by 16 KiB MD5 during dry-run and live preflight, predict repairability (`par2_repair_expected`), and narrow multi-set `par2` candidate lists without `*` cross-contamination whenever every unrecognized file is accounted for.
+- PAR2 runs first, once per Recovery Set ID, and falls back to `*` whenever unidentified/corrupt-header files could still belong to a set.
+- PAR2 never removes anything and exit code `4` ("insufficient critical data") holds unjudged sets rather than deleting them. When archives are present, extraction runs and 7-Zip's CRC check decides whether a set is good. Without par2 installed, archives still extract.
 - Archive volumes and `.par2` files are removed only after their set extracted cleanly (`extraction_verified`, enforced by invariant I3, which also recognises split volumes such as `.r00`, `.7z.001`, `.z01`). The archive step refuses to remove anything when no remover is configured, rather than falling back to a permanent delete.
 - 7-Zip runs with `-p-`, so a password-protected archive fails at once (`archive_password`) instead of waiting at a prompt.

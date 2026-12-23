@@ -180,7 +180,9 @@ class TestArchiveClassificationPathIsolation:
             f"Extracting archive: /downloads/{keyword}.Movie.2020/{keyword}.Movie.7z\n"
             f"Path = /downloads/{keyword}.Movie.2020/{keyword}.Movie.7z\n"
         )
-        stderr = f"ERROR: Can not open output file : Permission denied : /downloads/{keyword}.Movie.2020/{keyword}.mkv\n"
+        stderr = (
+            f"ERROR: Can not open output file : Permission denied : /downloads/{keyword}.Movie.2020/{keyword}.mkv\n"
+        )
         status, reason, _detail = classify_extract_failure(stdout, stderr, code=2, timeout=300)
         assert status == "held"
         assert reason == "archive_extract_failed"
@@ -203,7 +205,7 @@ class TestArchiveClassificationPathIsolation:
 
     def test_7z_exit_codes_oom_and_user_stop_stay_held(self):
         assert classify_extract_failure("", "", code=8, timeout=300)[:2] == ("held", "archive_extract_failed")
-        assert classify_extract_failure("", "", code=255, timeout=300)[:2] == ("held", "archive_extract_failed")
+        assert classify_extract_failure("", "", code=255, timeout=300)[:2] == ("held", "archive_cancelled")
 
 
 # ---------------------------------------------------------------------------

@@ -97,7 +97,9 @@ class TestVideoVerdicts:
 
     def test_missing_duration_is_corrupt(self, tmp_path):
         vp = _processor()
-        with patch("unpackr.core.video_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "garbage", 1)):
+        with patch(
+            "unpackr.core.video_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "garbage", 1)
+        ):
             assert vp.check_video_health(_video(tmp_path)) is False
         assert vp.last_verdict.category == "corrupt"
         assert vp.last_verdict.reason_code == "video_duration_missing"
@@ -222,24 +224,42 @@ class TestArchiveProcessing:
 
     def test_unlistable_archive_is_held_not_called_malicious(self, processor, tmp_path):
         _touch(tmp_path, "pack.7z")
-        with patch(
-            "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler", return_value=(False, "", 2)
-        ), patch("unpackr.core.archive_processor.StateValidator.check_disk_space", return_value=True), patch(
-            "unpackr.core.archive_processor.log_error"
-        ) as log_error:
+        with (
+            patch(
+                "unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler",
+                return_value=(False, "ERROR: pack.7z : Cannot open the file as archive", 2),
+            ),
+            patch("unpackr.core.archive_processor.StateValidator.check_disk_space", return_value=True),
+            patch("unpackr.core.archive_processor.log_error") as log_error,
+        ):
             processor.process_rar_files(tmp_path)
         [o] = processor.last_outcomes
         assert (o.status, o.reason_code) == ("held", "archive_unlistable")
+        assert o.evidence is not None and o.evidence.is_positive_damage
         assert not any("SECURITY" in str(c) for c in log_error.call_args_list)
+        assert (tmp_path / "pack.7z").exists()
+
+    def test_ambiguous_empty_listing_error_holds_without_damage_verdict(self, processor, tmp_path):
+        _touch(tmp_path, "pack.7z")
+        with (
+            patch("unpackr.core.archive_processor.SubprocessSafety.run_with_line_handler", return_value=(False, "", 2)),
+            patch("unpackr.core.archive_processor.StateValidator.check_disk_space", return_value=True),
+        ):
+            processor.process_rar_files(tmp_path)
+        [o] = processor.last_outcomes
+        assert (o.status, o.reason_code) == ("held", "archive_list_error")
+        assert o.evidence is not None and not o.evidence.is_positive_damage
         assert (tmp_path / "pack.7z").exists()
 
     def test_failed_extraction_keeps_volumes(self, processor, tmp_path):
         _touch(tmp_path, "pack.7z.001", "pack.7z.002")
-        with patch.object(processor, "_validate_archive_paths", return_value=True), patch(
-            "unpackr.core.archive_processor.StateValidator.check_disk_space", return_value=True
-        ), patch(
-            "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout",
-            return_value=(False, "", "Unexpected end of archive", 2),
+        with (
+            patch.object(processor, "_validate_archive_paths", return_value=True),
+            patch("unpackr.core.archive_processor.StateValidator.check_disk_space", return_value=True),
+            patch(
+                "unpackr.core.archive_processor.SubprocessSafety.run_with_timeout",
+                return_value=(False, "", "Unexpected end of archive", 2),
+            ),
         ):
             processor.process_rar_files(tmp_path)
         assert processor.last_outcomes[0].status == "held"
@@ -247,9 +267,11 @@ class TestArchiveProcessing:
 
     def test_only_the_extracted_set_is_removed(self, processor, tmp_path):
         _touch(tmp_path, "good.7z", "bad.7z.001", "bad.7z.003")
-        with patch.object(processor, "_validate_archive_paths", return_value=True), patch(
-            "unpackr.core.archive_processor.StateValidator.check_disk_space", return_value=True
-        ), patch("unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)):
+        with (
+            patch.object(processor, "_validate_archive_paths", return_value=True),
+            patch("unpackr.core.archive_processor.StateValidator.check_disk_space", return_value=True),
+            patch("unpackr.core.archive_processor.SubprocessSafety.run_with_timeout", return_value=(True, "", "", 0)),
+        ):
             assert processor.process_rar_files(tmp_path) is True
         assert not (tmp_path / "good.7z").exists()
         assert (tmp_path / "bad.7z.001").exists() and (tmp_path / "bad.7z.003").exists()
@@ -274,7 +296,9 @@ class TestHeldFolders:
 
 
 def _fake_app(dry_run: bool, **overrides):
-    stats = dict.fromkeys(("videos_moved", "videos_healthy", "videos_corrupt", "videos_failed", "videos_sample", "rars_extracted"), 0)
+    stats = dict.fromkeys(
+        ("videos_moved", "videos_healthy", "videos_corrupt", "videos_failed", "videos_sample", "rars_extracted"), 0
+    )
     app = types.SimpleNamespace(dry_run=dry_run, dry_run_plan=None, stats=stats, **overrides)
     return bind_app_helpers(app)
 

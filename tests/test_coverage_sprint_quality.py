@@ -251,7 +251,10 @@ def test_defensive_error_recovery_and_wrapper_edges(tmp_path, monkeypatch):
     src = tmp_path / "source.txt"
     src.write_text("x", encoding="utf-8")
     dst = tmp_path / "dest.txt"
-    with patch("shutil.move", lambda *_args, **_kwargs: None), patch.object(Path, "replace", lambda self, target: None):
+    with (
+        patch.object(ErrorRecovery, "_relocate_to_temp", staticmethod(lambda *_args, **_kwargs: False)),
+        patch.object(Path, "replace", lambda self, target: None),
+    ):
         assert ErrorRecovery.safe_move(src, dst) is False
 
     src = tmp_path / "source2.txt"

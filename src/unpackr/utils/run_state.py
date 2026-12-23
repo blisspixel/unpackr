@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -21,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-from unpackr.utils.filesystem_policy import is_linklike
+from unpackr.utils.filesystem_policy import fsync_dir, is_linklike
 
 _path_locks: dict[str, threading.RLock] = {}
 _path_locks_guard = threading.Lock()
@@ -145,12 +146,16 @@ class RunState:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         if is_linklike(tmp):
             raise OSError(f"Refusing to write run state temp through symlink/junction: {tmp}")
-        payload = json.dumps(self.to_dict(), indent=2, sort_keys=True)
-        tmp.write_text(payload + "\n", encoding="utf-8")
+        payload = json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
         last_error: OSError | None = None
         for attempt in range(5):
             try:
                 tmp.replace(self.path)
+                fsync_dir(self.path.parent)
                 return
             except OSError as exc:
                 last_error = exc

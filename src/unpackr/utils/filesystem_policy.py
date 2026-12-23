@@ -8,6 +8,7 @@ and portable across local disks and NAS mounts.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
@@ -308,3 +309,46 @@ def containment_violation(member: str, target_folder: Path) -> str | None:
     except OSError as exc:
         return f"path validation error for {member}: {exc}"
     return None
+
+
+_IGNORED_DIR_FSYNC_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EINVAL,
+        errno.EBADF,
+        errno.EPERM,
+        errno.EROFS,
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if isinstance(code, int)
+)
+
+
+def fsync_dir(path: Path) -> None:
+    """Flush directory metadata on POSIX so renames and creates survive power loss.
+
+    Windows does not allow opening a directory handle with ``os.open`` for
+    ``os.fsync``, so this is a no-op on Windows. Filesystems that reject
+    directory ``fsync`` with ``EINVAL``/``ENOTSUP``/``EROFS`` log a debug note
+    and continue; unexpected I/O errors are raised to the caller.
+    """
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in _IGNORED_DIR_FSYNC_ERRNOS:
+            logging.debug(f"Directory fsync unsupported for {path}: {exc}")
+            return
+        raise
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno in _IGNORED_DIR_FSYNC_ERRNOS:
+            logging.debug(f"Directory fsync ignored for {path}: {exc}")
+            return
+        raise
+    finally:
+        os.close(fd)

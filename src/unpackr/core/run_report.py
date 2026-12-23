@@ -43,6 +43,7 @@ class ReportItem:
     planned: bool = False
     inferred: bool = False
     disposal: str | None = None
+    evidence: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -128,6 +129,7 @@ class RunReport:
         *,
         destination: Path | None = None,
         size: int | None = None,
+        evidence: str | None = None,
     ) -> None:
         """Record the terminal action for a path (the latest record wins)."""
         if action not in ACTIONS:
@@ -150,6 +152,7 @@ class RunReport:
             bytes=size,
             destination=str(destination) if destination is not None else None,
             planned=self.planned,
+            evidence=evidence or None,
         )
         with self._lock:
             self._items[rel] = item

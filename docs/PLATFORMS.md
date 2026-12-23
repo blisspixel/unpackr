@@ -68,8 +68,8 @@ A missing destination folder is created automatically on a live run when its par
 Then install Unpackr:
 
 ```bash
-uv tool install git+https://github.com/blisspixel/unpackr@v1.9.1
-# pipx install git+https://github.com/blisspixel/unpackr@v1.9.1
+uv tool install git+https://github.com/blisspixel/unpackr@v1.10.0
+# pipx install git+https://github.com/blisspixel/unpackr@v1.10.0
 unpackr-doctor
 ```
 
@@ -88,12 +88,15 @@ vhealth --version
 vhealth ~/Videos                 # Linux / macOS
 vhealth "G:\Videos"              # Windows
 vhealth ~/Videos --min-resolution 720p
+vhealth ~/Videos --incremental   # reuse verified ledger for unchanged files
+vhealth ~/Videos --recheck       # force fresh check of every file
 vhealth ~/Videos --delete-bad    # destructive; countdown applies
 ```
 
 - Works on Windows, Linux, and macOS.
 - **ffmpeg** is recommended for corruption/resolution checks; sample-size and exact-duplicate hashing still run without it.
-- Runs health validation before byte-exact SHA-256 duplicate matching, removes flagged files through Unpackr's `delete_mode` (quarantine by default), and reports similar/copy-named files without deleting them.
+- Runs health validation before byte-exact SHA-256 duplicate matching, ignores same-inode hard links `(st_dev, st_ino)` during duplicate detection, removes flagged files through Unpackr's `delete_mode` (quarantine by default), and reports similar/copy-named files without deleting them.
+- Opt-in `--incremental` mode reuses Unpackr/vhealth SQLite verification ledger records (`size`, `mtime_ns`, POSIX `ctime_ns`, `dev`/`ino`, `rules_version`) while rolling through the oldest `vhealth_reverify_percent` (default `5%`) entries; `--delete-bad` never acts on cached ledger entries without fresh verification.
 - Without an interactive terminal, delete prompts default to `No`; pass `--yes` or `--no` to decide up front, `--json` for a machine summary, or `--no-color` for plain output.
 - Symlinks/junctions are skipped during scans (fail closed).
 - `~/...` home expansion is supported on all platforms.
