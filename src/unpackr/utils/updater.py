@@ -284,7 +284,9 @@ def verify_wheel_archive(wheel_path: Path, expected_version: str) -> None:
                 total_uncompressed += max(0, info.file_size)
                 if total_uncompressed > _MAX_WHEEL_UNCOMPRESSED_BYTES:
                     raise UpdateError(f"Wheel exceeds {_MAX_WHEEL_UNCOMPRESSED_BYTES} byte uncompressed safety limit")
-                if info.filename.endswith(".dist-info/METADATA") and metadata_text is None:
+                if info.filename.endswith(".dist-info/METADATA"):
+                    if metadata_text is not None:
+                        raise UpdateError("Wheel contains multiple package METADATA entries")
                     if info.file_size > _MAX_METADATA_BYTES:
                         raise UpdateError(f"Wheel METADATA exceeds {_MAX_METADATA_BYTES} byte limit")
                     with zf.open(info) as member_fh:
@@ -297,6 +299,8 @@ def verify_wheel_archive(wheel_path: Path, expected_version: str) -> None:
     if not metadata_text:
         raise UpdateError(f"Downloaded wheel {wheel_path.name} is missing .dist-info/METADATA")
     msg = email.parser.Parser().parsestr(metadata_text, headersonly=True)
+    if len(msg.get_all("Name", [])) != 1 or len(msg.get_all("Version", [])) != 1:
+        raise UpdateError("Wheel METADATA must contain exactly one Name and one Version")
     pkg_name = str(msg.get("Name") or "").strip()
     pkg_version = str(msg.get("Version") or "").strip()
     if pkg_name.lower() != "unpackr":

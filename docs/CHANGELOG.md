@@ -4,6 +4,8 @@ Release dates are included where recorded.
 
 ## Unreleased
 
+- Updates now refuse wheels with multiple package metadata records or repeated name or version headers before invoking the installer. No migration is needed.
+
 ## v1.11.1 (2026-12-23)
 
 Archive extraction symlink hardening and immutable-safe release packaging.

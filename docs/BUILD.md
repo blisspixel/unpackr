@@ -26,6 +26,8 @@ unpackr update --check
 unpackr update
 ```
 
+The updater checks release checksums and wheel metadata. It does not currently verify build attestations. See the [trust model and proposed authenticated updates](UPDATE_POLICY.md).
+
 This provides console entry points:
 - `unpackr`
 - `unpackr-doctor`
