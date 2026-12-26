@@ -67,6 +67,14 @@ Details and resume semantics: [PRESERVATION.md](PRESERVATION.md).
 
 ## Safety Mechanisms
 
+### PAR2 deadlines
+
+Unpackr starts with a read-only verification pass. A repairable set can start a
+second pass only within the remaining time budget. A timeout during verification
+leaves the repair command unstarted. A repair already in progress can rename
+damaged volumes before writing replacements. If interrupted, inspect the original
+folder and any backup volumes before retrying. The two passes share one deadline.
+
 ### Path Containment
 - All extractions happen in the source directory
 - Writes are constrained to expected source/destination targets

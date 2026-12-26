@@ -213,8 +213,8 @@ class TestPar2IndexAndSfv:
             assert proc.process_par2_files(tmp_path) is True
 
         assert len(calls) == 2
-        assert calls[0] == ["par2", "r", "--", "set_a.par2", "obf_a"]
-        assert calls[1] == ["par2", "r", "--", "set_b.par2", "obf_b"]
+        assert calls[0] == ["par2", "v", "--", "set_a.par2", "obf_a"]
+        assert calls[1] == ["par2", "v", "--", "set_b.par2", "obf_b"]
 
         # Add an unidentifiable mystery file (different size/MD5) -> must fall back to "*".
         (tmp_path / "mystery.bin").write_bytes(b"UNKNOWN" * 300)

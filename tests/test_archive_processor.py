@@ -677,8 +677,35 @@ class TestPar2ErrorHandling:
         ) as mock_run:
             processor.process_par2_files(temp_dir)
 
-        assert mock_run.call_args.args[0][-4:] == ["r", "--", "file.par2", "*"]
+        assert mock_run.call_count == 1
+        assert mock_run.call_args.args[0][-4:] == ["v", "--", "file.par2", "*"]
         assert mock_run.call_args.kwargs["cwd"] == temp_dir
+
+    @pytest.mark.parametrize("elapsed", [2.0, 10.0, 11.0])
+    def test_par2_repair_needs_time_left_after_verification(self, processor, temp_dir, elapsed):
+        (temp_dir / "file.par2").write_text("test")
+        prefix = "unpackr.core.archive_processor"
+        with (
+            patch(f"{prefix}.SafetyLimits.calculate_par2_timeout", return_value=10),
+            patch(f"{prefix}.time") as clock,
+            patch(
+                f"{prefix}.SubprocessSafety.run_with_timeout",
+                side_effect=[(False, "Repair is possible.", "", 1), (True, "Repair complete.", "", 0)],
+            ) as run,
+        ):
+            clock.monotonic.side_effect = [0, elapsed, elapsed + 1]
+            assert processor.process_par2_files(temp_dir) is (elapsed < 10)
+        verify = run.call_args_list[0]
+        assert verify.args[0][-4:] == ["v", "--", "file.par2", "*"]
+        assert verify.kwargs["timeout"] == 10
+        if elapsed < 10:
+            assert run.call_count == 2
+            assert run.call_args.args[0][-4:] == ["r", "--", "file.par2", "*"]
+            assert run.call_args.kwargs["timeout"] == 8
+            assert processor.last_par2.status == "repaired"
+        else:
+            assert run.call_count == 1
+            assert processor.last_par2.reason_code == "par2_timeout"
 
     @pytest.mark.parametrize("code", [1, 2, 3, 4, 5, 6, 7, 8, 9])
     def test_no_par2_exit_code_removes_anything(self, processor, temp_dir, code):
