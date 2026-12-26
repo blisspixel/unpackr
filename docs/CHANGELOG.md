@@ -2,7 +2,10 @@
 
 Release dates are included where recorded.
 
-## Unreleased
+## v1.11.2 (2026-12-26)
+
+- PAR2 checks archives in read-only mode before starting a repair. A verification timeout cannot interrupt a rename. Repairable sets may need a second read within the same time limit. Interrupted repairs still need inspection before retrying.
+- The optional local recovery guide shows how to preview a single restore, notice a skipped file even when the command succeeds and verify recovered bytes. No configuration change is required.
 
 - Updates now refuse wheels with multiple package metadata records or repeated name or version headers before invoking the installer. No migration is needed.
 
