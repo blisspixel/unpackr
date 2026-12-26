@@ -1,0 +1,4 @@
+interface:
+  display_name: "Unpackr Recovery"
+  short_description: "Inspect local downloads and preview a focused restore"
+  default_prompt: "Use $unpackr-recovery to check my local downloads and show what one restore would change."

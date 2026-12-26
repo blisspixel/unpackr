@@ -1323,7 +1323,7 @@ class ArchiveProcessor:
         set_info: Par2SetInfo | None = None,
         analysis: Par2FolderAnalysis | None = None,
     ) -> Par2Outcome:
-        """Run ``par2 r <main> <targets>`` for one set and classify the result."""
+        """Verify first. Only a repairable set can start a mutating pass."""
         use_candidates = False
         target_args: list[str] = ["*"]
         try:
@@ -1373,33 +1373,48 @@ class ArchiveProcessor:
             f"PAR2 verify/repair: {main.name} ({len(set_files)} par2 files, {protected_bytes / 1048576:.1f}MiB data)"
         )
 
-        start_time = time.time()
-        SubprocessSafety.clear_last_meta()
-        success, stdout, stderr, code = SubprocessSafety.run_with_timeout(
-            par2_cmd + ["r", "--", main.name, *target_args],
-            timeout=par2_timeout,
-            cwd=folder,
-            operation=f"PAR2 repair: {main.name}",
-            use_temp_files=True,  # PAR2 can output large amounts of data
-            process_tracker=self.process_tracker,
-            stall_seconds=self._stall_seconds(),
-        )
-        elapsed = time.time() - start_time
-        meta = SubprocessSafety.get_last_meta()
-        end_reason = infer_end_reason(
-            self.process_tracker,
-            code=code,
-            success=success,
-            meta_end_reason=meta.end_reason if meta is not None else None,
-        )
-        call_duration = meta.duration_s if meta is not None and meta.duration_s > 0 else elapsed
+        # A repair command can rename damaged volumes before writing replacements.
+        # Keep verification read-only and charge both passes to the same deadline.
+        started = time.monotonic()
+        budget = float(par2_timeout)
+
+        def invoke(mode: str, seconds: float) -> tuple[bool, str, str, int, EndReason]:
+            SubprocessSafety.clear_last_meta()
+            ok, out, err, rc = SubprocessSafety.run_with_timeout(
+                par2_cmd + [mode, "--", main.name, *target_args],
+                timeout=seconds,
+                cwd=folder,
+                operation=f"PAR2 {'verify' if mode == 'v' else 'repair'}: {main.name}",
+                use_temp_files=True,
+                process_tracker=self.process_tracker,
+                stall_seconds=self._stall_seconds(),
+            )
+
+            meta = SubprocessSafety.get_last_meta()
+            reason = infer_end_reason(
+                self.process_tracker,
+                code=rc,
+                success=ok,
+                meta_end_reason=meta.end_reason if meta is not None else None,
+            )
+            return ok, out, err, rc, reason
+
+        success, stdout, stderr, code, end_reason = invoke("v", budget)
+        if code == 1 and end_reason == "exit":
+            lines, machine_error = _strip_par2_diagnostic_lines(stdout, stderr)
+            remaining = budget - (time.monotonic() - started)
+            if remaining <= 0:
+                end_reason = "cap"
+            elif machine_error is None and "cancelled." not in "\n".join(lines):
+                success, stdout, stderr, code, end_reason = invoke("r", remaining)
+        elapsed = time.monotonic() - started
         status, reason_code, detail, evidence = classify_par2_evidence(
             stdout or "",
             stderr or "",
             code,
             success,
             end_reason=end_reason,
-            duration_s=call_duration,
+            duration_s=elapsed,
         )
         if status in ("verified", "repaired"):
             logging.info(f"PAR2 {status} {main.name} in {elapsed:.1f}s")
@@ -1407,7 +1422,7 @@ class ArchiveProcessor:
             log_error(
                 what_failed=f"PAR2 could not verify {main.name}",
                 reason=detail,
-                action="Nothing was removed; extraction will still run and 7-Zip checks every file's CRC",
+                action="Check the source set for partial repairs. Extraction still checks each file with 7-Zip.",
                 location=folder,
                 details=f"Exit code: {code}\nStdout: {(stdout or '')[-300:]}\nStderr: {(stderr or '')[:300]}",
             )
