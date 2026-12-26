@@ -146,6 +146,8 @@ Status:
 
 ### Next
 
+- Qualify [authenticated wheel updates](docs/UPDATE_POLICY.md) on offline fixtures before enabling any new trust policy (#80).
+
 - Concurrency stays deferred until a real multi-archive workload is measured with and without it.
 
 ## Cross-Platform Implementation Plan

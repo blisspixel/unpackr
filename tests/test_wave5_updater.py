@@ -224,6 +224,30 @@ class TestUpdateCommandFlows:
         assert installed[0][4].endswith("unpackr-1.9.0-py3-none-any.whl")
         assert "Verified and installed" in "\n".join(lines)
 
+    @pytest.mark.parametrize("extra", ["Name: other", "Version: 2.0.0", "other-package"])
+    def test_ambiguous_wheel_identity_aborts_before_install(self, extra):
+        buf = io.BytesIO()
+        metadata = "Metadata-Version: 2.1\nName: unpackr\nVersion: 1.9.0\n"
+        with zipfile.ZipFile(buf, "w") as zf:
+            if extra == "other-package":
+                zf.writestr("unpackr-1.9.0.dist-info/METADATA", metadata)
+                zf.writestr("other-1.9.0.dist-info/METADATA", metadata.replace("unpackr", "other"))
+            else:
+                zf.writestr("unpackr-1.9.0.dist-info/METADATA", f"{metadata}{extra}\n")
+        _, files = _release_payload(wheel_bytes=buf.getvalue())
+        lines: list[str] = []
+        rc = run_update(
+            check_only=False,
+            current_version="1.7.0",
+            fetcher=lambda url, _acc: files[url],
+            confirm=lambda _q: True,
+            install_method="pip",
+            installer=lambda cmd: pytest.fail("ambiguous wheel reached installer"),
+            write=lines.append,
+        )
+        assert rc == 1
+        assert "METADATA" in "\n".join(lines)
+
     def test_failed_checksum_verification_aborts_without_installing(self):
         _, files = _release_payload(tag="v1.9.0", checksum_override="0" * 64)
         installed: list[list[str]] = []

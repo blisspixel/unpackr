@@ -46,7 +46,7 @@ Point it at a downloads folder — not hand-curated folders — and run it by ha
 
 ## Quick Start
 
-**Prerequisites:** Python `3.14+` and [7-Zip](https://www.7-zip.org/) `22.0+` (`7zz`/`7z`, required); `par2` and `ffmpeg` recommended. See [Platform Setup](docs/PLATFORMS.md) for Windows, Debian/Ubuntu, Fedora, Arch, macOS, and no-root recipes.
+**Prerequisites:** Python `3.14+` and [7-Zip](https://www.7-zip.org/) `25.01+` (`7zz`/`7z`, required); `par2` and `ffmpeg` recommended. See [Platform Setup](docs/PLATFORMS.md) for Windows, Debian/Ubuntu, Fedora, Arch, macOS, and no-root recipes.
 
 ```bash
 # 1. Install into an isolated environment (uv auto-fetches Python 3.14+ on any OS)
