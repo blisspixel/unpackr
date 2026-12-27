@@ -4,7 +4,7 @@
 when the interpreter disappears between two durable operations. Run from the
 installed development environment with synthetic fixtures only.
 
-    python -m pytest -q tests/test_abrupt_undo.py tests/test_journal_durability.py
+    python -m pytest -q tests/test_abrupt_undo.py tests/test_journal_durability.py tests/test_abrupt_undo_compaction.py
 
 The [test driver](../tests/test_abrupt_undo.py) starts an isolated
 [worker](../tests/abrupt_worker.py) in a fresh temporary directory. Only the
@@ -52,11 +52,29 @@ these paths as described in [Safety](SAFETY.md#after-an-interruption).
 Native cross-device runs on macOS and Linux and network filesystems remain
 unverified. No throughput, power-loss or write-cache guarantee follows.
 
-## Remaining work
+## Compact matrix and 100-file workload
 
-These are exhaustive boundaries for a small fixture. A 100-file reduction
-experiment must compare a smaller schedule against both original orders,
-including a new held-out order, missing completions and duplicate application.
-Count child launches and reject the reduction if it misses any discrepancy.
-The current full matrix stays enabled. Tracking real repair outputs in the
-Undo report is separate from identifying the synthetic extra in the test.
+[The reduced matrix](../tests/test_abrupt_undo_compaction.py) keeps the full
+reference enabled and adds one representative for each combination of
+action (`hold`/`move`), durable journal state and source/destination
+existence: 12 cuts, covering before preparation, prepared only, renamed,
+appended and after pending removal, plus the folder checkpoint on both sides.
+It runs both action orders on a tiny fixture with two moved videos and two
+quarantined volumes, compares against an uninterrupted control, checks
+retention on a disposable copy, and restores twice in the reopened process.
+The 100-file workload (50 videos, 50 volumes, name collisions, a synthetic
+repaired extra and an unfinished checkpoint) runs two representative cuts,
+one in each action order including the held-out order. The schedule uses far
+fewer than one tenth of the child launches an exhaustive per-file sweep
+would need.
+
+A seeded-discrepancy test verifies that missing or changed originals,
+unclassified or changed generated extras, duplicate restores, a second
+restore moving files, altered modified destinations and retention of
+unresolved records are all rejected. The full reference matrix stays
+enabled; the reduction never replaces existing coverage.
+
+The tests still exercise movement and checkpoint APIs directly without
+invoking PAR2, and count the synthetic repair output separately. Tracking
+real repair outputs in the Undo report is separate follow-up work. Process
+death is distinct from simulated write failures and from power loss.

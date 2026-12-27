@@ -4,6 +4,7 @@ Release dates are included where recorded.
 
 ## Unreleased
 
+- Added a compact deterministic abrupt-exit Undo matrix with 12 durable-state classes, a held-out action order, a 100-file moved-video/quarantined-volume workload and seeded discrepancy checks, while keeping the exhaustive reference coverage.
 - Journaled file moves and Undo use one rename on the same filesystem, so an abrupt exit cannot strand the only copy between two renames. Staged copies still handle different filesystems.
 - New move records check exact modification times. Automatic quarantine retention keeps move records missing from the JSONL log and refuses to resolve a pending action from a corrupt or mismatched completion marker.
 
