@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -233,3 +234,37 @@ def test_quarantine_target_collisions_do_not_chain_extensions_and_purge_runs(tmp
     assert actual.purged_runs == ["20261020-010000Z"]
     assert not (tmp_path / QUARANTINE_DIR / "20261020-010000Z").exists()
     assert not (tmp_path / RUNS_DIR / "20261020-010000Z.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    "terminal", ["{", "[]", '{"id":"different","state":"complete"}', '{"id":"id-note.nfo","state":"prepared"}']
+)
+def test_invalid_completion_cannot_authorize_retention(tmp_path: Path, terminal: str) -> None:
+    run_id = "20010101-000000Z"
+    held = _quarantine_record(tmp_path, run_id, "note.nfo", "prepared")
+    pending = tmp_path / RUNS_DIR / f"{run_id}.pending"
+    (pending / "id.json").rename(pending / "id-note.nfo.json")
+    (pending / "id-note.nfo.complete.json").write_text(terminal, encoding="utf-8")
+    assert purge_quarantine(tmp_path, 14) == (0, 0)
+    assert held.read_bytes() == b"note.nfo"
+    assert restore_run(tmp_path, run_id).restored == [str(tmp_path / "note.nfo")]
+
+
+def test_direct_rename_size_change_does_not_discard_either_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unpackr.utils.defensive import ErrorRecovery
+
+    source, destination = tmp_path / "film.mkv", tmp_path / "published.mkv"
+    source.write_bytes(b"film")
+    rename = os.rename
+
+    def change_after_publication(src: Path, dst: Path) -> None:
+        rename(src, dst)
+        src.write_bytes(b"replacement")
+        dst.write_bytes(b"edited after publication")
+
+    monkeypatch.setattr(os, "rename", change_after_publication)
+    assert not ErrorRecovery.safe_move(source, destination, atomic=False)
+    assert source.read_bytes() == b"replacement"
+    assert destination.read_bytes() == b"edited after publication"

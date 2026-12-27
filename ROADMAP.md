@@ -7,6 +7,10 @@ Unpackr turns a messy downloads folder into a clean one: it keeps the good conte
 - Current line: `1.11.x` (latest: `1.11.2`, December 2026) — first-class **Windows, Linux, and macOS**, Python `3.14` to `3.15`
 - Primary objective: delete the junk decisively, never the good file, and make every removal reversible and explained
 
+## Undo after process exit
+
+The [isolated crash tests](docs/ABRUPT_UNDO.md) exercise both action orders and same-drive and staged moves. Keep [#83](https://github.com/blisspixel/unpackr/issues/83) open for the smaller 100-file test schedule, real repair integration and separate generated-file reporting. A cheaper schedule has to catch every seeded discrepancy in a held-out order before it can replace any coverage.
+
 ## Quality Baseline
 
 - CI quality gate is `80%` coverage minimum.

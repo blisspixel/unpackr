@@ -4,7 +4,7 @@ Unpackr exists to delete things: it turns a messy downloads folder into a clean 
 
 ## Removal Is Reversible By Default
 
-With the default `delete_mode: "quarantine"`, nothing a live run removes is destroyed right away. Removed files and folders are moved to `<source>/.unpackr-quarantine/<run_id>/`, keeping their relative paths (a rename on the same filesystem, so it is instant). Every removal and every video moved to the destination is recorded in `<source>/.unpackr-runs/<run_id>.jsonl`.
+With the default `delete_mode: "quarantine"`, nothing a live run removes is destroyed right away. Removed files and folders are moved to `<source>/.unpackr-quarantine/<run_id>/`, keeping their relative paths (a rename on the same filesystem, so it is instant). Recovery records live under `.unpackr-runs/`. A prepared sidecar precedes each move. A completed sidecar and a JSONL line normally follow it.
 
 - `unpackr runs --source <dir>` lists recent runs with their actions, quarantined size, and `[incomplete recovery]` tags (`--limit`, `--run-id`, `--json`).
 - `unpackr restore <run_id> --source <dir>` (or `restore latest`) acquires the source lock and puts quarantined files back and moves videos back from the destination when they are unchanged (size and modification time). `--path '<glob>'` restores part of a run; `--dry-run` previews.
@@ -13,6 +13,15 @@ With the default `delete_mode: "quarantine"`, nothing a live run removes is dest
 - `delete_mode: "permanent"` keeps the previous behavior: removals are deleted immediately and cannot be restored by Unpackr.
 - `.unpackr-quarantine` and `.unpackr-runs` are never scanned, processed or cleaned up as content.
 - `unpackr-doctor --source <dir>` reports the quarantine size and warns above `quarantine_warn_mb`.
+
+## After an interruption
+
+1. Stop processing and inspect `unpackr runs --source <dir>`. Keep both the run journal and its `.pending` directory. A completed sidecar can be the only record of a move. Automatic quarantine retention preserves that evidence.
+2. If you resumed, preview each affected run newest first with `unpackr restore <run_id> --source <dir> --dry-run`. Review every skipped path. Undo each run in that order and check the restored bytes. A repeat can report missing or occupied paths without moving anything.
+3. On different filesystems, a stop during copying can leave a `.tmp_*` sibling. A stop after publication can leave the original and a published copy. Compare the files before deciding which to keep. Undo refuses an occupied original. Never assume a temporary copy is complete.
+4. New moves record size and the filesystem modification time in nanoseconds. Older logs use their original two-second tolerance. Neither check proves byte identity when size and timestamp are preserved. Use an independent hash or backup if contents are in doubt.
+
+Generated files such as repaired volumes can remain after Undo. See the [process-exit tests](ABRUPT_UNDO.md) for measured behavior and limits.
 
 ## Operating Guidance
 

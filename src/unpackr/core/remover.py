@@ -285,20 +285,7 @@ class RunJournal:
         return entries
 
     def read_sidecars(self) -> list[dict[str, Any]]:
-        entries: list[dict[str, Any]] = []
-        if not self.pending_dir.is_dir() or is_linklike(self.pending_dir):
-            return entries
-        for path in sorted(self.pending_dir.glob("*.json")):
-            if path.name.endswith(".tmp") or is_linklike(path):
-                continue
-            try:
-                entry = json.loads(path.read_text(encoding="utf-8"))
-            except OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError:
-                logging.warning(f"Skipping unreadable recovery sidecar {path}")
-                continue
-            if isinstance(entry, dict):
-                entries.append(cast(dict[str, Any], entry))
-        return entries
+        return _sidecar_entries(self.pending_dir)
 
 
 @dataclass
@@ -378,7 +365,7 @@ class Remover:
         """Record a destination move before it happens. Raises RecoveryPrepareError on failure."""
         try:
             stat = source.stat()
-            extra: dict[str, Any] = {"bytes": stat.st_size, "mtime": stat.st_mtime}
+            extra: dict[str, Any] = {"bytes": stat.st_size, "mtime": stat.st_mtime, "mtime_ns": stat.st_mtime_ns}
         except OSError:
             extra = {}
         return self._prepare(
@@ -391,6 +378,7 @@ class Remover:
             stat = destination.stat()
             extra["bytes"] = stat.st_size
             extra["mtime"] = stat.st_mtime
+            extra["mtime_ns"] = stat.st_mtime_ns
         except OSError:
             pass
         self._finish(action_id, {"op": "moved", "src": str(source), "reason": "video_moved", **extra})
@@ -716,7 +704,7 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
             if not dry_run:
                 src.parent.mkdir(parents=True, exist_ok=True)
                 if dst.is_file() and not is_linklike(dst):
-                    if not ErrorRecovery.safe_move(dst, src):
+                    if not ErrorRecovery.safe_move(dst, src, atomic=False):
                         result.skipped.append(f"{label}: could not restore quarantined file from {dst}")
                         continue
                 else:
@@ -747,7 +735,13 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
                 result.skipped.append(f"{label}: move record lacks size/mtime verification")
                 continue
             stat = dst.stat()
-            if stat.st_size != entry["bytes"] or abs(stat.st_mtime - entry["mtime"]) > 2:
+            # Only legacy records need the coarse timestamp tolerance.
+            time_changed = (
+                stat.st_mtime_ns != entry["mtime_ns"]
+                if "mtime_ns" in entry
+                else abs(stat.st_mtime - entry["mtime"]) > 2
+            )
+            if stat.st_size != entry["bytes"] or time_changed:
                 result.skipped.append(f"{label}: {dst} changed since the run")
                 continue
             if os.path.lexists(src):
@@ -755,7 +749,7 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
                 continue
             if not dry_run:
                 src.parent.mkdir(parents=True, exist_ok=True)
-                if not ErrorRecovery.safe_move(dst, src):
+                if not ErrorRecovery.safe_move(dst, src, atomic=False):
                     result.skipped.append(f"{label}: could not restore moved file from {dst}")
                     continue
             result.restored.append(label)
@@ -794,15 +788,21 @@ def _remove_resolved_run_state(source_root: Path, run_id: str, *, keep_move_jour
     if is_linklike(runs_dir) or not runs_dir.is_dir():
         return
     pending = runs_dir / f"{run_id}.pending"
+    journal = runs_dir / f"{run_id}.jsonl"
+    keep_journal = False
+    if keep_move_journal:
+        # A completed sidecar can be the sole Undo record after an exit
+        # between its durable write and the JSONL append.
+        moves = [entry for entry in RunJournal.read(journal) if entry.get("op") == "moved"]
+        keep_journal = bool(moves)
+        recorded = {entry["id"] for entry in moves if isinstance(entry.get("id"), str)}
+        for entry in _sidecar_entries(pending):
+            if entry.get("op") == "moved" and str(entry.get("id")) not in recorded:
+                return
     if os.path.lexists(pending) and not is_linklike(pending):
         with contextlib.suppress(OSError):
             delete_tree_safely(pending)
-    journal = runs_dir / f"{run_id}.jsonl"
-    if os.path.lexists(journal) and not is_linklike(journal):
-        if keep_move_journal:
-            has_moves = any(e.get("op") == "moved" for e in RunJournal.read(journal))
-            if has_moves:
-                return
+    if not keep_journal and os.path.lexists(journal) and not is_linklike(journal):
         with contextlib.suppress(OSError):
             journal.unlink()
 
@@ -935,21 +935,21 @@ def _discard_partial(path: Path) -> None:
         logging.error(f"Could not remove partial relocation {path}: {exc}")
 
 
+def _read_sidecar(path: Path) -> dict[str, Any] | None:
+    if is_linklike(path):
+        return None
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError:
+        logging.warning(f"Skipping unreadable recovery sidecar {path}")
+        return None
+    return cast(dict[str, Any], entry) if isinstance(entry, dict) else None
+
+
 def _sidecar_entries(pending_dir: Path) -> list[dict[str, Any]]:
     if not pending_dir.is_dir() or is_linklike(pending_dir):
         return []
-    entries: list[dict[str, Any]] = []
-    for path in sorted(pending_dir.glob("*.json")):
-        if path.name.endswith(".tmp") or is_linklike(path):
-            continue
-        try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
-        except OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError:
-            logging.warning(f"Skipping unreadable recovery sidecar {path}")
-            continue
-        if isinstance(entry, dict):
-            entries.append(cast(dict[str, Any], entry))
-    return entries
+    return [entry for path in sorted(pending_dir.glob("*.json")) if (entry := _read_sidecar(path)) is not None]
 
 
 def load_run_entries(source_root: Path, run_id: str) -> list[dict[str, Any]]:
@@ -991,19 +991,23 @@ def run_recovery_unresolved(source_root: Path, run_id: str) -> bool:
     A quarantine directory with no pending record keeps the historical purge.
     """
     pending = source_root / RUNS_DIR / f"{run_id}.pending"
-    if not pending.is_dir() or pending.is_symlink():
+    if is_linklike(pending):
+        return True
+    if not pending.is_dir():
         return False
-    prepared: set[str] = set()
-    done: set[str] = set()
     for path in pending.glob("*.json"):
-        name = path.name
-        if name.endswith(".complete.json"):
-            done.add(name[: -len(".complete.json")])
-        elif name.endswith(".aborted.json"):
-            done.add(name[: -len(".aborted.json")])
-        elif name.endswith(".json"):
-            prepared.add(name[: -len(".json")])
-    return bool(prepared - done)
+        if path.name.endswith((".complete.json", ".aborted.json")):
+            continue
+        # A truncated or mismatched marker must not authorize a purge.
+        for state in ("complete", "aborted"):
+            marker = pending / f"{path.stem}.{state}.json"
+            if marker.is_file():
+                entry = _read_sidecar(marker)
+                if entry and entry.get("id") == path.stem and entry.get("state") == state:
+                    break
+        else:
+            return True
+    return False
 
 
 def iter_quarantine(source_root: Path) -> Iterator[Path]:

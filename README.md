@@ -63,7 +63,7 @@ unpackr --source "~/Downloads" --destination "~/Videos" --dry-run
 unpackr --source "~/Downloads" --destination "~/Videos"
 ```
 
-For a single quarantined file, follow the [local recovery recipe](skills/unpackr-recovery/SKILL.md). It checks for an occupied name, previews the exact run and verifies the restored bytes.
+For a single quarantined file, follow the [local recovery recipe](skills/unpackr-recovery/SKILL.md). It checks for an occupied name, previews the exact run and verifies the restored bytes. After an [interrupted move](docs/SAFETY.md#after-an-interruption), inspect every affected run before clearing quarantine.
 
 Common follow-ups: `--show-plan` (folder plan only), `--resume` (continue an interrupted run), `unpackr runs --source DIR` / `unpackr restore latest --source DIR` / `unpackr purge --source DIR --older-than 14` (quarantine undo and cleanup), and `unpackr update --check` (on-demand release check; no background phone-home). For source checkouts, virtualenvs, and contributor setup, see [Build & Install](docs/BUILD.md).
 
