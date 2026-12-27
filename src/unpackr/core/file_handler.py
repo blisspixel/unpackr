@@ -940,8 +940,9 @@ class FileHandler:
                     logging.error(f"Left {source.name} in place; recovery record was not prepared: {e}")
                     return False
 
-            # Use error recovery helper
-            if ErrorRecovery.safe_move(source, destination_file):
+            # Journaled moves must never park the only copy at an unrecorded
+            # temporary path. Direct rename still stages and syncs EXDEV copies.
+            if ErrorRecovery.safe_move(source, destination_file, atomic=prepared_id is None):
                 logging.info(f"Moved file: {source.name} -> {destination_file}")
                 self.last_moved_to = destination_file
                 if self.remover is not None:

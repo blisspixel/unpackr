@@ -486,7 +486,7 @@ class ErrorRecovery:
                     logging.info(f"Successfully moved (atomic) {src.name} ({source_size} bytes)")
                     return True
 
-                # Non-atomic path: direct rename on same filesystem; staged fsync copy on EXDEV.
+                # Direct rename on the same filesystem, staged fsync copy on EXDEV.
                 try:
                     os.rename(src, dst)
                     committed_dst = True
@@ -515,9 +515,8 @@ class ErrorRecovery:
                         dest_size = dst.stat().st_size
                         if dest_size != source_size:
                             logging.error(f"Size mismatch after move: {source_size} != {dest_size}")
-                            if src.exists():
-                                with suppress(OSError):
-                                    dst.unlink()
+                            # The source name can be reused immediately after
+                            # rename. Neither current path is safe to discard.
                             return False
                     except Exception as e:
                         logging.error(f"Cannot verify moved file {dst}: {e}")

@@ -2,6 +2,11 @@
 
 Release dates are included where recorded.
 
+## Unreleased
+
+- Journaled file moves and Undo use one rename on the same filesystem, so an abrupt exit cannot strand the only copy between two renames. Staged copies still handle different filesystems.
+- New move records check exact modification times. Automatic quarantine retention keeps move records missing from the JSONL log and refuses to resolve a pending action from a corrupt or mismatched completion marker.
+
 ## v1.11.2 (2026-12-26)
 
 - PAR2 checks archives in read-only mode before starting a repair. A verification timeout cannot interrupt a rename. Repairable sets may need a second read within the same time limit. Interrupted repairs still need inspection before retrying.
