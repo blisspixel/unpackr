@@ -2,10 +2,11 @@
 
 Release dates are included where recorded.
 
-## Unreleased
+## v1.11.3 (2026-12-26)
 
 - Journaled file moves and Undo use one rename on the same filesystem, so an abrupt exit cannot strand the only copy between two renames. Staged copies still handle different filesystems.
 - New move records check exact modification times. Automatic quarantine retention keeps move records missing from the JSONL log and refuses to resolve a pending action from a corrupt or mismatched completion marker.
+- No configuration migration is needed. Older move records retain their two-second timestamp tolerance. If a move stopped between publication and source removal, inspect both copies before continuing. See [recovery guidance](SAFETY.md#after-an-interruption).
 
 ## v1.11.2 (2026-12-26)
 
