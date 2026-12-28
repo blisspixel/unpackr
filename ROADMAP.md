@@ -9,7 +9,7 @@ Unpackr turns a messy downloads folder into a clean one: it keeps the good conte
 
 ## Undo after process exit
 
-The [isolated crash tests](docs/ABRUPT_UNDO.md) exercise both action orders and same-drive and staged moves. Keep [#83](https://github.com/blisspixel/unpackr/issues/83) open for the smaller 100-file test schedule, real repair integration and separate generated-file reporting. A cheaper schedule has to catch every seeded discrepancy in a held-out order before it can replace any coverage.
+The [isolated crash tests](docs/ABRUPT_UNDO.md) keep the full 18-cut x 2-order reference matrix enabled alongside a compact 100-file repeated-workload schedule grouped by `(operation, durable_journal_state, source_dest_existence)` (`45` child launches vs `2,409` exhaustive, `53.53x` fewer), a held-out interleaved order (`move,hold,move,hold`), a 9-fault seeded discrepancy gate (`0` missed; lossy reductions rejected), separate generated-file reporting in `RestoreResult.generated` / `unpackr restore`, and `ArchiveProcessor` PAR2 repair-output tracking ([#83](https://github.com/blisspixel/unpackr/issues/83)). Native cross-device runs on macOS, Linux, and network filesystems, as well as power-loss/write-cache guarantees, remain explicitly outside user-space process-exit verification.
 
 ## Quality Baseline
 
