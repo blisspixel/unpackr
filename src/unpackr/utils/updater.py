@@ -11,8 +11,10 @@ import hashlib
 import hmac
 import importlib.metadata
 import json
+import platform
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -54,6 +56,56 @@ _INSTALLER_TIMEOUT_SECONDS = 300
 
 class UpdateError(RuntimeError):
     """Raised when checking, downloading, verifying, or installing an update fails."""
+
+
+@dataclass(frozen=True)
+class TlsCapabilityReport:
+    """Honest runtime TLS capability probe without claiming negotiated PQ transport."""
+
+    python_version: str
+    openssl_version: str
+    tls_v1_3_supported: bool
+    minimum_version_enforced: str | None
+    pq_kex_negotiated: str | None = None
+    pq_transport_claimed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "python_version": self.python_version,
+            "openssl_version": self.openssl_version,
+            "tls_v1_3_supported": self.tls_v1_3_supported,
+            "minimum_version_enforced": self.minimum_version_enforced,
+            "pq_kex_negotiated": self.pq_kex_negotiated,
+            "pq_transport_claimed": self.pq_transport_claimed,
+        }
+
+
+def inspect_tls_capabilities() -> TlsCapabilityReport:
+    """Inspect local Python/OpenSSL TLS 1.3 support without making live network calls.
+
+    Reports local runtime capability only. Negotiated post-quantum key exchange cannot
+    be inferred from local capability or HTTPS alone and is always reported as None/False.
+    """
+    tls13_supported = bool(getattr(ssl, "HAS_TLSv1_3", False))
+    return TlsCapabilityReport(
+        python_version=platform.python_version(),
+        openssl_version=ssl.OPENSSL_VERSION,
+        tls_v1_3_supported=tls13_supported,
+        minimum_version_enforced="TLSv1.3" if tls13_supported else None,
+        pq_kex_negotiated=None,
+        pq_transport_claimed=False,
+    )
+
+
+def _build_tls13_ssl_context() -> ssl.SSLContext:
+    """Build a fail-closed SSLContext enforcing TLS 1.3 minimum protocol version."""
+    if not getattr(ssl, "HAS_TLSv1_3", False):
+        raise UpdateError(
+            "Local Python SSL runtime does not support TLS 1.3; refusing to fetch updates over older TLS versions"
+        )
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    return ctx
 
 
 @dataclass(frozen=True)
@@ -153,8 +205,9 @@ def _https_get_bytes(
 ) -> bytes:
     """Fetch bytes over HTTPS from a trusted GitHub host (no file://, http://, or ftp:// handlers)."""
     _validate_https_url(url)
+    tls_context = _build_tls13_ssl_context()
     opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(urllib.request.HTTPSHandler(context=tls_context))
     opener.add_handler(_TrustedRedirectHandler())
     opener.add_handler(urllib.request.HTTPErrorProcessor())
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
