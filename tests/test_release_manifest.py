@@ -10,8 +10,10 @@ import hashlib
 import hmac
 import io
 import json
+import shutil
 import ssl
 import subprocess
+import sys
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -33,19 +35,25 @@ from unpackr.utils.release_manifest import (
     FailClosedUnavailableVerifier,
     ManifestSignature,
     ManifestVerificationError,
+    OpenSslCapabilityReport,
+    OpenSslCliSignatureVerifier,
     OpenSslCliVerifier,
     ReleaseManifest,
     TrustedRootKey,
     TrustRootStore,
+    UnavailableCryptoProvider,
     UpdatePolicyMode,
     UpdateTrustState,
     canonical_manifest_payload,
     compute_bytes_digests,
+    decode_spki_der,
     default_trust_state_path,
+    encode_spki_der,
     enroll_trust_policy,
     ensure_path_outside_directory,
     format_rfc3339_utc,
     parse_openssl_cli_version,
+    parse_openssl_signature_algorithms,
     verify_and_stage_authenticated_update,
     verify_release_manifest,
 )
@@ -1249,17 +1257,36 @@ class TestVerifierProvidersFailClosed:
                 signature=b"\x02" * 4627,
             )
 
-        # Mocked OpenSSL 3.5.10 -> delegates pkeyutl cleanly and maps rc==0 / rc!=0
-        def _fake_openssl_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        # Mocked OpenSSL 3.5.10 -> probes signature algorithms and delegates pkeyutl cleanly
+        def _fake_openssl_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            assert kwargs.get("shell") is False
+            assert kwargs.get("stdin") is subprocess.DEVNULL
             if cmd[1] == "version":
                 return subprocess.CompletedProcess(cmd, 0, stdout="OpenSSL 3.5.10 1 Dec 2026\n", stderr="")
+            if cmd[1] == "list":
+                assert cmd[2] == "-signature-algorithms"
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "  { 1.3.101.112, ED25519 } @ default\n"
+                        "  { 2.16.840.1.101.3.4.3.19, id-ml-dsa-87, ML-DSA-87, MLDSA87 } @ default\n"
+                    ),
+                    stderr="",
+                )
             assert cmd[1] == "pkeyutl"
             assert "-verify" in cmd
             assert "-rawin" in cmd
             return subprocess.CompletedProcess(cmd, 0, stdout="Signature Verified Successfully\n", stderr="")
 
         monkeypatch.setattr(subprocess, "run", _fake_openssl_run)
-        ok_verifier = OpenSslCliVerifier()
+        ok_verifier = OpenSslCliSignatureVerifier()
+        assert isinstance(ok_verifier, OpenSslCliVerifier)
+        report = ok_verifier.probe_capabilities()
+        assert isinstance(report, OpenSslCapabilityReport)
+        assert report.version == (3, 5, 10)
+        assert report.fips_validation_claimed is False
+        assert report.to_dict()["supported_algorithms"] == ["ed25519", "ml-dsa-87"]
         assert ok_verifier.supported_algorithms() == frozenset({"ed25519", "ml-dsa-87"})
         assert ok_verifier.provider_name == "openssl-cli-3.5.10"
         assert (
@@ -1271,3 +1298,477 @@ class TestVerifierProvidersFailClosed:
             )
             is True
         )
+
+    def test_unavailable_crypto_provider_alias_fails_closed(self):
+        provider = UnavailableCryptoProvider()
+        assert isinstance(provider, FailClosedUnavailableVerifier)
+        assert provider.supported_algorithms() == frozenset()
+        with pytest.raises(ManifestVerificationError, match="No qualified signature verification provider"):
+            provider.verify(
+                algorithm="ed25519",
+                public_key=b"\x11" * 32,
+                message=b"msg",
+                signature=b"\x22" * 64,
+            )
+
+    def test_spki_der_encode_decode_roundtrip_and_rejects_bad_inputs(self):
+        ed_raw = bytes(range(32))
+        ed_spki = encode_spki_der("ed25519", ed_raw)
+        assert len(ed_spki) == 44
+        assert ed_spki.startswith(bytes.fromhex("302a300506032b6570032100"))
+        assert decode_spki_der("ed25519", ed_spki) == ed_raw
+
+        pq_raw = hashlib.shake_256(b"mldsa87-test-pk").digest(2592)
+        pq_spki = encode_spki_der("ml-dsa-87", pq_raw)
+        assert len(pq_spki) == 2614
+        assert pq_spki.startswith(bytes.fromhex("30820a32300b060960864801650304031303820a2100"))
+        assert decode_spki_der("ml-dsa-87", pq_spki) == pq_raw
+
+        with pytest.raises(ManifestVerificationError, match="Unsupported algorithm"):
+            encode_spki_der("rsa-pss", b"\x00" * 32)
+        with pytest.raises(ManifestVerificationError, match="Invalid public key length"):
+            encode_spki_der("ml-dsa-87", b"\x00" * 32)
+        with pytest.raises(ManifestVerificationError, match="Invalid SPKI DER encoding"):
+            decode_spki_der("ed25519", b"\x00" * 44)
+        with pytest.raises(ManifestVerificationError, match="Invalid SPKI DER encoding"):
+            decode_spki_der("ml-dsa-87", pq_spki[:-1])
+
+    def test_parse_openssl_signature_algorithms_strict_token_matching(self):
+        # Lower parameter sets and prehash variants alone must NOT falsely advertise ed25519 or ml-dsa-87
+        non_matching = (
+            "  ED25519ph @ default\n"
+            "  ED25519ctx @ default\n"
+            "  { 2.16.840.1.101.3.4.3.17, id-ml-dsa-44, ML-DSA-44, MLDSA44 } @ default\n"
+            "  { 2.16.840.1.101.3.4.3.18, id-ml-dsa-65, ML-DSA-65, MLDSA65 } @ default\n"
+        )
+        assert parse_openssl_signature_algorithms(non_matching) == frozenset()
+
+        ed_only = "  { 1.3.101.112, ED25519 } @ default\n"
+        assert parse_openssl_signature_algorithms(ed_only) == frozenset({"ed25519"})
+
+        both_by_oid = "  1.3.101.112 @ default\n  2.16.840.1.101.3.4.3.19 @ default\n"
+        assert parse_openssl_signature_algorithms(both_by_oid) == frozenset({"ed25519", "ml-dsa-87"})
+
+    def test_openssl_cli_signature_verifier_partial_caps_nonzero_and_timeout_fail_closed(self, monkeypatch):
+        with pytest.raises(ManifestVerificationError, match="timeout_seconds must be >= 1"):
+            OpenSslCliSignatureVerifier(timeout_seconds=0)
+
+        monkeypatch.setattr("unpackr.utils.release_manifest.safe_which", lambda _name: "/usr/bin/openssl")
+
+        # OpenSSL 3.5+ compiled without ML-DSA-87 -> advertises only ed25519, fails closed on ml-dsa-87
+        def _ed_only_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[1] == "version":
+                return subprocess.CompletedProcess(cmd, 0, stdout="OpenSSL 3.5.10 1 Dec 2026\n", stderr="")
+            if cmd[1] == "list":
+                return subprocess.CompletedProcess(cmd, 0, stdout="  { 1.3.101.112, ED25519 } @ default\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Signature Verification Failure\n")
+
+        monkeypatch.setattr(subprocess, "run", _ed_only_run)
+        partial_verifier = OpenSslCliSignatureVerifier()
+        assert partial_verifier.supported_algorithms() == frozenset({"ed25519"})
+        with pytest.raises(ManifestVerificationError, match="does not advertise support for algorithm 'ml-dsa-87'"):
+            partial_verifier.verify(
+                algorithm="ml-dsa-87",
+                public_key=b"\x01" * 2592,
+                message=b"msg",
+                signature=b"\x02" * 4627,
+            )
+        # Non-zero pkeyutl exit code maps cleanly to False
+        assert (
+            partial_verifier.verify(
+                algorithm="ed25519",
+                public_key=b"\x01" * 32,
+                message=b"msg",
+                signature=b"\x02" * 64,
+            )
+            is False
+        )
+
+        # Timeout during list -signature-algorithms -> fails closed with empty capabilities
+        def _list_timeout_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[1] == "version":
+                return subprocess.CompletedProcess(cmd, 0, stdout="OpenSSL 3.5.10 1 Dec 2026\n", stderr="")
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+
+        monkeypatch.setattr(subprocess, "run", _list_timeout_run)
+        timeout_probe_verifier = OpenSslCliSignatureVerifier(timeout_seconds=5)
+        assert timeout_probe_verifier.supported_algorithms() == frozenset()
+
+        # Timeout during pkeyutl -verify -> raises ManifestVerificationError (step="verifier")
+        def _verify_timeout_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[1] == "version":
+                return subprocess.CompletedProcess(cmd, 0, stdout="OpenSSL 3.5.10 1 Dec 2026\n", stderr="")
+            if cmd[1] == "list":
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="  ED25519 @ default\n  ML-DSA-87 @ default\n", stderr=""
+                )
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+
+        monkeypatch.setattr(subprocess, "run", _verify_timeout_run)
+        timeout_verify_verifier = OpenSslCliSignatureVerifier(timeout_seconds=5)
+        with pytest.raises(ManifestVerificationError, match="OpenSSL verification failed to execute") as exc_info:
+            timeout_verify_verifier.verify(
+                algorithm="ml-dsa-87",
+                public_key=b"\x01" * 2592,
+                message=b"msg",
+                signature=b"\x02" * 4627,
+            )
+        assert exc_info.value.step == "verifier"
+
+
+class TestRfc10073KeySeparation:
+    def test_trust_root_store_rejects_duplicate_raw_public_keys_across_key_ids(self):
+        ed1 = _make_keypair("ed-root-a", "ed25519")
+        ed_alias = TrustedRootKey(
+            key_id="ed-root-b",
+            algorithm="ed25519",
+            public_key_hex=ed1.public_key.hex(),
+            not_before=ed1.not_before,
+            not_after=ed1.not_after,
+        )
+        with pytest.raises(ManifestVerificationError, match="RFC 10073 section 9.3"):
+            TrustRootStore(
+                schema=TRUST_ROOTS_SCHEMA_VERSION,
+                keys=(ed1.to_trusted_root_key(), ed_alias),
+                threshold=1,
+                revoked_key_ids=frozenset(),
+                allowed_policy_ids=frozenset({"unpackr.policy.hybrid.v1"}),
+            )
+
+        pq1 = _make_keypair("pq-root-a", "ml-dsa-87")
+        pq_alias = TrustedRootKey(
+            key_id="pq-root-b",
+            algorithm="ml-dsa-87",
+            public_key_hex=pq1.public_key.hex(),
+            not_before=pq1.not_before,
+            not_after=pq1.not_after,
+        )
+        with pytest.raises(ManifestVerificationError, match="RFC 10073 section 9.3"):
+            TrustRootStore(
+                schema=TRUST_ROOTS_SCHEMA_VERSION,
+                keys=(pq1.to_trusted_root_key(), pq_alias),
+                threshold=1,
+                revoked_key_ids=frozenset(),
+                allowed_policy_ids=frozenset({"unpackr.policy.pq-strict.v1"}),
+            )
+
+    def test_trust_root_store_rejects_shared_32_byte_ed25519_and_mldsa87_rho_prefix(self):
+        shared_prefix = hashlib.sha256(b"shared-rfc10073-forbidden-seed").digest()
+        ed_root = TrustedRootKey(
+            key_id="ed-shared",
+            algorithm="ed25519",
+            public_key_hex=shared_prefix.hex(),
+            not_before=format_rfc3339_utc(BASE_TIME - timedelta(days=1)),
+            not_after=format_rfc3339_utc(BASE_TIME + timedelta(days=30)),
+        )
+        pq_tail = hashlib.shake_256(b"mldsa87-t1-tail").digest(2592 - 32)
+        pq_root = TrustedRootKey(
+            key_id="pq-shared",
+            algorithm="ml-dsa-87",
+            public_key_hex=(shared_prefix + pq_tail).hex(),
+            not_before=format_rfc3339_utc(BASE_TIME - timedelta(days=1)),
+            not_after=format_rfc3339_utc(BASE_TIME + timedelta(days=30)),
+        )
+        # Check both insertion orders (ed25519 first and ml-dsa-87 first)
+        for pair in ((ed_root, pq_root), (pq_root, ed_root)):
+            with pytest.raises(ManifestVerificationError, match="RFC 10073 section 9.3"):
+                TrustRootStore(
+                    schema=TRUST_ROOTS_SCHEMA_VERSION,
+                    keys=pair,
+                    threshold=1,
+                    revoked_key_ids=frozenset(),
+                    allowed_policy_ids=frozenset({"unpackr.policy.hybrid.v1"}),
+                )
+
+    def test_trust_root_store_revoked_public_key_tracking(self):
+        kps, _, _ = _default_fixture()
+        store = TrustRootStore(
+            schema=TRUST_ROOTS_SCHEMA_VERSION,
+            keys=(kps["ed-root-1"].to_trusted_root_key(), kps["pq-root-1"].to_trusted_root_key()),
+            threshold=1,
+            revoked_key_ids=frozenset({"ed-root-1"}),
+            allowed_policy_ids=frozenset({"unpackr.policy.hybrid.v1"}),
+        )
+        assert store.is_public_key_revoked(kps["ed-root-1"].public_key) is True
+        assert store.is_public_key_revoked(kps["pq-root-1"].public_key) is False
+
+    def test_release_manifest_rejects_duplicate_raw_signature_bytes(self):
+        kps, _, _ = _default_fixture()
+        wheel = _make_wheel_bytes("1.12.0")
+        manifest_dict = _build_signed_manifest_dict(
+            version="1.12.0",
+            wheel_bytes=wheel,
+            signers=[kps["ed-root-1"], kps["ed-root-2"]],
+        )
+        # Copy identical raw signature bytes from ed-root-1 onto ed-root-2
+        manifest_dict["signatures"][1]["signature_hex"] = manifest_dict["signatures"][0]["signature_hex"]
+        with pytest.raises(ManifestVerificationError, match="RFC 10073 section 9.3"):
+            ReleaseManifest.from_dict(manifest_dict)
+
+
+def _discover_live_mldsa87_openssl() -> str | None:
+    """Locate an installed OpenSSL 3.5+/4.x CLI advertising both Ed25519 and FIPS 204 ML-DSA-87."""
+    candidates: list[str] = []
+    from_path = shutil.which("openssl")
+    if from_path:
+        candidates.append(from_path)
+    if sys.platform == "win32":
+        for win_candidate in (
+            r"C:\Program Files\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+        ):
+            if Path(win_candidate).is_file() and win_candidate not in candidates:
+                candidates.append(win_candidate)
+    for candidate in candidates:
+        verifier = OpenSslCliSignatureVerifier(openssl_path=candidate)
+        if {"ed25519", "ml-dsa-87"}.issubset(verifier.supported_algorithms()):
+            return candidate
+    return None
+
+
+def _openssl_gen_keypair(
+    openssl_bin: str,
+    *,
+    algorithm: str,
+    key_id: str,
+    work_dir: Path,
+) -> tuple[Path, TrustedRootKey, bytes]:
+    ossl_alg = "ED25519" if algorithm == "ed25519" else "ML-DSA-87"
+    priv_path = work_dir / f"{key_id}.priv.pem"
+    pub_der_path = work_dir / f"{key_id}.pub.der"
+    subprocess.run(
+        [openssl_bin, "genpkey", "-algorithm", ossl_alg, "-out", str(priv_path)],
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+    subprocess.run(
+        [openssl_bin, "pkey", "-in", str(priv_path), "-pubout", "-outform", "DER", "-out", str(pub_der_path)],
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+    spki_der = pub_der_path.read_bytes()
+    raw_pub = decode_spki_der(algorithm, spki_der)
+    assert encode_spki_der(algorithm, raw_pub) == spki_der
+    root_key = TrustedRootKey(
+        key_id=key_id,
+        algorithm=algorithm,
+        public_key_hex=raw_pub.hex(),
+        not_before=format_rfc3339_utc(BASE_TIME - timedelta(days=1)),
+        not_after=format_rfc3339_utc(BASE_TIME + timedelta(days=365)),
+    )
+    return priv_path, root_key, raw_pub
+
+
+def _openssl_sign_raw(openssl_bin: str, priv_path: Path, payload: bytes, work_dir: Path, stem: str) -> bytes:
+    msg_path = work_dir / f"{stem}.msg.bin"
+    sig_path = work_dir / f"{stem}.sig.bin"
+    msg_path.write_bytes(payload)
+    subprocess.run(
+        [
+            openssl_bin,
+            "pkeyutl",
+            "-sign",
+            "-inkey",
+            str(priv_path),
+            "-rawin",
+            "-in",
+            str(msg_path),
+            "-out",
+            str(sig_path),
+        ],
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+    return sig_path.read_bytes()
+
+
+class TestLiveOpenSslFips204EndToEnd:
+    def test_live_openssl_real_fips204_mldsa87_and_ed25519_full_flow_and_tamper_rejection(self, tmp_path: Path):
+        openssl_bin = _discover_live_mldsa87_openssl()
+        if openssl_bin is None:
+            pytest.skip("OpenSSL 3.5+ CLI with FIPS 204 ML-DSA-87 support is not installed on this host")
+
+        key_dir = tmp_path / "keys"
+        key_dir.mkdir()
+        ed_priv, ed_root, ed_pub = _openssl_gen_keypair(
+            openssl_bin, algorithm="ed25519", key_id="live-ed-root-1", work_dir=key_dir
+        )
+        pq_priv, pq_root, pq_pub = _openssl_gen_keypair(
+            openssl_bin, algorithm="ml-dsa-87", key_id="live-pq-root-1", work_dir=key_dir
+        )
+        _, pq_other_root, _ = _openssl_gen_keypair(
+            openssl_bin, algorithm="ml-dsa-87", key_id="live-pq-wrong-1", work_dir=key_dir
+        )
+        pq_wrong_root = TrustedRootKey(
+            key_id="live-pq-root-1",
+            algorithm="ml-dsa-87",
+            public_key_hex=pq_other_root.public_key_hex,
+            not_before=pq_other_root.not_before,
+            not_after=pq_other_root.not_after,
+        )
+        assert len(ed_pub) == 32
+        assert len(pq_pub) == 2592
+
+        store = TrustRootStore(
+            schema=TRUST_ROOTS_SCHEMA_VERSION,
+            keys=(ed_root, pq_root),
+            threshold=1,
+            revoked_key_ids=frozenset(),
+            allowed_policy_ids=frozenset({"unpackr.policy.hybrid.v1", "unpackr.policy.pq-strict.v1"}),
+        )
+        verifier = OpenSslCliSignatureVerifier(openssl_path=openssl_bin)
+        report = verifier.probe_capabilities()
+        assert report.version is not None and report.version >= (3, 5, 0)
+        assert {"ed25519", "ml-dsa-87"}.issubset(report.supported_algorithms)
+        assert report.fips_validation_claimed is False
+
+        wheel_bytes = _make_wheel_bytes("1.12.0", extra_payload=b"live-fips204-wheel")
+        unsigned: dict[str, Any] = {
+            "schema": MANIFEST_SCHEMA_VERSION,
+            "package": EXPECTED_PACKAGE,
+            "channel": EXPECTED_CHANNEL,
+            "policy_id": "unpackr.policy.hybrid.v1",
+            "version": "1.12.0",
+            "tag": "v1.12.0",
+            "wheel_filename": "unpackr-1.12.0-py3-none-any.whl",
+            "wheel_size": len(wheel_bytes),
+            "digests": compute_bytes_digests(wheel_bytes).to_dict(),
+            "issued_at": format_rfc3339_utc(BASE_TIME - timedelta(hours=1)),
+            "expires_at": format_rfc3339_utc(BASE_TIME + timedelta(days=7)),
+            "manifest_epoch": 1,
+        }
+        payload = canonical_manifest_payload(unsigned)
+        ed_sig = _openssl_sign_raw(openssl_bin, ed_priv, payload, key_dir, "ed")
+        pq_sig = _openssl_sign_raw(openssl_bin, pq_priv, payload, key_dir, "pq")
+        assert len(ed_sig) == 64
+        assert len(pq_sig) == 4627
+
+        signed_dict = dict(unsigned)
+        signed_dict["signatures"] = [
+            {"key_id": "live-ed-root-1", "algorithm": "ed25519", "signature_hex": ed_sig.hex()},
+            {"key_id": "live-pq-root-1", "algorithm": "ml-dsa-87", "signature_hex": pq_sig.hex()},
+        ]
+        manifest_bytes = _to_json_bytes(signed_dict)
+
+        # 1. Full hybrid_dual_anchor end-to-end verification + atomic staging
+        state_path = tmp_path / "state" / "trust.json"
+        enroll_trust_policy(state_path, UpdatePolicyMode.HYBRID_DUAL_ANCHOR, now=BASE_TIME)
+        installed: list[Path] = []
+        receipt = verify_and_stage_authenticated_update(
+            current_version="1.11.3",
+            release_version="1.12.0",
+            wheel_filename="unpackr-1.12.0-py3-none-any.whl",
+            wheel_bytes=wheel_bytes,
+            manifest_bytes=manifest_bytes,
+            trust_roots=store,
+            verifier=verifier,
+            state_path=state_path,
+            installer=lambda p: installed.append(p) or 0,
+            now=BASE_TIME,
+        )
+        assert len(installed) == 1
+        assert receipt.independent_publisher_authenticated is True
+        assert receipt.fips_validation_claimed is False
+        assert receipt.pq_transport_claimed is False
+        assert set(receipt.verified_algorithms) == {"ed25519", "ml-dsa-87"}
+        assert set(receipt.verified_key_ids) == {"live-ed-root-1", "live-pq-root-1"}
+
+        # 2. Full pq_strict verification with real FIPS 204 ML-DSA-87 signature only
+        wheel_path = tmp_path / "unpackr-1.12.0-py3-none-any.whl"
+        wheel_path.write_bytes(wheel_bytes)
+        pq_strict_dict = dict(unsigned)
+        pq_strict_dict["signatures"] = [
+            {"key_id": "live-pq-root-1", "algorithm": "ml-dsa-87", "signature_hex": pq_sig.hex()},
+        ]
+        pq_receipt = verify_release_manifest(
+            manifest_bytes=_to_json_bytes(pq_strict_dict),
+            wheel_path=wheel_path,
+            trust_roots=store,
+            policy_mode=UpdatePolicyMode.PQ_STRICT,
+            verifier=verifier,
+            now=BASE_TIME,
+        )
+        assert pq_receipt.verified_algorithms == ("ml-dsa-87",)
+        assert pq_receipt.verified_key_ids == ("live-pq-root-1",)
+
+        # 3. Single-bit flip in 4,627-byte ML-DSA-87 signature -> fail closed
+        bad_pq_sig = bytearray(pq_sig)
+        bad_pq_sig[len(bad_pq_sig) // 2] ^= 0x01
+        bad_pq_dict = dict(unsigned)
+        bad_pq_dict["signatures"] = [
+            {"key_id": "live-ed-root-1", "algorithm": "ed25519", "signature_hex": ed_sig.hex()},
+            {"key_id": "live-pq-root-1", "algorithm": "ml-dsa-87", "signature_hex": bytes(bad_pq_sig).hex()},
+        ]
+        with pytest.raises(ManifestVerificationError, match="verification failed") as exc_pq:
+            verify_release_manifest(
+                manifest_bytes=_to_json_bytes(bad_pq_dict),
+                wheel_path=wheel_path,
+                trust_roots=store,
+                policy_mode=UpdatePolicyMode.HYBRID_DUAL_ANCHOR,
+                verifier=verifier,
+                now=BASE_TIME,
+            )
+        assert exc_pq.value.step == "signature"
+
+        # 4. Single-bit flip in 64-byte Ed25519 signature -> fail closed
+        bad_ed_sig = bytearray(ed_sig)
+        bad_ed_sig[0] ^= 0x80
+        bad_ed_dict = dict(unsigned)
+        bad_ed_dict["signatures"] = [
+            {"key_id": "live-ed-root-1", "algorithm": "ed25519", "signature_hex": bytes(bad_ed_sig).hex()},
+            {"key_id": "live-pq-root-1", "algorithm": "ml-dsa-87", "signature_hex": pq_sig.hex()},
+        ]
+        with pytest.raises(ManifestVerificationError, match="verification failed") as exc_ed:
+            verify_release_manifest(
+                manifest_bytes=_to_json_bytes(bad_ed_dict),
+                wheel_path=wheel_path,
+                trust_roots=store,
+                policy_mode=UpdatePolicyMode.HYBRID_DUAL_ANCHOR,
+                verifier=verifier,
+                now=BASE_TIME,
+            )
+        assert exc_ed.value.step == "signature"
+
+        # 5. Wrong real ML-DSA-87 public key in trust store -> fail closed
+        wrong_store = TrustRootStore(
+            schema=TRUST_ROOTS_SCHEMA_VERSION,
+            keys=(ed_root, pq_wrong_root),
+            threshold=1,
+            revoked_key_ids=frozenset(),
+            allowed_policy_ids=frozenset({"unpackr.policy.hybrid.v1"}),
+        )
+        with pytest.raises(ManifestVerificationError, match="verification failed") as exc_wrong_key:
+            verify_release_manifest(
+                manifest_bytes=manifest_bytes,
+                wheel_path=wheel_path,
+                trust_roots=wrong_store,
+                policy_mode=UpdatePolicyMode.HYBRID_DUAL_ANCHOR,
+                verifier=verifier,
+                now=BASE_TIME,
+            )
+        assert exc_wrong_key.value.step == "signature"
+
+        # 6. Single-bit flip in wheel payload -> digest rejection
+        tampered_wheel = tmp_path / "tampered.whl"
+        mutated_bytes = bytearray(wheel_bytes)
+        mutated_bytes[-1] ^= 0x01
+        tampered_wheel.write_bytes(bytes(mutated_bytes))
+        with pytest.raises(ManifestVerificationError, match="digest mismatch") as exc_digest:
+            verify_release_manifest(
+                manifest_bytes=manifest_bytes,
+                wheel_path=tampered_wheel,
+                trust_roots=store,
+                policy_mode=UpdatePolicyMode.HYBRID_DUAL_ANCHOR,
+                verifier=verifier,
+                now=BASE_TIME,
+            )
+        assert exc_digest.value.step == "digest"
