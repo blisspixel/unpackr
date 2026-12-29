@@ -1296,11 +1296,28 @@ class ArchiveProcessor:
         for head in par2_set_heads(uncovered_par2):
             work_items.append((head, None))
 
+        before_files: set[str] = set()
+        with suppress(OSError):
+            before_files = {
+                f.name for f in folder.iterdir() if not is_linklike(f) and f.is_file() and not is_internal(Path(f.name))
+            }
+
         results = [
             self._run_par2_set(main, par2_cmd, folder, set_info=set_info, analysis=analysis)
             for main, set_info in work_items
         ]
         repaired = any(r.status == "repaired" for r in results)
+        if repaired and self.remover is not None:
+            with suppress(OSError):
+                for entry in sorted(folder.iterdir()):
+                    if (
+                        entry.name not in before_files
+                        and not is_linklike(entry)
+                        and entry.is_file()
+                        and not is_internal(Path(entry.name))
+                        and entry.suffix.lower() != ".par2"
+                    ):
+                        self.remover.record_generated(entry, "par2_repaired_output")
         bad = [r for r in results if r.status not in ("verified", "repaired")]
         if bad:
             # Damage outranks a tool error: it is the one the user can act on (re-download).
