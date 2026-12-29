@@ -333,15 +333,18 @@ def run_subcommand(argv: list[str]) -> int:
             lock.release()
 
     if args.json:
-        write(
-            json.dumps(
-                {"run_id": run_id, "dry_run": args.dry_run, "restored": result.restored, "skipped": result.skipped},
-                indent=2,
-            )
-        )
+        payload: dict[str, Any] = {
+            "run_id": run_id,
+            "dry_run": args.dry_run,
+            "restored": result.restored,
+            "skipped": result.skipped,
+        }
+        if result.generated:
+            payload["generated"] = result.generated
+        write(json.dumps(payload, indent=2))
     else:
         verb = "Would restore" if args.dry_run else "Restored"
-        if args.path and not result.restored and not result.skipped:
+        if args.path and not result.restored and not result.skipped and not result.generated:
             write(f"No entries in run {run_id} matched --path {args.path!r}")
         else:
             write(f"{verb} {len(result.restored)} item(s) from run {run_id}")
@@ -351,4 +354,8 @@ def run_subcommand(argv: list[str]) -> int:
             write(f"Skipped {len(result.skipped)}:")
             for line in result.skipped:
                 write(f"  - {line}")
+        if result.generated:
+            write(f"Generated extras kept separate ({len(result.generated)}):")
+            for line in result.generated:
+                write(f"  * {line}")
     return 0

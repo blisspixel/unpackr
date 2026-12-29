@@ -52,11 +52,66 @@ these paths as described in [Safety](SAFETY.md#after-an-interruption).
 Native cross-device runs on macOS and Linux and network filesystems remain
 unverified. No throughput, power-loss or write-cache guarantee follows.
 
-## Remaining work
+## Compact 100-file schedule and reduction gate
 
-These are exhaustive boundaries for a small fixture. A 100-file reduction
-experiment must compare a smaller schedule against both original orders,
-including a new held-out order, missing completions and duplicate application.
-Count child launches and reject the reduction if it misses any discrepancy.
-The current full matrix stays enabled. Tracking real repair outputs in the
-Undo report is separate from identifying the synthetic extra in the test.
+The full 18-cut x 2-order reference matrix stays enabled. To cover larger
+repeated workloads without launching thousands of child processes,
+`tests/test_abrupt_undo.py` groups boundaries by the tuple
+`(operation, durable_journal_state, source_dest_existence)` and selects one
+representative cut per equivalence class:
+
+| Schedule (100 files: 50 moves + 50 holds + checkpoint) | Abrupt cuts | Total cases (with control) | Child launches (3/case) | Reduction |
+|--------------------------------------------------------|-------------|----------------------------|-------------------------|-----------|
+| Exhaustive per-file schedule | `802` | `803` | `2,409` | `1.0x` |
+| Compact equivalence-class schedule | `14` | `15` | `45` | `53.53x` (`57.29x` fewer abrupt cuts) |
+
+Local run measurements (Windows, Python `3.15.3`, local NTFS SSD):
+
+- All `15` live cases (`45` isolated `os._exit(83)` child launches) on the
+  100-file repeated workload completed with every original file (and the
+  preexisting colliding destination) hash-accounted for by size and SHA-256,
+  unresolved runs spared by retention, and second Undo confirmed harmless.
+- A held-out interleaved action order (`move,hold,move,hold`) exercised all
+  `14` reduced abrupt-exit cuts, modified-destination preservation across
+  repeated Undo, missing completion records, and duplicate journal application.
+- A seeded discrepancy gate tests `9` real on-disk fault classes (missing
+  prepare sidecar, missing completion record, duplicate application, retention
+  purging unresolved runs, retention dropping a sidecar-only move before JSONL
+  append, modified destination overwrite, non-idempotent second restore,
+  unreported/deleted generated extra, and premature checkpoint) against the
+  exhaustive small reference (`hold,move` and `move,hold`), the held-out
+  interleaved order, and the compact schedule. The compact schedule detects
+  `9/9` (`0` missed). A deliberately over-reduced schedule that drops the
+  `before-append` (`prepared_and_complete_sidecar`, `dst_only`) class misses
+  `retention_drops_sidecar_only_move` and is rejected by the gate.
+
+## Separate generated-file reporting and PAR2 integration
+
+- `Remover.record_generated()` records generated files (`op: "generated"`) in
+  the run journal. `ArchiveProcessor.process_par2_files()` snapshots folder
+  entries before invoking `par2` and automatically records newly created repair
+  outputs when repair succeeds.
+- `RestoreResult.generated` and `unpackr restore [--json]` report generated
+  extras separately from `restored` and `skipped`, without deleting them on
+  first or repeated Undo.
+- When `par2` is installed on the host, `test_real_par2_repair_abrupt_undo`
+  runs real `par2` creation and repair before an abrupt exit and verifies the
+  reconstructed file appears in `generated`. On hosts without `par2` (including
+  the local Windows run where `unpackr-doctor` reported `par2cmdline not found`),
+  that test skips explicitly while `test_par2_repair_records_generated_extras_separately_synthetic`
+  verifies the `ArchiveProcessor` hook, CLI JSON/text reporting, and simulated
+  journal write-failure fallback.
+
+## Fault classes and environment limits
+
+These tests explicitly separate three distinct failure classes:
+
+1. **Process death:** isolated child processes terminated via `os._exit(83)`
+   between durable steps (`tests/test_abrupt_undo.py`).
+2. **Simulated write failures:** injected `OSError` / `RunJournal.failures` and
+   truncated or malformed completion markers (`tests/test_journal_durability.py`
+   and `record_generated` write-error coverage).
+3. **Power loss, write-cache, and unsupported filesystems:** not simulated by
+   user-space tests. Cross-device tests inject `EXDEV` on one filesystem unless
+   `UNPACKR_TEST_SECOND_FS` is set to a second volume; native cross-device runs
+   on macOS, Linux, and network filesystems remain unverified.

@@ -538,6 +538,30 @@ class Remover:
             return
         self.finish_move(action_id, source, destination)
 
+    def record_generated(self, path: Path, reason_code: str = "generated_output") -> None:
+        """Journal a file generated during the run (for example a PAR2 repair output).
+
+        Undo never deletes generated extras; recording them lets ``restore_run``
+        identify them separately from restored originals and skipped conflicts.
+        """
+        if self.journal is None:
+            return
+        extra: dict[str, Any] = {}
+        with contextlib.suppress(OSError):
+            extra["bytes"] = path.lstat().st_size
+        try:
+            self.journal.write(
+                {
+                    "id": f"generated:{uuid.uuid4().hex}",
+                    "op": "generated",
+                    "src": str(path),
+                    "reason": reason_code,
+                    **extra,
+                }
+            )
+        except OSError as exc:
+            logging.warning(f"Could not record generated file {path}: {exc}")
+
 
 # ---------------------------------------------------------------------------
 # Runs, restore and retention
@@ -632,6 +656,7 @@ def list_runs(source_root: Path) -> list[RunInfo]:
 class RestoreResult:
     restored: list[str] = field(default_factory=list[str])
     skipped: list[str] = field(default_factory=list[str])
+    generated: list[str] = field(default_factory=list[str])
 
 
 def _path_stays_within(path: Path, root_resolved: Path) -> bool:
@@ -673,6 +698,7 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
     source_resolved = source_root.resolve()
     run_quarantine_root = (qroot_raw / run_id).resolve()
     result = RestoreResult()
+    seen_generated: set[str] = set()
 
     for entry in reversed(load_run_entries(source_root, run_id)):
         op = entry.get("op")
@@ -757,6 +783,14 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
             result.skipped.append(f"{label}: in the system trash; restore it from there")
         elif op == "deleted":
             result.skipped.append(f"{label}: deleted permanently")
+        elif (
+            op == "generated"
+            and _path_stays_within(src, source_resolved)
+            and os.path.lexists(src)
+            and label not in seen_generated
+        ):
+            seen_generated.add(label)
+            result.generated.append(label)
     if not dry_run:
         qdir = source_root / QUARANTINE_DIR / run_id
         _prune_empty_dirs(qdir)
