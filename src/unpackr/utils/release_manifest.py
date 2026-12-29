@@ -8,13 +8,16 @@ Implements the offline qualification foundation for issue #80 and
   digests, RFC 3339 UTC validity window, monotonic epoch, and detached signatures.
 - Independently provisioned threshold trust roots (``unpackr.trust-roots.v1``)
   enforcing canonical Ed25519 (32 B key / 64 B sig) and FIPS 204 ML-DSA-87
-  (2,592 B key / 4,627 B sig) wire lengths.
+  (2,592 B key / 4,627 B sig) wire lengths plus RFC 10073 section 9.3 key
+  separation (no duplicate raw public keys, no shared 32-byte Ed25519/ML-DSA-87
+  rho prefix, no duplicate signatures, disjoint classical/PQ signers).
 - Local enrollment and anti-rollback state (``UpdateTrustState``) persisted
   atomically outside any downloads tree with strict anti-downgrade enforcement.
 - Fail-closed ``SignatureVerifier`` protocol (defaulting to
-  ``FailClosedUnavailableVerifier``; optional ``OpenSslCliVerifier`` requiring
-  OpenSSL 3.5+ CLI, never inventing bespoke cryptography or claiming FIPS
-  certification or PQ transport).
+  ``FailClosedUnavailableVerifier`` / ``UnavailableCryptoProvider``; optional
+  ``OpenSslCliSignatureVerifier`` probing OpenSSL 3.5+ CLI version and actual
+  ``ML-DSA-87`` / ``ED25519`` signature-algorithm support, never inventing
+  bespoke cryptography or claiming FIPS certification or PQ transport).
 
 This module performs no live network calls and ships no production signing keys.
 """
@@ -86,6 +89,13 @@ _SPKI_DER_PREFIXES: dict[str, bytes] = {
 _LOWER_HEX_RE = re.compile(r"^[0-9a-f]+$")
 _RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$")
 _OPENSSL_VERSION_RE = re.compile(r"OpenSSL\s+(\d+)\.(\d+)\.(\d+)")
+_OPENSSL_SIG_ALG_PATTERNS: dict[str, re.Pattern[str]] = {
+    "ed25519": re.compile(r"(?<![A-Za-z0-9._-])(?:ED25519|1\.3\.101\.112)(?![A-Za-z0-9._-])", re.IGNORECASE),
+    "ml-dsa-87": re.compile(
+        r"(?<![A-Za-z0-9._-])(?:ML-DSA-87|id-ml-dsa-87|MLDSA87|2\.16\.840\.1\.101\.3\.4\.3\.19)(?![A-Za-z0-9._-])",
+        re.IGNORECASE,
+    ),
+}
 _SEMVER_EXACT_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 _MANIFEST_FIELDS: frozenset[str] = frozenset(
@@ -499,13 +509,21 @@ class ReleaseManifest:
         _require_int(self.manifest_epoch, field_name="manifest_epoch", minimum=1, step="manifest")
 
         seen_keys: set[str] = set()
+        seen_sig_hex: dict[str, str] = {}
         for sig in self.signatures:
             if sig.key_id in seen_keys:
                 raise ManifestVerificationError(
                     f"Duplicate signature entry for key_id {sig.key_id!r}",
                     step="signature",
                 )
+            if sig.signature_hex in seen_sig_hex:
+                raise ManifestVerificationError(
+                    f"RFC 10073 section 9.3 violation: duplicate raw signature bytes shared between "
+                    f"key_id {seen_sig_hex[sig.signature_hex]!r} and {sig.key_id!r}",
+                    step="signature",
+                )
             seen_keys.add(sig.key_id)
+            seen_sig_hex[sig.signature_hex] = sig.key_id
 
     def unsigned_dict(self) -> dict[str, Any]:
         return {
@@ -674,10 +692,38 @@ class TrustRootStore:
         if not self.keys:
             raise ManifestVerificationError("TrustRootStore must contain at least one root key", step="trust_roots")
         seen_ids: set[str] = set()
+        seen_pubkeys: dict[bytes, str] = {}
+        ed25519_prefixes: dict[bytes, str] = {}
+        mldsa_prefixes: dict[bytes, str] = {}
         for key in self.keys:
             if key.key_id in seen_ids:
                 raise ManifestVerificationError(f"Duplicate root key_id {key.key_id!r}", step="trust_roots")
+            pub_bytes = key.public_key_bytes
+            if pub_bytes in seen_pubkeys:
+                raise ManifestVerificationError(
+                    f"RFC 10073 section 9.3 key separation violation: duplicate raw public key bytes "
+                    f"shared between root keys {seen_pubkeys[pub_bytes]!r} and {key.key_id!r}",
+                    step="trust_roots",
+                )
             seen_ids.add(key.key_id)
+            seen_pubkeys[pub_bytes] = key.key_id
+            prefix32 = pub_bytes[:32]
+            if key.algorithm == "ed25519":
+                if prefix32 in mldsa_prefixes:
+                    raise ManifestVerificationError(
+                        f"RFC 10073 section 9.3 key separation violation: Ed25519 root {key.key_id!r} "
+                        f"and ML-DSA-87 root {mldsa_prefixes[prefix32]!r} share identical 32-byte key/rho material",
+                        step="trust_roots",
+                    )
+                ed25519_prefixes[prefix32] = key.key_id
+            elif key.algorithm == "ml-dsa-87":
+                if prefix32 in ed25519_prefixes:
+                    raise ManifestVerificationError(
+                        f"RFC 10073 section 9.3 key separation violation: ML-DSA-87 root {key.key_id!r} "
+                        f"and Ed25519 root {ed25519_prefixes[prefix32]!r} share identical 32-byte key/rho material",
+                        step="trust_roots",
+                    )
+                mldsa_prefixes[prefix32] = key.key_id
         _require_int(self.threshold, field_name="threshold", minimum=1, step="trust_roots")
         if not self.allowed_policy_ids:
             raise ManifestVerificationError(
@@ -697,6 +743,14 @@ class TrustRootStore:
 
     def is_revoked(self, key_id: str) -> bool:
         return key_id in self.revoked_key_ids
+
+    @property
+    def revoked_public_keys(self) -> frozenset[bytes]:
+        """Return raw public key bytes belonging to any revoked root key in this store."""
+        return frozenset(key.public_key_bytes for key in self.keys if key.key_id in self.revoked_key_ids)
+
+    def is_public_key_revoked(self, public_key: bytes) -> bool:
+        return public_key in self.revoked_public_keys
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -813,6 +867,36 @@ class FailClosedUnavailableVerifier:
         )
 
 
+UnavailableCryptoProvider = FailClosedUnavailableVerifier
+
+
+def encode_spki_der(algorithm: str, public_key: bytes) -> bytes:
+    """Wrap raw Ed25519 (32 B) or FIPS 204 ML-DSA-87 (2,592 B) public key bytes in SPKI DER."""
+    if algorithm not in SUPPORTED_SIGNATURE_ALGORITHMS:
+        raise ManifestVerificationError(f"Unsupported algorithm {algorithm!r}", step="algorithm")
+    expected_len = PUBLIC_KEY_LENGTHS[algorithm]
+    if len(public_key) != expected_len:
+        raise ManifestVerificationError(
+            f"Invalid public key length for {algorithm}: expected {expected_len}, got {len(public_key)}",
+            step="trust_roots",
+        )
+    return _SPKI_DER_PREFIXES[algorithm] + public_key
+
+
+def decode_spki_der(algorithm: str, spki_der: bytes) -> bytes:
+    """Extract raw public key bytes from a canonical Ed25519 or ML-DSA-87 SPKI DER structure."""
+    if algorithm not in SUPPORTED_SIGNATURE_ALGORITHMS:
+        raise ManifestVerificationError(f"Unsupported algorithm {algorithm!r}", step="algorithm")
+    prefix = _SPKI_DER_PREFIXES[algorithm]
+    expected_total = len(prefix) + PUBLIC_KEY_LENGTHS[algorithm]
+    if len(spki_der) != expected_total or not spki_der.startswith(prefix):
+        raise ManifestVerificationError(
+            f"Invalid SPKI DER encoding for {algorithm}: expected {expected_total} bytes with canonical prefix",
+            step="trust_roots",
+        )
+    return spki_der[len(prefix) :]
+
+
 def parse_openssl_cli_version(version_output: str) -> tuple[int, int, int] | None:
     """Parse ``OpenSSL X.Y.Z`` from ``openssl version`` stdout."""
     match = _OPENSSL_VERSION_RE.search(version_output)
@@ -821,58 +905,134 @@ def parse_openssl_cli_version(version_output: str) -> tuple[int, int, int] | Non
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
-class OpenSslCliVerifier:
-    """Optional stdlib-only verifier delegating Ed25519 / ML-DSA-87 checks to OpenSSL 3.5+ CLI.
+def parse_openssl_signature_algorithms(list_output: str) -> frozenset[str]:
+    """Parse supported ``ed25519`` / ``ml-dsa-87`` algorithms from ``openssl list -signature-algorithms``."""
+    found: set[str] = set()
+    for alg, pattern in _OPENSSL_SIG_ALG_PATTERNS.items():
+        if pattern.search(list_output):
+            found.add(alg)
+    return frozenset(found)
 
-    Fails closed when ``openssl`` is missing, older than 3.5.0, times out, or rejects
-    the signature. Never invents bespoke cryptography and never claims FIPS certification.
+
+@dataclass(frozen=True)
+class OpenSslCapabilityReport:
+    """Structured offline capability probe result for an OpenSSL CLI binary."""
+
+    binary: str | None
+    version: tuple[int, int, int] | None
+    supported_algorithms: frozenset[str]
+    fips_validation_claimed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "binary": self.binary,
+            "version": list(self.version) if self.version is not None else None,
+            "supported_algorithms": sorted(self.supported_algorithms),
+            "fips_validation_claimed": self.fips_validation_claimed,
+        }
+
+
+class OpenSslCliSignatureVerifier:
+    """Optional stdlib-only verifier delegating Ed25519 / FIPS 204 ML-DSA-87 checks to OpenSSL 3.5+ CLI.
+
+    Probes both the OpenSSL version (>= 3.5.0) and actual signature-algorithm support via
+    ``openssl list -signature-algorithms``. Fails closed when ``openssl`` is missing, older
+    than 3.5.0, does not advertise the requested algorithm, times out, or rejects the signature.
+    Never invents bespoke cryptography and never claims FIPS certification.
     """
 
     def __init__(self, *, openssl_path: str | Path | None = None, timeout_seconds: int = 15) -> None:
+        if isinstance(timeout_seconds, bool) or timeout_seconds < 1:
+            raise ManifestVerificationError("OpenSSL verifier timeout_seconds must be >= 1", step="verifier")
         self._explicit_path = str(openssl_path) if openssl_path is not None else None
         self._timeout_seconds = timeout_seconds
-        self._cached_bin: str | None = None
-        self._cached_version: tuple[int, int, int] | None = None
-        self._probed = False
+        self._cached_report: OpenSslCapabilityReport | None = None
 
     @property
     def provider_name(self) -> str:
-        if self._cached_version is not None:
-            major, minor, patch = self._cached_version
+        if self._cached_report is not None and self._cached_report.version is not None:
+            major, minor, patch = self._cached_report.version
             return f"openssl-cli-{major}.{minor}.{patch}"
         return "openssl-cli"
 
-    def _probe(self) -> tuple[str | None, tuple[int, int, int] | None]:
-        if self._probed:
-            return self._cached_bin, self._cached_version
-        self._probed = True
+    def probe_capabilities(self) -> OpenSslCapabilityReport:
+        """Probe OpenSSL binary version and advertised signature algorithms offline."""
+        if self._cached_report is not None:
+            return self._cached_report
         binary = self._explicit_path or safe_which("openssl")
         if not binary:
-            return None, None
+            self._cached_report = OpenSslCapabilityReport(
+                binary=None,
+                version=None,
+                supported_algorithms=frozenset(),
+            )
+            return self._cached_report
         try:
-            proc = subprocess.run(
+            version_proc = subprocess.run(
                 [binary, "version"],
+                shell=False,
+                stdin=subprocess.DEVNULL,
                 check=False,
                 capture_output=True,
                 text=True,
                 timeout=self._timeout_seconds,
             )
         except OSError, subprocess.SubprocessError:
-            return None, None
-        if proc.returncode != 0:
-            return None, None
-        parsed = parse_openssl_cli_version(proc.stdout or "")
-        if parsed is None:
-            return None, None
-        self._cached_bin = binary
-        self._cached_version = parsed
-        return binary, parsed
+            self._cached_report = OpenSslCapabilityReport(
+                binary=binary,
+                version=None,
+                supported_algorithms=frozenset(),
+            )
+            return self._cached_report
+        if version_proc.returncode != 0:
+            self._cached_report = OpenSslCapabilityReport(
+                binary=binary,
+                version=None,
+                supported_algorithms=frozenset(),
+            )
+            return self._cached_report
+        parsed_version = parse_openssl_cli_version(version_proc.stdout or "")
+        if parsed_version is None or parsed_version < (3, 5, 0):
+            self._cached_report = OpenSslCapabilityReport(
+                binary=binary,
+                version=parsed_version,
+                supported_algorithms=frozenset(),
+            )
+            return self._cached_report
+        try:
+            list_proc = subprocess.run(
+                [binary, "list", "-signature-algorithms"],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=self._timeout_seconds,
+            )
+        except OSError, subprocess.SubprocessError:
+            self._cached_report = OpenSslCapabilityReport(
+                binary=binary,
+                version=parsed_version,
+                supported_algorithms=frozenset(),
+            )
+            return self._cached_report
+        if list_proc.returncode != 0:
+            self._cached_report = OpenSslCapabilityReport(
+                binary=binary,
+                version=parsed_version,
+                supported_algorithms=frozenset(),
+            )
+            return self._cached_report
+        supported = parse_openssl_signature_algorithms(list_proc.stdout or "")
+        self._cached_report = OpenSslCapabilityReport(
+            binary=binary,
+            version=parsed_version,
+            supported_algorithms=supported,
+        )
+        return self._cached_report
 
     def supported_algorithms(self) -> frozenset[str]:
-        _, version = self._probe()
-        if version is None or version < (3, 5, 0):
-            return frozenset()
-        return SUPPORTED_SIGNATURE_ALGORITHMS
+        return self.probe_capabilities().supported_algorithms
 
     def verify(
         self,
@@ -882,25 +1042,23 @@ class OpenSslCliVerifier:
         message: bytes,
         signature: bytes,
     ) -> bool:
-        if algorithm not in SUPPORTED_SIGNATURE_ALGORITHMS:
-            raise ManifestVerificationError(f"Unsupported algorithm {algorithm!r}", step="algorithm")
-        if len(public_key) != PUBLIC_KEY_LENGTHS[algorithm]:
-            raise ManifestVerificationError(
-                f"Invalid public key length for {algorithm}: {len(public_key)}",
-                step="trust_roots",
-            )
+        spki_der = encode_spki_der(algorithm, public_key)
         if len(signature) != SIGNATURE_LENGTHS[algorithm]:
             raise ManifestVerificationError(
                 f"Invalid signature length for {algorithm}: {len(signature)}",
                 step="signature",
             )
-        binary, version = self._probe()
-        if binary is None or version is None or version < (3, 5, 0):
+        report = self.probe_capabilities()
+        if report.binary is None or report.version is None or report.version < (3, 5, 0):
             raise ManifestVerificationError(
                 f"OpenSSL 3.5+ CLI is required for {algorithm} verification but is unavailable",
                 step="verifier",
             )
-        spki_der = _SPKI_DER_PREFIXES[algorithm] + public_key
+        if algorithm not in report.supported_algorithms:
+            raise ManifestVerificationError(
+                f"OpenSSL CLI ({self.provider_name}) does not advertise support for algorithm {algorithm!r}",
+                step="verifier",
+            )
         with tempfile.TemporaryDirectory(prefix="unpackr-verify-") as tmp:
             tmp_dir = Path(tmp)
             pub_path = tmp_dir / "pub.der"
@@ -912,7 +1070,7 @@ class OpenSslCliVerifier:
             try:
                 proc = subprocess.run(
                     [
-                        binary,
+                        report.binary,
                         "pkeyutl",
                         "-verify",
                         "-pubin",
@@ -926,6 +1084,8 @@ class OpenSslCliVerifier:
                         "-sigfile",
                         str(sig_path),
                     ],
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
                     check=False,
                     capture_output=True,
                     text=True,
@@ -937,6 +1097,9 @@ class OpenSslCliVerifier:
                     step="verifier",
                 ) from exc
         return proc.returncode == 0
+
+
+OpenSslCliVerifier = OpenSslCliSignatureVerifier
 
 
 def default_trust_state_path() -> Path:
@@ -1394,6 +1557,11 @@ def verify_release_manifest(
         if root_key is None:
             untrusted_keys.append(sig.key_id)
             continue
+        if trust_roots.is_public_key_revoked(root_key.public_key_bytes):
+            raise ManifestVerificationError(
+                f"Manifest signature uses revoked public key material via key_id {sig.key_id!r}",
+                step="revocation",
+            )
         if root_key.algorithm != sig.algorithm:
             raise ManifestVerificationError(
                 f"Signature algorithm {sig.algorithm!r} does not match root key {root_key.key_id!r} "
@@ -1429,6 +1597,15 @@ def verify_release_manifest(
             if inactive_keys:
                 reasons.append(f"expired/inactive key_id(s): {', '.join(inactive_keys)}")
             raise ManifestVerificationError("; ".join(reasons), step="signature")
+
+    if policy_mode == UpdatePolicyMode.HYBRID_DUAL_ANCHOR:
+        overlap_ids = set(verified_by_alg["ed25519"]) & set(verified_by_alg["ml-dsa-87"])
+        if overlap_ids:
+            raise ManifestVerificationError(
+                f"RFC 10073 section 9.3 key separation violation: non-disjoint Ed25519 and ML-DSA-87 "
+                f"verified key_id(s): {', '.join(sorted(overlap_ids))}",
+                step="signature",
+            )
 
     try:
         actual_size = wheel_path.stat().st_size
