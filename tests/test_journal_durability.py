@@ -268,3 +268,68 @@ def test_direct_rename_size_change_does_not_discard_either_file(
     assert not ErrorRecovery.safe_move(source, destination, atomic=False)
     assert source.read_bytes() == b"replacement"
     assert destination.read_bytes() == b"edited after publication"
+
+
+def test_truncated_jsonl_without_sidecar_blocks_purge_and_flags_restore(tmp_path: Path, capsys) -> None:
+    from unpackr.core.remover import purge_runs, run_recovery_unresolved
+
+    run_id = "20010101-000000Z"
+    held = _quarantine_record(tmp_path, run_id, "intact.nfo", "jsonl")
+    journal = tmp_path / RUNS_DIR / f"{run_id}.jsonl"
+    journal.write_text(journal.read_text(encoding="utf-8") + '{"op": "quarantined", "src": \n', encoding="utf-8")
+
+    assert run_recovery_unresolved(tmp_path, run_id) is True
+    assert purge_quarantine(tmp_path, 14) == (0, 0)
+    purge_res = purge_runs(tmp_path, run_id=run_id, dry_run=False)
+    assert purge_res.purged_runs == []
+    assert purge_res.skipped_unresolved == [run_id]
+    assert held.exists()
+
+    assert run_subcommand(["runs", "--source", str(tmp_path), "--json"]) == 0
+    runs_json = json.loads(capsys.readouterr().out)
+    assert runs_json[0]["recovery_unresolved"] is True
+
+    restored = restore_run(tmp_path, run_id)
+    assert restored.restored == [str(tmp_path / "intact.nfo")]
+    assert any("unreadable or truncated journal line" in line for line in restored.skipped)
+
+
+def test_corrupt_sidecar_blocks_purge_and_flags_restore(tmp_path: Path) -> None:
+    from unpackr.core.remover import run_recovery_unresolved
+
+    run_id = "20010101-000000Z"
+    held = _quarantine_record(tmp_path, run_id, "note.nfo", "prepared")
+    pending = tmp_path / RUNS_DIR / f"{run_id}.pending"
+    (pending / "id.json").write_text("{corrupt-json", encoding="utf-8")
+
+    assert run_recovery_unresolved(tmp_path, run_id) is True
+    assert purge_quarantine(tmp_path, 14) == (0, 0)
+    assert held.exists()
+    res = restore_run(tmp_path, run_id)
+    assert res.restored == []
+    assert any("unreadable or corrupt recovery sidecar" in line for line in res.skipped)
+
+
+def test_symlinked_jsonl_blocks_purge_and_flags_restore(tmp_path: Path) -> None:
+    from unpackr.core.remover import run_recovery_unresolved
+
+    run_id = "20010101-000000Z"
+    held = tmp_path / QUARANTINE_DIR / run_id / "note.nfo"
+    held.parent.mkdir(parents=True)
+    held.write_bytes(b"keep-me")
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"op": "quarantined"}\n', encoding="utf-8")
+    runs_dir = tmp_path / RUNS_DIR
+    runs_dir.mkdir(parents=True)
+    journal_link = runs_dir / f"{run_id}.jsonl"
+    try:
+        journal_link.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"symlinks not permitted here: {exc}")
+
+    assert run_recovery_unresolved(tmp_path, run_id) is True
+    assert purge_quarantine(tmp_path, 14) == (0, 0)
+    assert held.read_bytes() == b"keep-me"
+    res = restore_run(tmp_path, run_id)
+    assert res.restored == []
+    assert any("symlinked or junctioned journal" in line for line in res.skipped)

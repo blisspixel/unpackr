@@ -45,12 +45,16 @@ and verifies that the device identifiers differ.
 
     python -m pytest -q tests/test_abrupt_undo.py -k cross_device
 
-On two Windows volumes all six cases recovered the originals. A completed
-temporary copy can remain before publication. After publication but before
-unlink, the occupied original is reported and both copies survive. Review
-these paths as described in [Safety](SAFETY.md#after-an-interruption).
-Native cross-device runs on macOS and Linux and network filesystems remain
-unverified. No throughput, power-loss or write-cache guarantee follows.
+On two Windows NTFS volumes (`C:` and `D:` via `UNPACKR_TEST_SECOND_FS`), all
+six reference cases and all four compact cross-device batch equivalence classes
+(`src_only`, `src_and_tmp`, `src_and_dst`, `dst_only`) recovered every original
+hash. When `UNPACKR_TEST_SECOND_FS` is unset, the batch harness records the
+`exdev_injected_single_fs` fallback explicitly. A completed temporary copy can
+remain before publication. After publication but before unlink, the occupied
+original is reported and both copies survive. Review these paths as described
+in [Safety](SAFETY.md#after-an-interruption). Native cross-device runs on macOS
+and Linux and network filesystems remain unverified. No throughput, power-loss
+or write-cache guarantee follows.
 
 ## Compact 100-file schedule and reduction gate
 
@@ -74,16 +78,28 @@ Local run measurements (Windows, Python `3.15.3`, local NTFS SSD):
 - A held-out interleaved action order (`move,hold,move,hold`) exercised all
   `14` reduced abrupt-exit cuts, modified-destination preservation across
   repeated Undo, missing completion records, and duplicate journal application.
-- A seeded discrepancy gate tests `9` real on-disk fault classes (missing
+- A multi-file directory quarantine (`hold_dir`) matrix exercises atomic folder
+  quarantine alongside a colliding video move across abrupt exits, retention,
+  resume, and repeated Undo, verifying every nested file hash.
+- A seeded discrepancy gate tests `13` real on-disk fault classes (missing
   prepare sidecar, missing completion record, duplicate application, retention
   purging unresolved runs, retention dropping a sidecar-only move before JSONL
   append, modified destination overwrite, non-idempotent second restore,
-  unreported/deleted generated extra, and premature checkpoint) against the
-  exhaustive small reference (`hold,move` and `move,hold`), the held-out
-  interleaved order, and the compact schedule. The compact schedule detects
-  `9/9` (`0` missed). A deliberately over-reduced schedule that drops the
-  `before-append` (`prepared_and_complete_sidecar`, `dst_only`) class misses
-  `retention_drops_sidecar_only_move` and is rejected by the gate.
+  unreported/deleted generated extra, premature checkpoint, corrupt/truncated
+  JSONL purged by retention, corrupt sidecar hidden during restore, cross-device
+  post-publish clobbering an occupied original, and cross-device staged `.tmp_*`
+  mistaken for published output) against the exhaustive small reference
+  (`hold,move` and `move,hold`), the held-out interleaved order, and the
+  combined 18-class compact schedule (`14` same-device + `4` cross-device
+  classes). The compact schedule detects `13/13` (`0` missed). Deliberately
+  over-reduced schedules dropping either the `before-append`
+  (`prepared_and_complete_sidecar`, `dst_only`) class or the cross-device
+  post-publish (`src_and_dst`) class are rejected by the gate.
+- Corrupt or truncated `.jsonl` lines, corrupt `.pending/*.json` sidecars, and
+  symlinked journals or sidecars now cause `run_recovery_unresolved()` to fail
+  closed (`True`), sparing quarantine during automatic retention and manual
+  `unpackr purge`, while `restore_run()` restores all intact entries and appends
+  explicit human-recovery warnings to `RestoreResult.skipped`.
 
 ## Separate generated-file reporting and PAR2 integration
 
@@ -96,11 +112,14 @@ Local run measurements (Windows, Python `3.15.3`, local NTFS SSD):
   first or repeated Undo.
 - When `par2` is installed on the host, `test_real_par2_repair_abrupt_undo`
   runs real `par2` creation and repair before an abrupt exit and verifies the
-  reconstructed file appears in `generated`. On hosts without `par2` (including
-  the local Windows run where `unpackr-doctor` reported `par2cmdline not found`),
-  that test skips explicitly while `test_par2_repair_records_generated_extras_separately_synthetic`
-  verifies the `ArchiveProcessor` hook, CLI JSON/text reporting, and simulated
-  journal write-failure fallback.
+  reconstructed file appears in `generated`. Both `windows-real-tools` and
+  Linux/macOS CI include `tests/test_abrupt_undo.py` and enforce via
+  `scripts/assert_junit_executed.py` that `par2 not available on PATH` fails
+  the real-tool gate rather than skipping silently. On local hosts without
+  `par2`, that test skips explicitly while
+  `test_par2_repair_records_generated_extras_separately_synthetic` verifies the
+  `ArchiveProcessor` hook, CLI JSON/text reporting, and simulated journal
+  write-failure fallback.
 
 ## Fault classes and environment limits
 
