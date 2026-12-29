@@ -98,7 +98,7 @@ Acceptance criteria:
 - No safety invariant regressions in stress tests.
 
 Status:
-- Complete for evidence infrastructure: harness schema v1 + `--compare` + `--workload multi-archive` + `--workload e2e-cleanup` (#81); published sample baseline (`benchmarks/published/`); safety stress matrix (`tests/test_safety_stress_matrix.py`); resume-state merge-safe multi-writer hardening. Local Windows NVMe SSD end-to-end cleanup measurements (`4` intact sets x `15s` 3-run median `2.3684s`, `2.5333 files/s`, `43.13%` tool wait vs `56.87%` storage/fsync/orchestration; `6` intact sets x `45s` `3.4828s`, `44.16%` tool wait vs `55.84%` storage/orchestration) show storage and durable journaling dominate over tool CPU. **Concurrency remains deferred** with sequential execution as default unless a real multi-archive workload shows `tool_wait_share_pct >= 70%` on non-contended storage.
+- Complete for evidence infrastructure: harness schema v1 + `--compare` + `--workload multi-archive` + `--workload e2e-cleanup` (#81, including exclusive bottleneck attribution, multi-run distributions, paired comparison gates, and planted Undo/journal/accounting negative controls); published sample baseline (`benchmarks/published/`); safety stress matrix (`tests/test_safety_stress_matrix.py`); resume-state merge-safe multi-writer hardening. Local Windows NVMe SSD warm 3-run end-to-end cleanup medians (`4` intact sets x `15s`: `2.1016s`, `2.8550 files/s`, `45.46%` tools vs `15.38%` journal/`fsync` + `12.69%` writer probes + `23.50%` orchestration/FS meta + `2.97%` relocation I/O; `6` intact sets x `45s`: `2.7933s`, `2.8639 files/s`, `46.72%` tools vs `21.37%` journal/`fsync` + `5.00%` writer probes + `23.58%` orchestration/FS meta + `3.33%` relocation I/O) show durable journaling, probes, and storage metadata dominate over tool CPU. **Concurrency remains deferred** with sequential execution as default unless a real multi-archive workload (with real `par2` repair) shows `tool_wait_share_pct >= 70%` on non-contended storage.
 
 ### Done: Clean Downloads, Safely (`1.5.0`)
 
@@ -152,7 +152,7 @@ Status:
 
 - Qualify [authenticated wheel updates](docs/UPDATE_POLICY.md) on offline fixtures before enabling any new trust policy (#80).
 
-- Concurrency stays deferred: end-to-end multi-archive cleanup measurements (#81, see `docs/BENCHMARKS.md`) show `43.1%` to `44.2%` tool wait vs `55.8%` to `56.9%` storage/durability/orchestration on local SSD, keeping sequential execution as the default.
+- Concurrency stays deferred: end-to-end multi-archive cleanup 3-run warm medians (#81, see `docs/BENCHMARKS.md`) show `45.5%` to `46.7%` external tool wait vs `53.3%` to `54.5%` durable journaling/`fsync`, write-activity probes, relocation I/O, and orchestration on local SSD, keeping sequential execution as the default.
 
 ## Cross-Platform Implementation Plan
 

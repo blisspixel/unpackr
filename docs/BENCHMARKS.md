@@ -95,7 +95,7 @@ Run the full pipeline benchmark on disposable local SSD storage:
 
 ```bash
 python scripts/benchmark_harness.py --workload e2e-cleanup
-python scripts/benchmark_harness.py --workload e2e-cleanup --intact-sets 4 --video-seconds 15 -o benchmarks/e2e.json
+python scripts/benchmark_harness.py --workload e2e-cleanup --intact-sets 4 --video-seconds 15 --runs 3 --warmup 1 --storage-class local-ssd -o benchmarks/e2e.json
 python scripts/benchmark_harness.py --compare benchmarks/e2e-before.json benchmarks/e2e-after.json
 ```
 
@@ -106,34 +106,37 @@ Each `--workload e2e-cleanup` run exercises the real `UnpackrApp` cleanup pipeli
 - One preserved non-video content folder (`track_01.mp3` + `manual.pdf`)
 - One active-writer folder held open by a real write handle during Run 1 (`video_still_writing`), then closed and completed via `--resume` in Run 2 alongside a controlled mid-run cancellation checkpoint
 - One controlled `7z` tool failure (header-encrypted `locked.7z` exiting code `2` during `7z l -slt -p-`)
-- Full newest-first `restore_run` Undo verifying every original file's SHA-256 hash, disposition counts, and idempotent second Undo
+- Stack-based exclusive bottleneck attribution (`bottleneck_attribution`) separating external subprocesses (`7z` inspect/extract, `ffmpeg` probe/validate, `par2` repair), durable `RunJournal`/`RunState`/`fsync_dir`, write-activity probes, file relocation I/O, and Python orchestration/filesystem metadata with zero double-counting (`100.0%` sum)
+- Per-folder and per-category case distributions (`case_distribution`), user latency to settled receipt (`user_latency`), peak disk pressure (`peak_space_amplification_ratio`, `peak_staging_ratio_to_input`), multi-run distributions (`--runs`, `--warmup`, `--storage-class`, `--cache-state`), and strict paired `--compare` gates (`host_match`, `manifest_match`, `storage_class_match`, `cache_state_match`, `tools_match`, `no_tool_fallbacks`, `verification_both_passed`)
+- Full pre-Undo journal integrity (`_journal_integrity_issues`, `run_recovery_unresolved`), resume-checkpoint non-duplication, receipt/journal accounting reconciliation, and newest-first `restore_run` Undo verifying exact pre-run SHA-256 hashes, zero unaccounted extra files, empty destination, and idempotent second Undo
 
 ### Local Windows SSD Measurements
 
-Host profile: Windows 11 (`AMD64`, 32 logical CPUs, Python `3.15.3`, local NTFS SSD: `782.8 MiB/s` sequential read, `675.3 MiB/s` random read, CPU score `6.616`). External tools: `7-Zip 26.6`, `ffmpeg 13.2`; `par2` (`par2cmdline`) was not installed on this host (`par2_mode: "unavailable_on_host"`, `par2_read_passes: 0`, `tool_fallbacks: []`).
+Host profile: Windows 11 (`AMD64`, 32 logical CPUs, Python `3.15.3`, local NTFS NVMe SSD: `782.8 MiB/s` sequential read, `675.3 MiB/s` random read, CPU score `6.616`). External tools: `7-Zip 26.6`, `ffmpeg 13.2`; `par2` (`par2cmdline`) was not installed on this host (`par2_mode: "unavailable_on_host"`, `par2_read_passes: 0`, `tool_fallbacks: []`).
 
-| Workload | Verified files | Output payload | Cleanup elapsed | Throughput | Tool wait (`7z` + `ffmpeg`) | Storage & orchestration | Peak staging / total allocated |
-|----------|----------------|----------------|-----------------|------------|-----------------------------|-------------------------|--------------------------------|
-| `4` intact sets x `15s` (3-run median) | `6` | `16.636 MiB` | `2.3684s` (`[2.3275, 2.5989, 2.3684]`) | `2.5333 files/s` (`7.024 MiB/s`) | `43.13%` (`[43.13, 43.12, 43.33]`) | `56.87%` | `2.77 MiB` / `30.45 MiB` |
-| `6` intact sets x `45s` (single run) | `8` | `64.926 MiB` | `3.4828s` | `2.2970 files/s` (`18.642 MiB/s`) | `44.16%` (`1.5381s`: `7z 0.6367s`, `ffmpeg 0.9014s`) | `55.84%` (`1.9447s`) | `8.12 MiB` / `121.45 MiB` |
+Warm multi-run medians (`--runs 3 --warmup 1 --storage-class local-ssd`, disposable synthetic fixtures on local SSD, not operator media or NAS):
 
-Per-stage breakdown on the `6` intact sets x `45s` run (`3` full cleanup byte passes: `7z` archive read + `7z` staging write + `ffmpeg` demux read; `0` copy passes for same-FS staging promotion, destination rename, and quarantine rename; `2` additional read passes for pre/post-Undo SHA-256 verification):
+| Workload | Verified files | Output payload | Cleanup median (min / p95 / max) | Throughput | External tools (`7z` + `ffmpeg`) | Durable journal & `fsync` | Write-activity probes | Relocation I/O | Python orch & FS meta | Peak space amp (total) |
+|----------|----------------|----------------|----------------------------------|------------|----------------------------------|---------------------------|-----------------------|----------------|-----------------------|------------------------|
+| `4` intact sets x `15s` (warm, 3 runs + 1 warmup) | `6` | `16.636 MiB` | `2.1016s` (`2.0556` / `2.1209` / `2.1230`) | `2.8550 files/s` (`7.916 MiB/s`) | `45.46%` (`0.9554s`) | `15.38%` (`0.3233s`, `169` calls) | `12.69%` (`0.2666s`, `73` calls) | `2.97%` (`0.0625s`) | `23.50%` (`0.4938s`) | `1.838x` (`30.45 MiB`) |
+| `6` intact sets x `45s` (warm, 3 runs + 1 warmup) | `8` | `64.926 MiB` | `2.7933s` (`2.6006` / `2.7969` / `2.7973`) | `2.8639 files/s` (`23.243 MiB/s`) | `46.72%` (`1.3050s`) | `21.37%` (`0.5969s`, `275` calls) | `5.00%` (`0.1396s`, `106` calls) | `3.33%` (`0.0930s`) | `23.58%` (`0.6588s`) | `1.880x` (`121.45 MiB`) |
 
-- `archive_extract`: `1.5931s` (`7z` subprocesses: `0.6367s` across `15` invocations; remainder is staging promotion, durable volume quarantine, and writer probes)
-- `media_validation`: `1.0460s` (`ffmpeg` subprocesses: `0.9014s` across `16` invocations)
-- `quarantine_cleanup`: `0.4488s` (durable `fsync`ed journal + quarantine moves)
-- `destination_publish`: `0.1134s`
-- `par2_repair`: `0.0217s` (`par2_unavailable` recorded explicitly)
-- `scan_and_plan`: `0.0073s`; `receipt_and_summary`: `0.0021s`; `interrupted_resume_run`: `0.6611s` (included in cleanup total); `undo_and_verify`: `0.6303s` (separate from cleanup total)
-- Verification checks: `undo_hashes_match = true`, `disposition_counts_match = true`, `preserved_intact = true`, `writer_held_in_run1 = true`, `interrupted_in_run1 = true`, `controlled_failure_observed = true` (`7z` exit `2` on `locked.7z`), `second_undo_noop = true`.
+Detailed breakdown on the `6` intact sets x `45s` 3-run median (`3` full cleanup byte passes: `7z` archive read + `7z` staging write + `ffmpeg` demux read; `0` copy passes on same-FS staging promotion, destination rename, and quarantine rename; `2` read passes for pre/post-Undo SHA-256 verification; storage sampling overhead `0.0649s`):
+
+- **External subprocess wait (`46.72%`, `1.3050s` across `31` calls):** `tool_ffmpeg_validate` `16.07%` (`0.4488s`, `8` calls), `tool_7z_extract` `12.81%` (`0.3579s`, `7` calls), `tool_ffmpeg_probe` `10.79%` (`0.3014s`, `8` calls), `tool_7z_inspect` `7.05%` (`0.1969s`, `8` calls), `tool_par2_repair` `0.00%` (`par2_unavailable` recorded explicitly).
+- **Non-tool storage, durability, and orchestration (`53.28%`, `1.4883s`):** `python_orchestration_and_fs_meta` `23.58%` (`0.6588s`; Python process CPU `1.1406s`), `journal_and_fsync` `21.37%` (`0.5969s` across `275` durable journal/checkpoint/`fsync` calls), `write_activity_probe` `5.00%` (`0.1396s` across `106` probe/settle checks), `quarantine_cleanup_io` `2.76%` (`0.0770s`, `34` calls), `destination_publish_io` `0.57%` (`0.0160s`, `8` calls).
+- **User latency to settled receipt:** Run 1 to receipt `2.3239s` + Run 2 `--resume` to settled receipt `0.4626s` = `2.7933s` total; separate Undo + SHA-256 verification `0.3276s`.
+- **Per-category folder timings (`case_distribution`):** `intact_archive` (`6` folders: `0.2894s` min / `0.3049s` median / `0.3421s` max), `par2_repairable` (`0.6098s`), `incomplete_writer` (`0.1402s`, held in Run 1 then published in Run 2), `controlled_tool_failure` (`0.0924s`, `7z` exit `2` on `locked.7z`), `preserved_non_video` (`0.0000s`, SHA-256 intact).
+- **Paired repeatability check (`4x15s` warm suite A vs B):** all 7 `pairing_checks` passed (`comparable = true`), elapsed delta `-0.007s` (`-0.357%`), throughput delta `+0.357%` (below the `5.0%` noise floor), `peak_space_amplification_ratio` delta `0.000`, decision verdict `keep_sequential`.
+- **Verification & planted negative controls (`3/3` trials passed):** `all_checks_passed = true`, `undo_hashes_match = true`, `undo_no_unaccounted_extras = true`, `journal_integrity_ok = true`, `disposition_counts_match = true`, `accounting_reconciled = true`, `resume_skipped_completed_folders = true` (`run2_reprocessed_completed = []`), `no_leftover_staging_dirs = true`, `preserved_intact = true`, `writer_held_in_run1 = true`, `interrupted_in_run1 = true`, `controlled_failure_observed = true`, `dst_empty_after_undo = true`, `second_undo_noop = true`. Planted negative controls in `tests/test_benchmark_harness.py` (`TestPlantedNegativeControls`) prove the verifier and decision gate fail closed on 1-byte Undo corruption, unaccounted stray post-Undo files, truncated `.jsonl` / corrupt `.pending` journals, receipt/resume accounting mismatches, skipped-PAR2 unpaired comparisons, hidden tool fallbacks, sub-floor throughput noise, and peak disk-pressure regressions.
 
 ### Concurrency Decision
 
-Sequential execution stays the default and no concurrency prototype is enabled:
+Sequential execution stays the default (`verdict: "keep_sequential"`) and no concurrency prototype is enabled:
 
-- Even on a 32-thread local NVMe SSD workstation, external tool execution (`7z` + `ffmpeg`) accounts for only `43.13%` (median) to `44.16%` of cleanup wall time. More than half (`55.84%` to `56.87%`) is spent in durable `fsync`ed recovery journals, quarantine moves, staging promotion, and writer-activity checks that share the same filesystem and recovery log.
-- Parallelizing extraction on HDD or NAS shares would contend on shared I/O and double peak staging space (`2x` staging footprint) without addressing the majority storage/durability share.
-- **Trigger to prototype a bounded 2-set independent prep path:** multi-run medians on a real multi-archive workload (including real `par2` repair and/or heavy compression) showing `tool_wait_share_pct >= 70%` on non-contended storage, while keeping publication, quarantine, and `RunJournal` strictly serialized and default concurrency sequential.
+- Even on a 32-thread local NVMe SSD workstation, external tool execution (`7z` + `ffmpeg`) accounts for only `45.46%` (`4x15s`) to `46.72%` (`6x45s`) of cleanup wall time. More than half (`53.28%` to `54.54%`) is spent outside subprocesses, with durable `RunJournal`/`RunState`/`fsync` calls alone rising from `15.38%` (`169` calls) to `21.37%` (`275` calls) as set count grows, alongside `write_activity` probes (`5.00%` to `12.69%`), filesystem metadata/orchestration (`23.50%` to `23.58%`), and relocation I/O (`2.97%` to `3.33%`).
+- Parallelizing extraction on HDD or NAS shares would contend on shared I/O and increase peak space amplification above `1.88x` without addressing the serialized journal/`fsync` and metadata share.
+- **Trigger to prototype a bounded 2-set independent prep path:** multi-run medians on a real multi-archive workload (including real `par2` repair and/or heavy compression, zero skipped checks, zero tool fallbacks) showing `tool_wait_share_pct >= 70%` on non-contended storage, with paired comparison proving `>= 5%` net useful throughput gain (`verified_files_per_second`), `<= 15%` peak space-amplification increase, and `100%` passing Undo/journal/accounting verification while keeping publication, quarantine, and `RunJournal` strictly serialized and default concurrency sequential.
 
 ## `vhealth` Incremental Verification Ledger (`v1.10.0` / `v1.11.0`)
 
