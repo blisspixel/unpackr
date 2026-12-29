@@ -136,6 +136,10 @@ def process_batch(library: Path, cut: str, spec: dict, resume: bool) -> None:
     append = RunJournal._append
     rename = os.rename
     unlink = Path.unlink
+    replace = Path.replace
+    remove = os.unlink
+    copy = ErrorRecovery._relocate_to_temp
+    cross = bool(spec.get("cross_device")) or cut.split("-")[-1] in {"copy", "publish", "unlink"}
 
     for idx, item in enumerate(actions):
         kind = item["kind"]
@@ -147,12 +151,24 @@ def process_batch(library: Path, cut: str, spec: dict, resume: bool) -> None:
             def rename_record(src, dst, *args, target_file=target_file, kind=kind, **kwargs):
                 if Path(src) != target_file:
                     return rename(src, dst, *args, **kwargs)
+                if kind == "move" and cross and library.stat().st_dev == folder.stat().st_dev:
+                    raise OSError(errno.EXDEV, "exercise staged copy")
                 return boundary(f"{kind}-rename", rename, src, dst, *args, **kwargs)
 
             def unlink_record(path, kind=kind, **kwargs):
                 if path.parent.name == f"{FIRST}.pending" and path.suffix == ".json":
                     return boundary(f"{kind}-unpend", unlink, path, **kwargs)
                 return unlink(path, **kwargs)
+
+            def remove_source(path, *args, target_file=target_file, **kwargs):
+                if Path(path) == target_file:
+                    return boundary("unlink", remove, path, *args, **kwargs)
+                return remove(path, *args, **kwargs)
+
+            def publish(path, target, target_file=target_file):
+                if Path(target).parent == library and target_file.stem in Path(target).stem:
+                    return boundary("publish", replace, path, target)
+                return replace(path, target)
 
             with (
                 patch.object(
@@ -163,14 +179,23 @@ def process_batch(library: Path, cut: str, spec: dict, resume: bool) -> None:
                 ),
                 patch.object(os, "rename", rename_record),
                 patch.object(Path, "unlink", unlink_record),
+                patch.object(Path, "replace", publish),
+                patch.object(os, "unlink", remove_source),
+                patch.object(
+                    ErrorRecovery, "_relocate_to_temp", staticmethod(lambda *args: boundary("copy", copy, *args))
+                ),
             ):
                 if kind == "move":
                     assert handler.move_file(target_file, library)
+                elif kind == "hold_dir":
+                    assert remover.remove(target_file, "folder_cleanup") == "quarantine"
                 else:
                     assert remover.remove(target_file, "junk_extension") == "quarantine"
         else:
             if kind == "move":
                 assert handler.move_file(target_file, library)
+            elif kind == "hold_dir":
+                assert remover.remove(target_file, "folder_cleanup") == "quarantine"
             else:
                 assert remover.remove(target_file, "junk_extension") == "quarantine"
 

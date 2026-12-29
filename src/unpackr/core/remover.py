@@ -791,6 +791,7 @@ def restore_run(source_root: Path, run_id: str, path_glob: str | None = None, dr
         ):
             seen_generated.add(label)
             result.generated.append(label)
+    result.skipped.extend(_journal_integrity_issues(source_root, run_id))
     if not dry_run:
         qdir = source_root / QUARANTINE_DIR / run_id
         _prune_empty_dirs(qdir)
@@ -1018,12 +1019,66 @@ def load_run_entries(source_root: Path, run_id: str) -> list[dict[str, Any]]:
     return actions
 
 
-def run_recovery_unresolved(source_root: Path, run_id: str) -> bool:
-    """True when a prepared record has no completed or aborted partner.
+def _journal_integrity_issues(source_root: Path, run_id: str) -> list[str]:
+    """Return human-recovery warnings for unreadable, truncated, or symlinked journal/sidecar files."""
+    issues: list[str] = []
+    runs_dir = source_root / RUNS_DIR
+    if is_linklike(runs_dir):
+        return [f"{runs_dir}: symlinked or junctioned runs directory refused; inspect recovery records manually"]
 
-    Those quarantined bytes must not be purged: restore can still replay them.
-    A quarantine directory with no pending record keeps the historical purge.
+    journal = runs_dir / f"{run_id}.jsonl"
+    if is_linklike(journal):
+        issues.append(f"{journal}: symlinked or junctioned journal refused; inspect recovery records manually")
+    elif os.path.lexists(journal):
+        try:
+            text = journal.read_text(encoding="utf-8")
+        except OSError, UnicodeDecodeError:
+            issues.append(f"{journal}: unreadable journal file; inspect recovery records manually")
+        else:
+            bad_lines = 0
+            for raw_line in text.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError, RecursionError, ValueError:
+                    bad_lines += 1
+                    continue
+                if not isinstance(parsed, dict):
+                    bad_lines += 1
+            if bad_lines:
+                issues.append(
+                    f"{journal}: {bad_lines} unreadable or truncated journal line(s); inspect recovery records manually"
+                )
+
+    pending = runs_dir / f"{run_id}.pending"
+    if is_linklike(pending):
+        issues.append(f"{pending}: symlinked or junctioned pending directory refused; inspect quarantine manually")
+    elif pending.is_dir():
+        for path in sorted(pending.glob("*.json")):
+            if is_linklike(path):
+                issues.append(f"{path}: symlinked recovery sidecar refused; inspect quarantine manually")
+                continue
+            try:
+                parsed_sidecar = json.loads(path.read_text(encoding="utf-8"))
+            except OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError:
+                issues.append(f"{path}: unreadable or corrupt recovery sidecar; inspect quarantine manually")
+                continue
+            if not isinstance(parsed_sidecar, dict):
+                issues.append(f"{path}: unreadable or corrupt recovery sidecar; inspect quarantine manually")
+    return issues
+
+
+def run_recovery_unresolved(source_root: Path, run_id: str) -> bool:
+    """True when a prepared record has no completed or aborted partner, or journal state is corrupt.
+
+    Those quarantined bytes must not be purged: restore can still replay them or a
+    human operator must inspect corrupt recovery records. A quarantine directory
+    with no pending record and an intact journal keeps the historical purge.
     """
+    if _journal_integrity_issues(source_root, run_id):
+        return True
     pending = source_root / RUNS_DIR / f"{run_id}.pending"
     if is_linklike(pending):
         return True

@@ -218,6 +218,17 @@ def _equivalence_key(operation: str, step: str, side: str) -> tuple[str, str, st
         if side == "before":
             return ("checkpoint", "complete_jsonl_only", "all_dst")
         return ("checkpoint", "checkpointed", "all_dst")
+    if operation == "move_cross_device":
+        cross_mapping = {
+            ("copy", "before"): ("prepared_only", "src_only"),
+            ("copy", "after"): ("prepared_only", "src_and_tmp"),
+            ("publish", "before"): ("prepared_only", "src_and_tmp"),
+            ("publish", "after"): ("prepared_only", "src_and_dst"),
+            ("unlink", "before"): ("prepared_only", "src_and_dst"),
+            ("unlink", "after"): ("prepared_only", "dst_only"),
+        }
+        journal_state, existence = cross_mapping[(step, side)]
+        return (operation, journal_state, existence)
     mapping = {
         ("prepare", "before"): ("none", "src_only"),
         ("prepare", "after"): ("prepared_only", "src_only"),
@@ -230,6 +241,26 @@ def _equivalence_key(operation: str, step: str, side: str) -> tuple[str, str, st
     }
     journal_state, existence = mapping[(step, side)]
     return (operation, journal_state, existence)
+
+
+def _build_cross_device_schedule(actions: list[dict[str, str]]) -> list[dict]:
+    schedule: list[dict] = []
+    for idx, item in enumerate(actions):
+        if item["kind"] != "move":
+            continue
+        for step in ("copy", "publish", "unlink"):
+            for side in ("before", "after"):
+                schedule.append(
+                    {
+                        "target_index": idx,
+                        "operation": "move_cross_device",
+                        "step": step,
+                        "side": side,
+                        "cut": f"{side}-{step}",
+                        "key": _equivalence_key("move_cross_device", step, side),
+                    }
+                )
+    return schedule
 
 
 def _build_exhaustive_schedule(actions: list[dict[str, str]]) -> list[dict]:
@@ -463,6 +494,20 @@ def _materialize_cut_state(case_dir: Path, cut_key: tuple[str, str, str]) -> tup
     target.write_bytes(b"original-payload")
     assert remover.journal is not None
 
+    if op == "move_cross_device":
+        dst = library / target.name
+        action_id = remover.prepare_move(target, dst)
+        assert action_id is not None
+        if loc == "src_and_tmp":
+            (library / f".tmp_{target.name}").write_bytes(target.read_bytes())
+        elif loc == "src_and_dst":
+            dst.write_bytes(target.read_bytes())
+            st = target.stat()
+            os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+        elif loc == "dst_only":
+            os.rename(target, dst)
+        return source, library, target
+
     if op == "checkpoint":
         assert handler.move_file(target, library)
         if journal_state == "checkpointed":
@@ -606,6 +651,32 @@ def _probe_seeded_discrepancy(base_dir: Path, schedule: list[dict], discrepancy:
             if op == "checkpoint" and journal_state == "complete_jsonl_only":
                 if not RunState.load(default_state_path(source)).is_completed(source / "release"):
                     return True
+        elif discrepancy == "corrupt_jsonl_purged_by_retention":
+            if op == "hold" and journal_state == "complete_jsonl_only" and loc == "dst_only":
+                if pending_dir.exists():
+                    shutil.rmtree(pending_dir)
+                journal_file.write_text(journal_file.read_text(encoding="utf-8") + "{truncated\n", encoding="utf-8")
+                if run_recovery_unresolved(source, FIRST) and purge_quarantine(source, 14) == (0, 0):
+                    return True
+        elif discrepancy == "corrupt_sidecar_silent_restore":
+            if op == "hold" and journal_state == "prepared_only" and loc == "dst_only":
+                sidecar = next(pending_dir.glob("*.json"))
+                sidecar.write_text("{corrupt", encoding="utf-8")
+                res = restore_run(source, FIRST)
+                if run_recovery_unresolved(source, FIRST) and any("corrupt recovery sidecar" in s for s in res.skipped):
+                    return True
+        elif discrepancy == "cross_device_post_publish_clobbers_occupied":
+            if op == "move_cross_device" and loc == "src_and_dst":
+                res = restore_run(source, FIRST)
+                dst = library / target.name
+                if target.exists() and dst.exists() and any("already exists" in s for s in res.skipped):
+                    return True
+        elif discrepancy == "cross_device_staged_tmp_mistaken_for_published":
+            if op == "move_cross_device" and loc == "src_and_tmp":
+                dst = library / target.name
+                staged = list(library.glob(".tmp_*"))
+                if target.exists() and not dst.exists() and len(staged) == 1:
+                    return True
         else:
             raise ValueError(f"unknown seeded discrepancy: {discrepancy}")
     return False
@@ -631,7 +702,7 @@ def _validate_reduction(
 
 
 def test_seeded_discrepancy_gate_accepts_compact_and_rejects_lossy(tmp_path: Path):
-    """Compact schedule catches 100% of seeded discrepancies; any missed discrepancy fails/rejects."""
+    """Compact schedule catches 100% of 13 seeded discrepancies; any missed discrepancy fails/rejects."""
     seeded = (
         "missing_prepare_sidecar",
         "missing_completion_record",
@@ -642,26 +713,30 @@ def test_seeded_discrepancy_gate_accepts_compact_and_rejects_lossy(tmp_path: Pat
         "second_restore_mutates",
         "generated_extra_deleted_or_unreported",
         "premature_checkpoint",
+        "corrupt_jsonl_purged_by_retention",
+        "corrupt_sidecar_silent_restore",
+        "cross_device_post_publish_clobbers_occupied",
+        "cross_device_staged_tmp_mistaken_for_published",
     )
-    ref_hold_move = _build_exhaustive_schedule(
-        [{"kind": "hold", "rel": "release/note.nfo"}, {"kind": "move", "rel": "release/film.mkv"}]
-    )
-    ref_move_hold = _build_exhaustive_schedule(
-        [{"kind": "move", "rel": "release/film.mkv"}, {"kind": "hold", "rel": "release/note.nfo"}]
-    )
-    held_out = _build_exhaustive_schedule(
-        [
-            {"kind": "move", "rel": "release/a.mkv"},
-            {"kind": "hold", "rel": "release/a.nfo"},
-            {"kind": "move", "rel": "release/b.mkv"},
-            {"kind": "hold", "rel": "release/b.nfo"},
-        ]
-    )
+    hold_move_actions = [{"kind": "hold", "rel": "release/note.nfo"}, {"kind": "move", "rel": "release/film.mkv"}]
+    move_hold_actions = [{"kind": "move", "rel": "release/film.mkv"}, {"kind": "hold", "rel": "release/note.nfo"}]
+    held_out_actions = [
+        {"kind": "move", "rel": "release/a.mkv"},
+        {"kind": "hold", "rel": "release/a.nfo"},
+        {"kind": "move", "rel": "release/b.mkv"},
+        {"kind": "hold", "rel": "release/b.nfo"},
+    ]
+    ref_hold_move = _build_exhaustive_schedule(hold_move_actions) + _build_cross_device_schedule(hold_move_actions)
+    ref_move_hold = _build_exhaustive_schedule(move_hold_actions) + _build_cross_device_schedule(move_hold_actions)
+    held_out = _build_exhaustive_schedule(held_out_actions) + _build_cross_device_schedule(held_out_actions)
     hundred_actions = [
         {"kind": "move" if i % 2 == 0 else "hold", "rel": f"release/item_{i:03d}.{'mkv' if i % 2 == 0 else 'nfo'}"}
         for i in range(100)
     ]
-    compact = _reduce_schedule(_build_exhaustive_schedule(hundred_actions))
+    compact = _reduce_schedule(
+        _build_exhaustive_schedule(hundred_actions) + _build_cross_device_schedule(hundred_actions)
+    )
+    assert len(compact) == 18
 
     accepted, missed = _validate_reduction(
         tmp_path / "accept", [ref_hold_move, ref_move_hold, held_out], compact, seeded
@@ -670,12 +745,123 @@ def test_seeded_discrepancy_gate_accepts_compact_and_rejects_lossy(tmp_path: Pat
     assert missed == set()
 
     # Over-reduced (lossy) schedule drops the before-append sidecar-only boundary and MUST be rejected.
-    lossy = [cut for cut in compact if cut["key"] != ("move", "prepared_and_complete_sidecar", "dst_only")]
+    lossy_sidecar = [cut for cut in compact if cut["key"] != ("move", "prepared_and_complete_sidecar", "dst_only")]
     lossy_ok, lossy_missed = _validate_reduction(
-        tmp_path / "reject", [ref_hold_move, ref_move_hold, held_out], lossy, seeded
+        tmp_path / "reject_sidecar", [ref_hold_move, ref_move_hold, held_out], lossy_sidecar, seeded
     )
     assert lossy_ok is False
     assert "retention_drops_sidecar_only_move" in lossy_missed
+
+    # Over-reduced schedule dropping the cross-device post-publish boundary MUST also be rejected.
+    lossy_cross = [cut for cut in compact if cut["key"] != ("move_cross_device", "prepared_only", "src_and_dst")]
+    cross_ok, cross_missed = _validate_reduction(
+        tmp_path / "reject_cross", [ref_hold_move, ref_move_hold, held_out], lossy_cross, seeded
+    )
+    assert cross_ok is False
+    assert "cross_device_post_publish_clobbers_occupied" in cross_missed
+
+
+def test_directory_quarantine_abrupt_undo(tmp_path: Path):
+    """Multi-file directory quarantine (hold_dir) recovers every nested file hash across abrupt exits."""
+    cuts = [
+        "before-hold_dir-prepare",
+        "after-hold_dir-prepare",
+        "after-hold_dir-rename",
+        "before-hold_dir-append",
+        "after-hold_dir-append",
+        "after-hold_dir-unpend",
+        "before-checkpoint",
+    ]
+    for idx, cut in enumerate(cuts):
+        case_dir = tmp_path / f"dir_cut_{idx:02d}_{cut}"
+        case_dir.mkdir()
+        library = case_dir / "library"
+        token = secrets.token_hex(16)
+        folder = case_dir / "input" / "release"
+        sub = folder / "Extras"
+        sub.mkdir(parents=True)
+        library.mkdir()
+        for path in (case_dir, library):
+            (path / ".fixture").write_text(token, encoding="ascii")
+        (folder / "film.mkv").write_bytes(b"dir-matrix-movie")
+        (sub / "readme.nfo").write_bytes(b"nested-nfo-bytes")
+        (sub / "proof.txt").write_bytes(b"nested-proof-bytes")
+        (library / "film.mkv").write_bytes(b"preexisting-collision")
+
+        source = case_dir / "input"
+        originals = snapshot(case_dir)
+        actions = [
+            {"kind": "move", "rel": "release/film.mkv"},
+            {"kind": "hold_dir", "rel": "release/Extras"},
+        ]
+        spec = {"actions": actions, "target_index": 1, "record_generated": True, "par2_mode": "synthetic"}
+
+        _child_batch(case_dir, library, token, "batch-start", cut, spec)
+        with tempfile.TemporaryDirectory(dir=case_dir) as scratch:
+            replica = shutil.copytree(source, Path(scratch) / "retention")
+            unresolved = run_recovery_unresolved(replica, FIRST)
+            before = load_run_entries(replica, FIRST)
+            count, _ = purge_quarantine(replica, 14)
+            if unresolved:
+                assert count == 0 and load_run_entries(replica, FIRST) == before
+
+        result = _child_batch(case_dir, library, token, "batch-resume", "", spec)
+        assert len(result["restored"]) == len(set(result["restored"])) == 2
+        after = snapshot(case_dir)
+        assert {name: after.get(name) for name in originals} == originals
+        assert (sub / "readme.nfo").read_bytes() == b"nested-nfo-bytes"
+        assert (sub / "proof.txt").read_bytes() == b"nested-proof-bytes"
+        second = _child_batch(case_dir, library, token, "batch-undo", "", spec)
+        assert second["restored"] == []
+        assert snapshot(case_dir) == after
+
+
+def test_compact_cross_device_batch_abrupt_exits(tmp_path: Path):
+    """Compact cross-device boundaries recover every original and record real vs EXDEV-injected FS mode."""
+    second_fs = os.environ.get("UNPACKR_TEST_SECOND_FS")
+    actions = [
+        {"kind": "move", "rel": "release/alpha.mkv"},
+        {"kind": "hold", "rel": "release/alpha.nfo"},
+        {"kind": "move", "rel": "release/beta.mkv"},
+    ]
+    cross_compact = _reduce_schedule(_build_cross_device_schedule(actions))
+    assert len(cross_compact) == 4  # src_only, src_and_tmp, src_and_dst, dst_only
+    observed_modes: set[str] = set()
+
+    for idx, entry in enumerate(cross_compact):
+        case_dir = tmp_path / f"cross_{idx:02d}_{entry['cut']}"
+        case_dir.mkdir()
+        with tempfile.TemporaryDirectory(dir=second_fs or case_dir) as scratch:
+            library = Path(scratch) / "library"
+            token = _seed_batch(case_dir, library, actions)
+            is_real_second_fs = library.stat().st_dev != case_dir.stat().st_dev
+            if second_fs:
+                assert is_real_second_fs, "UNPACKR_TEST_SECOND_FS must point to a different filesystem"
+            observed_modes.add("real_second_fs" if is_real_second_fs else "exdev_injected_single_fs")
+
+            source = case_dir / "input"
+            originals = snapshot(source)
+            spec = {
+                "actions": actions,
+                "target_index": entry["target_index"],
+                "record_generated": True,
+                "par2_mode": "synthetic",
+                "cross_device": True,
+            }
+            _child_batch(case_dir, library, token, "batch-start", entry["cut"], spec)
+            result = _child_batch(case_dir, library, token, "batch-resume", "", spec)
+            after = snapshot(source)
+            assert {key: after.get(key) for key in originals} == originals
+            assert (library / "alpha.mkv").read_bytes() == b"occupied destination"
+            if entry["key"][2] == "src_and_dst":
+                assert any("already exists" in line for line in result["skipped"])
+            staged = list(library.glob(".tmp_*"))
+            assert len(staged) == int(entry["key"][2] == "src_and_tmp")
+            again = _child_batch(case_dir, library, token, "batch-undo", "", spec)
+            assert again["restored"] == []
+            assert snapshot(source) == after
+
+    assert observed_modes == ({"real_second_fs"} if second_fs else {"exdev_injected_single_fs"})
 
 
 def test_par2_repair_records_generated_extras_separately_synthetic(
@@ -748,7 +934,7 @@ def test_par2_repair_records_generated_extras_separately_synthetic(
     assert extra_gen.read_bytes() == b"still-here"
 
 
-@pytest.mark.skipif(not PAR2, reason="par2 not installed on host")
+@pytest.mark.skipif(not PAR2, reason="par2 not available on PATH")
 def test_real_par2_repair_abrupt_undo(tmp_path: Path):
     """Real par2 repair creates generated output that Undo reports separately across abrupt exits."""
     library = tmp_path / "library"
