@@ -2,6 +2,13 @@
 
 Release dates are included where recorded.
 
+## v1.11.4 (2026-12-29)
+
+- **End-to-end cleanup throughput benchmark (#81):** added the multi-archive cleanup throughput harness with exclusive wall-time bottleneck attribution, storage I/O sampling, multi-run suites (`--repeats`, `--mode-order`), concurrency decision gates (`--compare-modes`), and planted negative controls proving attribution and regression detection fail closed.
+- **Authenticated update preparation (#80):** added the offline post-quantum release manifest verifier, TLS 1.3 transport floor, OpenSSL 3.5+ ML-DSA-87 capability probe, and RFC 10073 classical/PQ key separation checks.
+- **Abrupt-exit Undo hardening (#83):** added the compact 100-file abrupt-exit Undo matrix with generated-file reporting in `RestoreResult.generated` / `unpackr restore`, hardened journal integrity and cross-device/directory coverage, and enforced the CI `par2` gate.
+- No configuration migration is needed.
+
 ## v1.11.3 (2026-12-26)
 
 - Journaled file moves and Undo use one rename on the same filesystem, so an abrupt exit cannot strand the only copy between two renames. Staged copies still handle different filesystems.
