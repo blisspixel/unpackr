@@ -83,11 +83,57 @@ Current product code remains **sequential by design**. The matrix documents fail
 
 Parallel extraction/validation remains deferred until:
 
-1. This harness is the default evidence path in CI/docs (done, including `--workload multi-archive`).
+1. This harness is the default evidence path in CI/docs (done, including `--workload multi-archive` and `--workload e2e-cleanup`).
 2. A safety regression matrix for concurrent deletes/moves exists (done: `tests/test_safety_stress_matrix.py`).
-3. At least one real multi-archive operator workload is measured with and without concurrency (still required for any concurrency PR).
+3. At least one real multi-archive operator workload demonstrates a dominant CPU/tool bottleneck (`tool_wait_share_pct >= 70%` across multi-run medians on non-contended storage) justifying a bounded 2-set independent prep prototype without regressing safety invariants or storage headroom.
 
 Until then, reliability beats speculative parallelism.
+
+## End-To-End Multi-Archive Cleanup Baseline (Issue #81)
+
+Run the full pipeline benchmark on disposable local SSD storage:
+
+```bash
+python scripts/benchmark_harness.py --workload e2e-cleanup
+python scripts/benchmark_harness.py --workload e2e-cleanup --intact-sets 4 --video-seconds 15 -o benchmarks/e2e.json
+python scripts/benchmark_harness.py --compare benchmarks/e2e-before.json benchmarks/e2e-after.json
+```
+
+Each `--workload e2e-cleanup` run exercises the real `UnpackrApp` cleanup pipeline on a disposable synthetic fixture set containing:
+
+- `N` intact `.7z` archive sets holding valid `ffmpeg`-generated H.264 `.mkv` videos plus `.nfo` junk
+- One PAR2-protected split `.7z` set (real `par2` repair when installed; otherwise explicitly recorded as `par2_mode: "unavailable_on_host"` and listed under `backends.skipped_checks` without hiding or counting skipped checks as throughput)
+- One preserved non-video content folder (`track_01.mp3` + `manual.pdf`)
+- One active-writer folder held open by a real write handle during Run 1 (`video_still_writing`), then closed and completed via `--resume` in Run 2 alongside a controlled mid-run cancellation checkpoint
+- One controlled `7z` tool failure (header-encrypted `locked.7z` exiting code `2` during `7z l -slt -p-`)
+- Full newest-first `restore_run` Undo verifying every original file's SHA-256 hash, disposition counts, and idempotent second Undo
+
+### Local Windows SSD Measurements
+
+Host profile: Windows 11 (`AMD64`, 32 logical CPUs, Python `3.15.3`, local NTFS SSD: `782.8 MiB/s` sequential read, `675.3 MiB/s` random read, CPU score `6.616`). External tools: `7-Zip 26.6`, `ffmpeg 13.2`; `par2` (`par2cmdline`) was not installed on this host (`par2_mode: "unavailable_on_host"`, `par2_read_passes: 0`, `tool_fallbacks: []`).
+
+| Workload | Verified files | Output payload | Cleanup elapsed | Throughput | Tool wait (`7z` + `ffmpeg`) | Storage & orchestration | Peak staging / total allocated |
+|----------|----------------|----------------|-----------------|------------|-----------------------------|-------------------------|--------------------------------|
+| `4` intact sets x `15s` (3-run median) | `6` | `16.636 MiB` | `2.3684s` (`[2.3275, 2.5989, 2.3684]`) | `2.5333 files/s` (`7.024 MiB/s`) | `43.13%` (`[43.13, 43.12, 43.33]`) | `56.87%` | `2.77 MiB` / `30.45 MiB` |
+| `6` intact sets x `45s` (single run) | `8` | `64.926 MiB` | `3.4828s` | `2.2970 files/s` (`18.642 MiB/s`) | `44.16%` (`1.5381s`: `7z 0.6367s`, `ffmpeg 0.9014s`) | `55.84%` (`1.9447s`) | `8.12 MiB` / `121.45 MiB` |
+
+Per-stage breakdown on the `6` intact sets x `45s` run (`3` full cleanup byte passes: `7z` archive read + `7z` staging write + `ffmpeg` demux read; `0` copy passes for same-FS staging promotion, destination rename, and quarantine rename; `2` additional read passes for pre/post-Undo SHA-256 verification):
+
+- `archive_extract`: `1.5931s` (`7z` subprocesses: `0.6367s` across `15` invocations; remainder is staging promotion, durable volume quarantine, and writer probes)
+- `media_validation`: `1.0460s` (`ffmpeg` subprocesses: `0.9014s` across `16` invocations)
+- `quarantine_cleanup`: `0.4488s` (durable `fsync`ed journal + quarantine moves)
+- `destination_publish`: `0.1134s`
+- `par2_repair`: `0.0217s` (`par2_unavailable` recorded explicitly)
+- `scan_and_plan`: `0.0073s`; `receipt_and_summary`: `0.0021s`; `interrupted_resume_run`: `0.6611s` (included in cleanup total); `undo_and_verify`: `0.6303s` (separate from cleanup total)
+- Verification checks: `undo_hashes_match = true`, `disposition_counts_match = true`, `preserved_intact = true`, `writer_held_in_run1 = true`, `interrupted_in_run1 = true`, `controlled_failure_observed = true` (`7z` exit `2` on `locked.7z`), `second_undo_noop = true`.
+
+### Concurrency Decision
+
+Sequential execution stays the default and no concurrency prototype is enabled:
+
+- Even on a 32-thread local NVMe SSD workstation, external tool execution (`7z` + `ffmpeg`) accounts for only `43.13%` (median) to `44.16%` of cleanup wall time. More than half (`55.84%` to `56.87%`) is spent in durable `fsync`ed recovery journals, quarantine moves, staging promotion, and writer-activity checks that share the same filesystem and recovery log.
+- Parallelizing extraction on HDD or NAS shares would contend on shared I/O and double peak staging space (`2x` staging footprint) without addressing the majority storage/durability share.
+- **Trigger to prototype a bounded 2-set independent prep path:** multi-run medians on a real multi-archive workload (including real `par2` repair and/or heavy compression) showing `tool_wait_share_pct >= 70%` on non-contended storage, while keeping publication, quarantine, and `RunJournal` strictly serialized and default concurrency sequential.
 
 ## `vhealth` Incremental Verification Ledger (`v1.10.0` / `v1.11.0`)
 
